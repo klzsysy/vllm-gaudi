@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Portable single-card Intel Gaudi2 launcher for Qwen/Qwen4-35B-A3B
+# (Phase 4+: Selective Gaudi2 FP8 + FP8 PLE in HBM + Native 1M Context + 1-Layer MTP + Persistent Recipe Cache).
+#
+# Convert checkpoint once before serving with Selective FP8 + HBM FP8 PLE (native 1M context):
+#   python examples/convert_qwen4_gaudi2_fp8.py \
+#     --input-dir /path/to/Qwen4-35B-A3B \
+#     --output-dir /path/to/Qwen4-35B-A3B-Gaudi2-FP8 \
+#     --scheme moe_lmhead \
+#     --quantize-ple
+#
+# Override defaults via environment variables before running, e.g.:
+#   MODEL_PATH=/path/to/Qwen4-35B-A3B-Gaudi2-FP8 MAX_MODEL_LEN=1048576 MTP_TOKENS=2 \
+#     ./examples/serve_qwen4_35b_a3b_gaudi2.sh
+#   MTP_TOKENS=0  # Disable MTP for maximum KV capacity & high-batch concurrency
+#   MTP_TOKENS=1  # High-batch speculative sweet spot
+#   MTP_TOKENS=2  # Default: peak single-user latency (68-85 tok/s @ BS=1)
+set -euo pipefail
+
+MODEL_PATH="${MODEL_PATH:-Qwen/Qwen4-35B-A3B}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B}"
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-8000}"
+ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-[\"*\"]}"
+ALLOWED_METHODS="${ALLOWED_METHODS:-[\"*\"]}"
+ALLOWED_HEADERS="${ALLOWED_HEADERS:-[\"*\"]}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.88}"
+VLLM_GRAPH_RESERVED_MEM="${VLLM_GRAPH_RESERVED_MEM:-0.05}"
+MTP_TOKENS="${MTP_TOKENS:-2}"
+LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
+# Default to compact GDN (prefix caching off) above 256K so 1M native context fits in 96 GiB HBM
+# alongside FP8 PLE in HBM + 1L MTP. Set ENABLE_PREFIX_CACHING=1 explicitly for <=256K multi-turn caching.
+if [[ -z "${ENABLE_PREFIX_CACHING+x}" ]]; then
+  if (( MAX_MODEL_LEN > 262144 )); then
+    ENABLE_PREFIX_CACHING=0
+  else
+    ENABLE_PREFIX_CACHING=1
+  fi
+fi
+CACHE_BASE="${CACHE_BASE:-${HOME}/.cache/vllm-gaudi-qwen4}"
+RECIPE_CACHE_MB="${RECIPE_CACHE_MB:-4096}"
+VLLM_SKIP_WARMUP="${VLLM_SKIP_WARMUP:-true}"
+DISABLE_ACCESS_LOG_FOR_ENDPOINTS="${DISABLE_ACCESS_LOG_FOR_ENDPOINTS:-/health,/metrics}"
+
+mkdir -p "${CACHE_BASE}/vllm" "${CACHE_BASE}/recipes"
+
+# Required Gaudi2 runtime & Qwen4 optimization environment variables.
+export PT_HPU_LAZY_MODE=0
+export PT_HPU_ENABLE_SYNAPSE_INPUT_REUSE=0
+export PT_HPU_RECIPE_CACHE_CONFIG="${PT_HPU_RECIPE_CACHE_CONFIG:-${CACHE_BASE}/recipes,false,${RECIPE_CACHE_MB},false}"
+export GC_KERNEL_PATH="${GC_KERNEL_PATH:-/usr/lib/habanalabs/libtpc_kernels.so}"
+export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-${CACHE_BASE}/vllm}"
+export VLLM_QWEN4_PLE_MODE="${VLLM_QWEN4_PLE_MODE:-auto}"
+export VLLM_GRAPH_RESERVED_MEM
+export VLLM_GDN_COMPUTE_FP32="${VLLM_GDN_COMPUTE_FP32:-1}"
+export VLLM_HPU_FSDPA_Q_TILE_ENABLE="${VLLM_HPU_FSDPA_Q_TILE_ENABLE:-1}"
+export VLLM_HPU_BF16_MOE_GATHER="${VLLM_HPU_BF16_MOE_GATHER:-1}"
+export VLLM_SKIP_WARMUP
+
+EXTRA_ARGS=()
+if [[ "${LANGUAGE_MODEL_ONLY}" == "1" || "${LANGUAGE_MODEL_ONLY}" == "true" ]]; then
+  EXTRA_ARGS+=(--language-model-only)
+fi
+if [[ "${ENABLE_PREFIX_CACHING}" == "1" || "${ENABLE_PREFIX_CACHING}" == "true" ]]; then
+  EXTRA_ARGS+=(--enable-prefix-caching)
+else
+  EXTRA_ARGS+=(--no-enable-prefix-caching)
+fi
+if [[ "${MTP_TOKENS}" =~ ^[1-9][0-9]*$ ]]; then
+  EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP_TOKENS}}")
+fi
+if [[ -n "${DISABLE_ACCESS_LOG_FOR_ENDPOINTS}" ]]; then
+  EXTRA_ARGS+=(--disable-access-log-for-endpoints "${DISABLE_ACCESS_LOG_FOR_ENDPOINTS}")
+fi
+
+# Ignore SIGPIPE so disconnected SSE clients never terminate the server process.
+trap '' PIPE
+
+exec vllm serve "${MODEL_PATH}" \
+  --served-model-name "${SERVED_MODEL_NAME}" \
+  --host "${HOST}" \
+  --port "${PORT}" \
+  --allowed-origins "${ALLOWED_ORIGINS}" \
+  --allowed-methods "${ALLOWED_METHODS}" \
+  --allowed-headers "${ALLOWED_HEADERS}" \
+  --dtype bfloat16 \
+  --trust-remote-code \
+  --max-model-len "${MAX_MODEL_LEN}" \
+  --max-num-seqs "${MAX_NUM_SEQS}" \
+  --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}" \
+  --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen4 \
+  --reasoning-parser qwen4 \
+  "${EXTRA_ARGS[@]}" \
+  "$@"

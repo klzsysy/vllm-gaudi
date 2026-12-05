@@ -52,7 +52,30 @@ torch.accelerator.get_memory_info = _hpu_get_memory_info
 QWEN3_5_HYBRID_ARCHS = frozenset({
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
 })
+
+QWEN4_ARCHS = frozenset({
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+})
+
+
+def is_qwen4_model(model_config: Optional[ModelConfig]) -> bool:
+    if model_config is None:
+        return False
+    hf_config = getattr(model_config, "hf_config", None)
+    model_type = getattr(hf_config, "model_type", "")
+    if model_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"):
+        return True
+    architectures = set(getattr(hf_config, "architectures", []) or [])
+    architecture = getattr(model_config, "architecture", None)
+    if architecture is not None:
+        architectures.add(architecture)
+    return any(arch in QWEN4_ARCHS for arch in architectures)
 
 
 def retain_envs(var_name):
@@ -372,6 +395,10 @@ class HpuPlatform(Platform):
         # parallelism too; the HPU runner does not support that combination.
         if vllm_config.scheduler_config.async_scheduling and vllm_config.parallel_config.pipeline_parallel_size > 1:
             logger.warning("[HPU] Async scheduling is not supported with pipeline parallelism; disabling it.")
+            vllm_config.scheduler_config.async_scheduling = False
+        if (vllm_config.scheduler_config.async_scheduling and is_qwen4_model(vllm_config.model_config)
+                and os.environ.get("VLLM_QWEN4_PLE_MODE", "cpu").strip().lower() != "hbm"):
+            logger.info("[HPU] Disabling async scheduling for Qwen4 host/disk PLE so CPU lookup has exact token ids.")
             vllm_config.scheduler_config.async_scheduling = False
         # Runs after the async scheduling decisions above, which it depends on.
         cls._maybe_use_hpu_scheduler(vllm_config)

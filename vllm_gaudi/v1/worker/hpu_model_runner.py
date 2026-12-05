@@ -964,7 +964,8 @@ def maybe_set_mamba_kv_cache_groups_ids(model, kv_cache_config: KVCacheConfig):
 
     mamba_like_arch = [
         "GraniteMoeHybridForCausalLM", "Qwen3_5MoeForConditionalGeneration", "Qwen3_5ForConditionalGeneration",
-        "Qwen3NextForCausalLM", "NemotronHForCausalLM"
+        "Qwen3NextForCausalLM", "NemotronHForCausalLM", "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"
     ]
     if not any(arch in getattr(model.config, 'architectures', []) for arch in mamba_like_arch):
         return
@@ -1023,6 +1024,31 @@ def maybe_set_mamba_kv_cache_groups_ids(model, kv_cache_config: KVCacheConfig):
                 layer = _get_decoder_layer_by_idx(model, layer_idx)
                 if layer is not None and hasattr(layer, "linear_attn"):
                     layer.linear_attn.cache_group_idx = torch.tensor(group_idx, dtype=torch.long, device="hpu")
+                    layer.linear_attn.cache_group_id_cpu = group_idx
+
+    # Qwen4 PLE conv state and QSA raw-key ring share the first GDN layer's
+    # cache group lifecycle so they require no extra Mamba cache group.
+    first_gdn_layer = _get_decoder_layer_by_idx(model, 0)
+    if (first_gdn_layer is not None and hasattr(first_gdn_layer, "linear_attn")
+            and getattr(first_gdn_layer.linear_attn, "cache_group_idx", None) is not None):
+        gdn_cg = first_gdn_layer.linear_attn.cache_group_idx
+        gdn_cg_int = int(gdn_cg.item())
+        gdn_ref = first_gdn_layer.linear_attn
+        layers = None
+        if hasattr(model, "language_model") and hasattr(model.language_model, "model"):
+            layers = getattr(model.language_model.model, "layers", None)
+        elif hasattr(model, "model"):
+            layers = getattr(model.model, "layers", None)
+        if layers is not None:
+            for layer in layers:
+                ple = getattr(layer, "ple", None)
+                if ple is not None:
+                    ple.gdn_cache_group_idx = gdn_cg
+                    ple.gdn_cache_group_id_cpu = gdn_cg_int
+                    ple._gdn_ref_layer = gdn_ref
+                self_attn = getattr(layer, "self_attn", None)
+                if self_attn is not None and hasattr(self_attn, "set_gdn_state_group"):
+                    self_attn.set_gdn_state_group(gdn_cg, gdn_cg_int, gdn_ref)
 
 
 def maybe_tag_kda_cache_groups(model, kv_cache_config: KVCacheConfig):
@@ -1086,20 +1112,24 @@ def apply_model_specific_patches(model_runner):
     is_llama4 = is_hpu_llama4_model(model_runner.model)
     model_type = getattr(model_runner.vllm_config.model_config.hf_config, "model_type", "")
     is_qwen_moe = model_type in ("qwen3_moe", "qwen3_5", "qwen3_5_text", "qwen3_5_moe")
+    is_qwen4 = model_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text")
     is_gemma4 = model_type in ("gemma4", )
     # Kimi-K3 mixes dense/MoE feed-forward layers and MLA/KDA attention layers.
     is_kimi_k3 = is_kimi_k3_model_config(model_runner.vllm_config.model_config)
 
-    model_runner._has_heterogeneous_layers = is_llama4 or is_qwen_moe or is_gemma4 or is_kimi_k3
+    model_runner._has_heterogeneous_layers = is_llama4 or is_qwen_moe or is_qwen4 or is_gemma4 or is_kimi_k3
     if is_llama4:
         apply_hpu_llama4_post_load_patches(model_runner.model)
     if is_qwen_moe:
         apply_hpu_qwen3_residual_fix(model_runner.model)
-    if is_kimi_k3:
+    if is_kimi_k3 or is_qwen4:
         # Runs in every worker that owns the model, unlike the plugin hooks in patches.py.
         from vllm_gaudi.ops.hpu_fused_moe import install_inline_moe_forward_entry, prime_moe_runners_for_compile
         install_inline_moe_forward_entry(model_runner.model)
         prime_moe_runners_for_compile(model_runner.model)
+    if is_qwen4:
+        from vllm_gaudi.models.qwen4_moe import prepare_qwen4_hc_weights
+        prepare_qwen4_hc_weights(model_runner.model)
 
 
 def compute_prefix_caching_block_indices(num_reqs: int, num_computed_tokens, num_scheduled_tokens,
@@ -1411,7 +1441,9 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'has_initial_states_p', 'last_chunk_indices_p', 'load_indices_tensor', 'store_indices_tensor',
         'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
-        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets'
+        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets', 'num_real_input_reqs',
+        'qsa_block_table', 'qsa_logical_positions', 'qsa_seq_lens', 'ple_token_ids_cpu', 'ple_query_lens_cpu',
+        'ple_load_slots_cpu', 'ple_store_slots_cpu', 'ple_has_init_cpu'
     ])
     return attention_metadata
 
@@ -1563,6 +1595,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # the other prefix-LM models that predicate also covers.
         self._gemma4_mm_prefix = (self._get_model_type() == "gemma4"
                                   and getattr(model_config, "is_mm_prefix_lm", False))
+        self.is_qwen4 = self._get_model_type() in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text")
         self.block_size = cache_config.block_size
         # Preferred Gaudi paged-attention kernel granularity.
         # Final kernel block size is selected per KV group during
@@ -1739,6 +1772,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # so the tensor holds num_blocks + 1 rows exactly like the
         # non-compact layout (prepare_mamba_state_idxs).
         self._compact_gdn_enabled = os.environ.get("VLLM_COMPACT_GDN", "1").strip().lower() in ("1", "true")
+        self._compact_gdn_spec_width = (
+            1 + int(self.vllm_config.speculative_config.num_speculative_tokens)
+            if (self.vllm_config.speculative_config is not None
+                and not self.vllm_config.cache_config.enable_prefix_caching) else 1
+        )
         self._compact_gdn_group_ids: set[int] = set()
         self._compact_gdn_group_offset: dict[int, int] = {}  # {group_idx: g_offset}
         self._num_gdn_groups = 0  # set during initialize_kv_cache
@@ -1763,7 +1801,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             elif uses_eagle_proposer(self.speculative_config):
                 from vllm_gaudi.v1.spec_decode.hpu_eagle import HpuEagleProposer
                 self.drafter = HpuEagleProposer(self.vllm_config, self.device, self)  # type: ignore
-                if self.speculative_config.method == "eagle3":
+                if self.speculative_config.method == "eagle3" or (
+                        self.is_qwen4 and self.speculative_config.method == "mtp"):
                     self.use_aux_hidden_state_outputs = True
             elif self.speculative_config.method == "medusa":
                 raise NotImplementedError("Medusa speculative decoding is not supported on HPU.")
@@ -1995,11 +2034,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         for group_idx in range(len(self.input_batch.block_table.block_tables)):
             if group_idx in self._compact_gdn_group_ids and not self.use_prefix_caching:
                 g_offset = self._compact_gdn_group_offset[group_idx]
+                spec_w = self._compact_gdn_spec_width
                 state_indices_cpu = torch.zeros(num_indices, dtype=torch.int32)
                 for i, req_idx in enumerate(req_indices):
                     req_id = self.input_batch.req_ids[req_idx]
                     base_slot = self._gdn_req_to_base_slot[req_id]
-                    state_indices_cpu[i] = base_slot * self._num_gdn_groups + g_offset + 1
+                    if spec_w > 1:
+                        col = int(block_table_offsets[i]) if isinstance(block_table_offsets, (list, tuple)) else int(
+                            block_table_offsets[i].item()) if isinstance(block_table_offsets, torch.Tensor) else int(
+                                block_table_offsets)
+                        col = max(0, min(col, spec_w - 1))
+                        state_indices_cpu[i] = (base_slot * spec_w + col) * self._num_gdn_groups + g_offset + 1
+                    else:
+                        state_indices_cpu[i] = base_slot * self._num_gdn_groups + g_offset + 1
             elif group_ids is not None and group_idx not in group_ids:
                 state_indices_cpu = torch.full((num_indices, ), self._MAMBA_PAD_BLOCK_ID, dtype=torch.int32)
             else:
@@ -2117,33 +2164,66 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if not rows:
             return
 
+        from vllm_gaudi.models.qwen3_5 import HPUGatedDeltaNetAttention
         from vllm_gaudi.ops.hpu_mamba_mixer2 import HPUMambaMixer2
         forward_context = self.vllm_config.compilation_config.static_forward_context
         rows_t, src_cols_t, dest_cols_t = torch.tensor(rows), torch.tensor(src_cols), torch.tensor(dest_cols)
         biases_t = torch.tensor(biases)
         bias_t = biases_t.to(torch.int32).to(self.device).view(-1, 1, 1)
+        first_gdn_group_copied = False
         for group_idx, group in enumerate(self.kv_cache_config.kv_cache_groups):
             if not is_mamba_group(group):
                 continue
             block_table = self.input_batch.block_table[group_idx].get_cpu_tensor()
-            ssm_src = block_table[rows_t, src_cols_t + biases_t].long().to(self.device)
+            ssm_src_cpu = block_table[rows_t, src_cols_t + biases_t].long()
+            dest_cpu = block_table[rows_t, dest_cols_t].long()
+            ssm_src = ssm_src_cpu.to(self.device)
             conv_src = block_table[rows_t, src_cols_t].long().to(self.device)
-            dest = block_table[rows_t, dest_cols_t].long().to(self.device)
+            dest = dest_cpu.to(self.device)
+            has_gdn_in_group = False
             for layer_name in group.layer_names:
                 layer = forward_context.get(layer_name)
-                if not isinstance(layer, HPUMambaMixer2):
-                    continue
-                conv_state, ssm_state = layer.kv_cache[0], layer.kv_cache[1]
-                ssm_state.index_copy_(0, dest, ssm_state.index_select(0, ssm_src))
-                # The conv window from the boundary token on becomes the
-                # window's history, which is its first width - 1 rows.
-                state_len = layer.conv_kernel_size - 1
-                window = conv_state.index_select(0, conv_src)
-                history = window[:, :state_len]
-                for offset in range(1, window.size(1) - state_len + 1):
-                    history = torch.where(bias_t == offset, window[:, offset:offset + state_len], history)
-                dest_window = conv_state.index_select(0, dest)
-                conv_state.index_copy_(0, dest, torch.cat([history, dest_window[:, state_len:]], dim=1))
+                if isinstance(layer, HPUMambaMixer2):
+                    conv_state, ssm_state = layer.kv_cache[0], layer.kv_cache[1]
+                    ssm_state.index_copy_(0, dest, ssm_state.index_select(0, ssm_src))
+                    # The conv window from the boundary token on becomes the
+                    # window's history, which is its first width - 1 rows.
+                    state_len = layer.conv_kernel_size - 1
+                    window = conv_state.index_select(0, conv_src)
+                    history = window[:, :state_len]
+                    for offset in range(1, window.size(1) - state_len + 1):
+                        history = torch.where(bias_t == offset, window[:, offset:offset + state_len], history)
+                    dest_window = conv_state.index_select(0, dest)
+                    conv_state.index_copy_(0, dest, torch.cat([history, dest_window[:, state_len:]], dim=1))
+                elif isinstance(layer, HPUGatedDeltaNetAttention):
+                    has_gdn_in_group = True
+                    conv_state, ssm_state = layer.kv_cache[0], layer.kv_cache[1]
+                    ssm_state.index_copy_(0, dest, ssm_state.index_select(0, ssm_src))
+                    # GDN spec decode writes each token's exact post-token conv state
+                    # to its own spec_store slot (same slot as ssm_state).
+                    conv_state.index_copy_(0, dest, conv_state.index_select(0, ssm_src))
+            if has_gdn_in_group and not first_gdn_group_copied and self.is_qwen4:
+                first_gdn_group_copied = True
+                from vllm_gaudi.models.qwen4_moe import HpuQwen4MoePLELayer, HpuQwen4MoeQSAAttention
+                roots = [self.model]
+                if hasattr(self, "drafter") and hasattr(self.drafter, "model"):
+                    roots.append(self.drafter.model)
+                for root in roots:
+                    for mod in root.modules():
+                        if isinstance(mod, HpuQwen4MoePLELayer):
+                            if mod._conv_state is not None:
+                                mod._conv_state.index_copy_(0, dest, mod._conv_state.index_select(0, ssm_src))
+                            hist = mod.ple_embedding._history_cpu
+                            if hist is not None:
+                                for s_id, d_id in zip(ssm_src_cpu.tolist(), dest_cpu.tolist()):
+                                    if 0 < s_id < hist.shape[0] and 0 < d_id < hist.shape[0]:
+                                        hist[d_id].copy_(hist[s_id])
+                        elif isinstance(mod, HpuQwen4MoeQSAAttention):
+                            rk = mod.indexer._raw_key_ring
+                            rp = mod.indexer._rope_pos_ring
+                            if rk is not None and rp is not None:
+                                rk.index_copy_(0, dest, rk.index_select(0, ssm_src))
+                                rp.index_copy_(0, dest, rp.index_select(0, ssm_src))
 
     @staticmethod
     def _mamba_spec_boundary_plan(num_running: torch.Tensor, num_valid: torch.Tensor, src_cols: torch.Tensor,
@@ -3984,6 +4064,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         query_lens.extend([0] * (target_bs - len(query_lens)))
         context_lens.extend([0] * (target_bs - len(context_lens)))
 
+        # Capture 1D logical token positions before MRoPE overwrites token_positions.
+        qsa_logical_positions_raw = None
+        if self.is_qwen4:
+            qsa_logical_positions_raw = align_and_pad(token_positions, (target_bs, target_seq), itertools.repeat(-1))
+
         # If the model uses M-RoPE, we need to fill
         # and pad the M-RoPE positions for the scheduled prefill tokens
         if self.uses_mrope:
@@ -4221,6 +4306,32 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             seqlens_offsets_for_blocks = None
             mamba_chunks_to_block_mapping = None
 
+        qsa_block_table_t = None
+        qsa_logical_positions_t = None
+        qsa_seq_lens_t = None
+        ple_token_ids_cpu = None
+        ple_query_lens_cpu = None
+        ple_load_slots_cpu = None
+        ple_store_slots_cpu = None
+        ple_has_init_cpu = None
+        if self.is_qwen4:
+            max_qsa_blks = max((len(b) for b in contents.blocks), default=1)
+            qsa_blk_bucket = 4
+            while qsa_blk_bucket < max_qsa_blks:
+                qsa_blk_bucket *= 2
+            qsa_bt_rows = [[max(0, int(blk)) for blk in row] for row in contents.blocks]
+            qsa_bt_padded = align_and_pad(qsa_bt_rows, (target_bs, qsa_blk_bucket), itertools.repeat(0))
+            qsa_block_table_t = async_h2d_copy(qsa_bt_padded, dtype=torch.int32)
+            qsa_logical_positions_t = async_h2d_copy(qsa_logical_positions_raw, dtype=torch.int32)
+            qsa_seq_lens_list = [int(cl) + int(ql) for cl, ql in zip(context_lens, query_lens)]
+            qsa_seq_lens_t = async_h2d_copy(qsa_seq_lens_list, dtype=torch.int32)
+            ple_token_ids_cpu = torch.tensor(token_ids, dtype=torch.int32, device='cpu')
+            ple_query_lens_cpu = torch.tensor(query_lens, dtype=torch.int32, device='cpu')
+            if self.num_mamba_like_layers > 0:
+                ple_load_slots_cpu = load_state_indices_cpu
+                ple_store_slots_cpu = store_state_indices_cpu
+                ple_has_init_cpu = has_initial_states_cpu
+
         query_lens = async_h2d_copy(query_lens, dtype=torch.int32)
         token_ids = async_h2d_copy(token_ids, dtype=torch.int32)
         token_positions = async_h2d_copy(token_positions, dtype=torch.int32)
@@ -4263,7 +4374,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             mamba_chunks_to_block_mapping=mamba_chunks_to_block_mapping,
             seqlens_offsets_for_blocks=seqlens_offsets_for_blocks,
             window_block_list=window_context_blocks_t,
-            image_seg_ids=image_seg_ids_t)
+            image_seg_ids=image_seg_ids_t,
+            qsa_block_table=qsa_block_table_t,
+            qsa_logical_positions=qsa_logical_positions_t,
+            qsa_seq_lens=qsa_seq_lens_t,
+            ple_token_ids_cpu=ple_token_ids_cpu,
+            ple_query_lens_cpu=ple_query_lens_cpu,
+            ple_load_slots_cpu=ple_load_slots_cpu,
+            ple_store_slots_cpu=ple_store_slots_cpu,
+            ple_has_init_cpu=ple_has_init_cpu)
         return PrefillInputData(request_ids=[req_ids],
                                 prompt_lens=[query_lens],
                                 token_ids=[token_ids],
@@ -4478,9 +4597,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         #####################################
         # NOTE(Chendi): Since we can't actually do num_tokens = 2,
         # convert to [batch_size * num_tokens, 1]
+        token_ids_2d_cpu = token_ids
         if num_tokens > 1:
             token_ids = token_ids.view(-1, 1)
-            positions = padded_index.view(-1, 1)
+            if self.uses_mrope:
+                mrope_pos_2d = padded_index.clone()
+                for idx, req_id in enumerate(self.input_batch.req_ids[:num_decodes]):
+                    seq_data = self.requests[req_id]
+                    if seq_data.mrope_position_delta is not None:
+                        mrope_pos_2d[idx] = (mrope_pos_2d[idx] + int(seq_data.mrope_position_delta)).clamp(min=0)
+                positions = mrope_pos_2d.view(-1, 1)
+            else:
+                positions = padded_index.view(-1, 1)
             slot_mapping = slot_mapping.view(-1, 1)
 
         logits_indices = torch.zeros(padded_batch_size, dtype=torch.int32, device='cpu')
@@ -4716,6 +4844,50 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             spec_decode_metadata = None
         logits_indices_device = async_h2d_copy(logits_indices, device=self.device)
 
+        qsa_block_table_t = None
+        qsa_logical_positions_t = None
+        qsa_seq_lens_t = None
+        ple_token_ids_cpu = None
+        ple_query_lens_cpu = None
+        ple_load_slots_cpu = None
+        ple_store_slots_cpu = None
+        ple_has_init_cpu = None
+        if self.is_qwen4:
+            if num_tokens == 1:
+                per_req_bt = block_tables_list
+            else:
+                per_req_bt = []
+                for req_i in range(num_decodes):
+                    last_valid_j = max(0, min(num_tokens_per_req[req_i], num_tokens) - 1)
+                    per_req_bt.append(block_tables_list[req_i * num_tokens + last_valid_j])
+            max_qsa_blks = max((len(bt) for bt in per_req_bt), default=1)
+            qsa_blk_bucket = 4
+            while qsa_blk_bucket < max_qsa_blks:
+                qsa_blk_bucket *= 2
+            qsa_bt_rows = [[max(0, int(blk)) for blk in bt] for bt in per_req_bt]
+            qsa_bt_padded = align_and_pad(qsa_bt_rows, (padded_batch_size, qsa_blk_bucket),
+                                          itertools.repeat(0))
+            qsa_block_table_t = async_h2d_copy(qsa_bt_padded, dtype=torch.int32)
+            qsa_pos_cpu = padded_index.to(torch.int32).clone()
+            if num_decodes < padded_batch_size:
+                qsa_pos_cpu[num_decodes:] = -1
+            if num_tokens > 1:
+                for req_i in range(num_decodes):
+                    if num_tokens_per_req[req_i] < num_tokens:
+                        qsa_pos_cpu[req_i, num_tokens_per_req[req_i]:] = -1
+            qsa_logical_positions_t = async_h2d_copy(qsa_pos_cpu, dtype=torch.int32)
+            ple_token_ids_cpu = token_ids_2d_cpu.to(torch.int32).clone()
+            ple_query_lens_cpu = torch.tensor(num_tokens_per_req, dtype=torch.int32, device='cpu')
+            if self.num_mamba_like_layers > 0:
+                if self._mamba_spec_decode:
+                    ple_load_slots_cpu = spec_load_cpu
+                    ple_store_slots_cpu = spec_store_cpu
+                else:
+                    ple_load_slots_cpu = load_state_indices_cpu
+                    ple_store_slots_cpu = store_state_indices_cpu
+                ple_has_init_cpu = torch.zeros(padded_batch_size, dtype=torch.bool, device='cpu')
+                ple_has_init_cpu[:num_decodes] = True
+
         attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
             block_list=block_list_device,
             block_usage=block_usage_device,
@@ -4738,6 +4910,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             mamba_spec_load_indices=mamba_spec_load_indices,
             mamba_spec_store_indices=mamba_spec_store_indices,
             mamba_spec_conv_offsets=mamba_spec_conv_offsets,
+            num_real_input_reqs=torch.tensor(num_decodes, dtype=torch.int64),
+            qsa_block_table=qsa_block_table_t,
+            qsa_logical_positions=qsa_logical_positions_t,
+            qsa_seq_lens=qsa_seq_lens_t,
+            ple_token_ids_cpu=ple_token_ids_cpu,
+            ple_query_lens_cpu=ple_query_lens_cpu,
+            ple_load_slots_cpu=ple_load_slots_cpu,
+            ple_store_slots_cpu=ple_store_slots_cpu,
+            ple_has_init_cpu=ple_has_init_cpu,
         )
 
         return DecodeInputData(num_decodes=num_decodes,
@@ -6413,15 +6594,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return counts
 
     def _uses_mamba2_spec_decode(self) -> bool:
-        """Whether decode steps verify draft tokens through Mamba2 layers."""
+        """Whether decode steps verify draft tokens through Mamba2 or GDN layers."""
         if not self.speculative_config or not self.speculative_config.num_speculative_tokens:
             return False
+        from vllm_gaudi.models.qwen3_5 import HPUGatedDeltaNetAttention
         from vllm_gaudi.ops.hpu_mamba_mixer2 import HPUMambaMixer2
-        if not any(isinstance(module, HPUMambaMixer2) for module in self.model.modules()):
+        if not any(isinstance(module, (HPUMambaMixer2, HPUGatedDeltaNetAttention))
+                   for module in self.model.modules()):
             return False
         logger.info(
-            "Speculative decoding on a Mamba2 hybrid: verifying up to %d draft tokens per step with one "
-            "mamba state slot per speculative position%s.", self.speculative_config.num_speculative_tokens,
+            "Speculative decoding on a Mamba2/GDN hybrid: verifying up to %d draft tokens per step with one "
+            "recurrent state slot per speculative position%s.", self.speculative_config.num_speculative_tokens,
             ", moving along the block table with prefix caching" if self.use_prefix_caching else "")
         return True
 
@@ -6561,7 +6744,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 #logger.info("Loading drafter model %s...", self.vllm_config.speculative_config.draft_model_config)
                 self.drafter.load_model(self.model.model)
                 if self.use_aux_hidden_state_outputs:
-                    if supports_eagle3(self.model.model):
+                    if self.is_qwen4 and hasattr(self.model.model, "enable_mtp_multi_hidden"):
+                        self.model.model.enable_mtp_multi_hidden(True)
+                    elif supports_eagle3(self.model.model):
                         self.model.model.set_aux_hidden_state_layers(
                             self.model.model.get_eagle3_default_aux_hidden_state_layers())
                     else:
@@ -6571,6 +6756,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             logger.info("Loading drafter model weights took %.4f GB", self.model_memory_usage / float(2**30))
             if hasattr(self.drafter, "model"):
                 self.drafter.model = self.drafter.model.to("hpu")
+                if self.is_qwen4:
+                    from vllm_gaudi.models.qwen4_moe import prepare_qwen4_hc_weights
+                    prepare_qwen4_hc_weights(self.drafter.model)
                 # As for the target: WNA16 per-expert views must follow the
                 # moved Parameters (e.g. the MoE of a w4a16 MTP head).
                 _rebind_wna16_moe_expert_weights(self.drafter.model)
@@ -6604,11 +6792,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             # force_parameter_static_shapes = False  alows to use dynamic
             # shapes on tensors added to module via register_buffer()
             torch._dynamo.config.force_parameter_static_shapes = False
-            self.compile_config = HPUCompileConfig()
+            if self.is_qwen4 and "VLLM_T_COMPILE_DYNAMIC_SHAPES" not in os.environ:
+                # HPU bucketing pads every prompt/decode batch to static shapes;
+                # static compilation is ~3x faster per Qwen4 layer on Gaudi2.
+                self.compile_config = HPUCompileConfig(dynamic=False)
+            else:
+                self.compile_config = HPUCompileConfig()
 
             if self.compile_config.regional_compilation:
                 self._compile_methods()
                 self.regional_compilation_layers_list = [RMSNorm, VocabParallelEmbedding]
+                if self.is_qwen4:
+                    from vllm_gaudi.models.qwen4_moe import HpuGatedResidual
+                    self.regional_compilation_layers_list.append(HpuGatedResidual)
                 self._regional_compilation(self.model)
                 # Run the logits-processor stage eagerly: it reads the growing
                 # output_token_ids lists, which otherwise recompile the sampler
@@ -6652,6 +6848,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         layers = drafter.model.layers
         for name, layer in list(layers.named_children()):
             self._compile_region(layers, name, layer)
+        if self.is_qwen4:
+            if getattr(drafter.model, "_project_inputs", None) is not None:
+                self._compile_region(drafter.model, "_project_inputs", drafter.model._project_inputs)
+            if getattr(drafter.model, "hyper_connection_mixer", None) is not None:
+                self._compile_region(drafter.model, "hyper_connection_mixer", drafter.model.hyper_connection_mixer)
+            if getattr(drafter, "compute_logits", None) is not None:
+                self._compile_region(drafter, "compute_logits", drafter.compute_logits)
         if isinstance(getattr(drafter.model, "embed_tokens", None), VocabParallelEmbedding):
             self._compile_region(drafter.model, "embed_tokens", drafter.model.embed_tokens)
 
@@ -8535,7 +8738,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         if self.use_prefix_caching:
                             compact_total = num_blocks + 1
                         else:
-                            compact_total = self._gdn_max_reqs * self._num_gdn_groups + 2
+                            compact_total = (self._gdn_max_reqs * self._compact_gdn_spec_width * self._num_gdn_groups +
+                                             2)
                         logger.debug(
                             "GDN compact tensor: %d rows (groups=%d, prefix_caching=%s, max_reqs=%d) "
                             "vs non-compact per-layer %d rows", compact_total, self._num_gdn_groups,
@@ -8612,7 +8816,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         if self.use_prefix_caching:
                             compact_total = num_blocks + 1
                         else:
-                            compact_total = self._gdn_max_reqs * self._num_gdn_groups + 2
+                            compact_total = (self._gdn_max_reqs * self._compact_gdn_spec_width * self._num_gdn_groups +
+                                             2)
                         kv_caches[layer_name] = _mamba_state_tensors(kv_cache_spec, layer_pos, compact_total)
                     elif isinstance(kv_cache_spec, MambaSpec) and \
                             kv_cache_spec.mamba_type in _GDN_MAMBA_TYPES:
@@ -8738,7 +8943,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 compact_total = num_blocks + 1
             else:
                 self._gdn_slot_free_list = list(range(gdn_max_reqs - 1, -1, -1))
-                compact_total = gdn_max_reqs * self._num_gdn_groups + 2
+                compact_total = gdn_max_reqs * self._compact_gdn_spec_width * self._num_gdn_groups + 2
             self._gdn_req_to_base_slot.clear()
             logger.info("GDN compact: %d groups, prefix_caching=%s, rows_per_group_tensor=%d, free_list_len=%d",
                         len(self._compact_gdn_group_ids), self.use_prefix_caching, compact_total,
@@ -8751,6 +8956,25 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # TODO: check if this one is needed; for now seems that not
         # if has_mamba:
         #     self._update_hybrid_attention_mamba_layout(kv_caches)
+
+        if self.is_qwen4:
+            from vllm_gaudi.models.qwen4_moe import HpuQwen4MoeQSAAttention, prepare_qwen4_caches
+            prepare_qwen4_caches(self.model, block_size=self.attn_block_size)
+            if hasattr(self, "drafter") and hasattr(self.drafter, "model"):
+                gdn_cg = None
+                gdn_cg_int = 0
+                gdn_ref = None
+                for mod in self.model.modules():
+                    if getattr(mod, "cache_group_idx", None) is not None and hasattr(mod, "kv_cache"):
+                        gdn_cg = mod.cache_group_idx
+                        gdn_cg_int = int(getattr(mod, "cache_group_id_cpu", int(gdn_cg.item())))
+                        gdn_ref = mod
+                        break
+                if gdn_cg is not None and gdn_ref is not None:
+                    for mod in self.drafter.model.modules():
+                        if isinstance(mod, HpuQwen4MoeQSAAttention):
+                            mod.set_gdn_state_group(gdn_cg, gdn_cg_int, gdn_ref)
+                prepare_qwen4_caches(self.drafter.model, block_size=self.attn_block_size)
 
         htorch.hpu.synchronize()
 
@@ -9054,7 +9278,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Decodes are the first num_decodes requests.
         # Prefill are the next num_reqs - num_decodes requests.
         # Note: sampled_token_ids includes both decode and prefill sampled tokens
-        block_table_cpu_tensor = self.input_batch.block_table[0].get_cpu_tensor()
+        block_table_cpu_tensor = self.input_batch.block_table[
+            self._get_attention_group_id_for_hybrid()].get_cpu_tensor()
         decode_block_table = block_table_cpu_tensor[:num_decodes]
 
         common_attn_metadata = decode_data.attn_metadata
@@ -9064,7 +9289,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                         decode_sampled_token_ids_tensor)
 
         target_token_ids = decode_sampled_token_ids_tensor.reshape(-1, 1)[hidden_states_indices]
-        target_positions = decode_data.position_ids[hidden_states_indices]
+        if (decode_data.position_ids.ndim == 2 and decode_data.position_ids.shape[0] == 3
+                and decode_data.position_ids.shape[1] != 1):
+            target_positions = decode_data.position_ids[:, hidden_states_indices]
+        else:
+            target_positions = decode_data.position_ids[hidden_states_indices]
 
         if self.use_aux_hidden_state_outputs and \
                 aux_hidden_states is not None:
@@ -9145,7 +9374,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # The input batch block table include both decodes and prefills
         # Decodes are the first num_decodes requests.
         # Prefill are the next num_reqs - num_decodes requests and divide into batches
-        block_table_cpu_tensor = self.input_batch.block_table[0].get_cpu_tensor()
+        block_table_cpu_tensor = self.input_batch.block_table[
+            self._get_attention_group_id_for_hybrid()].get_cpu_tensor()
         prefill_batch_block_table = block_table_cpu_tensor[batch_start_idx:batch_start_idx + len(req_ids)]
 
         hidden_states = hidden_states_prefills[idx]
@@ -9179,8 +9409,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             target_token_ids = target_token_ids.unsqueeze(0)
         if target_hidden_states.dim() == 2:
             target_hidden_states = target_hidden_states.unsqueeze(0)
-        _draft_token_ids = self.drafter.propose(target_token_ids, position_ids, target_hidden_states,
-                                                last_token_indices, attn_metadata, prefill_batch_block_table, self)
+        _draft_token_ids = self.drafter.propose(target_token_ids,
+                                                position_ids,
+                                                target_hidden_states,
+                                                last_token_indices,
+                                                attn_metadata,
+                                                prefill_batch_block_table,
+                                                self,
+                                                skip_extra_drafts=not any(finishes_prompt))
         return _draft_token_ids
 
     def propose_ngram_draft_token_ids(
@@ -9362,6 +9598,19 @@ class HPUAttentionMetadataProcessor:
         self.sliding_window = vllm_config.model_config.get_sliding_window()
         self.interleaved_sliding_window = (is_interleaved(vllm_config.model_config.hf_text_config)
                                            and self.sliding_window)
+        hf_text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+        model_type = getattr(hf_text_config, "model_type", None) or getattr(
+            getattr(vllm_config.model_config, "hf_config", None), "model_type", None
+        )
+        # Qwen4 QSA layers compute their own sparse attention bias directly from
+        # qsa_block_table and never read dense attn_metadata.attn_bias or
+        # block_mapping. Skipping dense bias construction avoids allocating
+        # [B, 1, seq_len, context_len + seq_len] BF16 masks (8 GiB at 512K,
+        # 16 GiB at 1M) and unnecessary per-step decode one_hot mappings.
+        self.skip_dense_attn_metadata = (
+            model_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text")
+            and getattr(hf_text_config, "indexer_n_heads", None) is not None
+        )
 
         if self.sliding_window:
             self.use_window_sdpa = with_default(get_config().PT_HPU_SDPA_QKV_SLICE_MODE_FWD, False)
@@ -9713,6 +9962,8 @@ class HPUAttentionMetadataProcessor:
         Returns:
             Post-processed attention metadata with additional tensors
         """
+        if self.skip_dense_attn_metadata:
+            return attn_metadata
         if attn_metadata.is_prompt:
             attn_metadata = self._set_attn_bias(attn_metadata, batch_size, seq_len, device, dtype)
             # Non-interleaved SWA otherwise passes window_size to FusedSDPA, which aligns the causal mask

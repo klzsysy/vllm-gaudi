@@ -99,11 +99,14 @@ class SpecDecodeBaseProposer:
         self.hidden_size = self.draft_model_config.get_hidden_size()
         self.inputs_embeds_size = self.draft_model_config.get_inputs_embeds_size()
 
-        # DeepSeek V4 MTP consumes the target's pre-hc_head residual stream,
+        # DeepSeek V4 / Qwen4 MTP consumes the target's pre-hc_head residual stream,
         # shape (T, hc_mult * hidden_size). Expand the hidden_states buffer
-        # so target_hidden_states fits; detect DeepseekV4 via draft hf_config.
+        # so target_hidden_states fits.
         draft_hf_config = self.draft_model_config.hf_config
-        if get_compress_ratios(draft_hf_config) and hasattr(draft_hf_config, "hc_mult"):
+        if hasattr(draft_hf_config, "hc_mult") and (
+            get_compress_ratios(draft_hf_config)
+            or getattr(draft_hf_config, "model_type", "") == "qwen4_exp_mtp"
+        ):
             self.hidden_size = self.hidden_size * draft_hf_config.hc_mult
 
         # Unifying eagle, draft model, and parallel drafting support.
@@ -1381,6 +1384,9 @@ class SpecDecodeBaseProposer:
                 "Qwen3_5MoeForConditionalGeneration",
                 "Qwen3VLForConditionalGeneration",
                 "Qwen3VLMoeForConditionalGeneration",
+                "HpuQwen4MoeForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
+                "Qwen4ExpForConditionalGeneration",
                 "Gemma4ForConditionalGeneration",
                 "Gemma4UnifiedForConditionalGeneration",
                 "Step3p7ForConditionalGeneration",

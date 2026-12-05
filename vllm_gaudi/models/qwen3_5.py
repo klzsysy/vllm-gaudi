@@ -5,12 +5,15 @@ from vllm.forward_context import get_forward_context
 from vllm_gaudi.ops.causal_conv1d_pytorch import (
     hpu_causal_conv1d_fn,
     hpu_causal_conv1d_update,
+    hpu_causal_conv1d_update_spec,
 )
 from vllm_gaudi.ops.hpu_gdn_pytorch import (
     hpu_chunk_gated_delta_rule,
     hpu_fused_gdn_gating,
     hpu_fused_recurrent_gated_delta_rule,
+    hpu_fused_recurrent_gated_delta_rule_spec,
 )
+from vllm_gaudi.v1.attention.backends.hpu_attn import real_decode_request_count
 
 
 def _save_ssm_state(core_attn_out, final_state, ssm_state, state_indices):
@@ -33,6 +36,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         # cache_group_idx: set later by model runner for hybrid cache
         # lookup.  Stored as tensor so torch.compile treats it as dynamic.
         self.cache_group_idx = None
+        self.cache_group_id_cpu: int = 0
 
         # mamba_chunk_size: use explicit config value or default to 128
         # for HPU bucket alignment.
@@ -89,20 +93,22 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             return self._resolve_state_indices(attn_metadata)
         return self._select_cache_group(store)
 
+    @torch._dynamo.disable
     def _extract_metadata(self, num_tokens):
-        """Extract forward-context metadata into plain tensors.
-
-        Dynamo graph-breaks naturally on ``get_forward_context()``; no
-        ``@dynamo.disable`` needed.
-        """
+        """Extract forward-context metadata into plain tensors in one clean break."""
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is None:
-            return (False, None, None, None, None, None, None, 0, 0, 0, 0, None, None)
+            return (False, None, None, None, None, None, None, 0, 0, 0, 0, None, None, None, None)
 
         is_prompt = bool(getattr(attn_metadata, "is_prompt", False))
         state_indices = self._resolve_state_indices(attn_metadata)
         store_indices = self._resolve_store_indices(attn_metadata)
+        spec_store_indices = getattr(attn_metadata, "mamba_spec_store_indices", None)
+        spec_load_indices = getattr(attn_metadata, "mamba_spec_load_indices", None)
+        if spec_store_indices is not None:
+            spec_store_indices = self._select_cache_group(spec_store_indices)
+            spec_load_indices = self._select_cache_group(spec_load_indices)
 
         conv_state = self.kv_cache[0]
         ssm_state = self.kv_cache[1]
@@ -112,8 +118,18 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         padding_mask_flat = getattr(attn_metadata, "padding_mask_flat", None)
 
         if not is_prompt:
-            num_decodes = (state_indices.numel() if state_indices is not None else
-                           (query_start_loc.numel() - 1 if query_start_loc is not None else num_tokens))
+            # Real (non-padded) decode request count. HPU decode bucketing
+            # pads the batch to the bucket size, so state_indices.numel()
+            # (and query_start_loc.numel() - 1) count PADDED rows, not
+            # requests, whenever the batch is not full. Prefer the exact
+            # host count shipped on the attention metadata; the resolution
+            # order and fallback semantics live in real_decode_request_count.
+            num_decodes = real_decode_request_count(
+                state_indices=state_indices,
+                query_start_loc=query_start_loc,
+                num_tokens=num_tokens,
+                shipped_count=getattr(attn_metadata, "num_real_input_reqs", None),
+            )
         else:
             num_decodes = 0
 
@@ -138,11 +154,13 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 initial_state = torch.where(keep.view(-1, 1, 1, 1), initial_state, torch.zeros_like(initial_state))
 
         return (is_prompt, conv_state, ssm_state, state_indices, query_start_loc, has_initial_state, padding_mask_flat,
-                num_decodes, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state, store_indices)
+                num_decodes, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state, store_indices,
+                spec_load_indices, spec_store_indices)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
+        gdn_step_meta: tuple | None = None,
     ) -> torch.Tensor:
         """HPU compile-friendly GDN forward.
 
@@ -150,18 +168,37 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         drives the HPU conv1d + GDN kernels directly with
         ``HPUAttentionMetadataV1``.
 
-        Return-based since upstream vLLM #46998 (300e33797f) dropped the
-        ``output`` in-place buffer; caller now does
-        ``hidden_states = self.linear_attn(hidden_states=...)``.
+        When ``gdn_step_meta`` is pre-extracted once at the model boundary,
+        the entire decode layer runs with zero graph breaks inside
+        ``torch.compile``.
         """
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
         num_tokens = hidden_states.size(0)
 
-        # === Metadata extraction (natural graph break) ===============
-        (is_prompt, conv_state, ssm_state, state_indices, query_start_loc, has_initial_state, padding_mask_flat,
-         num_decodes, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state,
-         store_indices) = self._extract_metadata(num_tokens)
+        if gdn_step_meta is not None:
+            if len(gdn_step_meta) >= 11:
+                (is_prompt, state_indices, store_indices, query_start_loc, has_initial_state, padding_mask_flat,
+                 mamba_block_size, prefill_num_seqs, prefill_seq_len, spec_load_indices,
+                 spec_store_indices) = gdn_step_meta
+            else:
+                (is_prompt, state_indices, store_indices, query_start_loc, has_initial_state, padding_mask_flat,
+                 mamba_block_size, prefill_num_seqs, prefill_seq_len) = gdn_step_meta
+                spec_load_indices = None
+                spec_store_indices = None
+            conv_state = self.kv_cache[0]
+            ssm_state = self.kv_cache[1]
+            initial_state = None
+            if is_prompt and state_indices is not None:
+                initial_state = ssm_state.index_select(0, state_indices.long()).contiguous()
+                if has_initial_state is not None:
+                    keep = (has_initial_state.bool().view(-1) & (state_indices.reshape(-1) != 0))
+                    initial_state = torch.where(keep.view(-1, 1, 1, 1), initial_state, torch.zeros_like(initial_state))
+        else:
+            # Fallback metadata extraction (single dynamo-disabled break)
+            (is_prompt, conv_state, ssm_state, state_indices, query_start_loc, has_initial_state, padding_mask_flat,
+             _num_decodes, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state,
+             store_indices, spec_load_indices, spec_store_indices) = self._extract_metadata(num_tokens)
 
         # === Part 1: Input Projection ================================
         if hasattr(self, 'in_proj_qkv'):
@@ -270,39 +307,70 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
         else:
             # === Part 2b: Decode =====================================
+            # NOTE: the conv/GDN decode kernels below are row-aligned: they
+            # expect one cache index per PADDED batch row and route pad rows
+            # to the reserved terminal cache row themselves (remainder
+            # routing in ops/causal_conv1d_pytorch.py and
+            # ops/hpu_gdn_pytorch.py); only pad-row outputs are discarded.
+            # num_decodes is the real request count and deliberately does
+            # not trim these kernel arguments -- slicing them to the real
+            # count would break the kernels' row-alignment contract under
+            # bucket padding.
             g, beta = hpu_fused_gdn_gating(self.A_log, a, b, self.dt_bias)
 
             conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
-            mixed_qkv_conv = hpu_causal_conv1d_update(
-                x=mixed_qkv,
-                conv_state=conv_state,
-                weight=conv_weights,
-                bias=self.conv1d.bias,
-                activation=self.activation,
-                conv_state_indices=(state_indices[:num_decodes] if state_indices is not None else state_indices),
-                block_idx_last_scheduled_token=None,
-                initial_state_idx=None,
-                query_start_loc=query_start_loc,
-                validate_data=False,
-                # Read from the load slot, write to the store slot: they differ on
-                # the step whose token opens a new mamba block.
-                store_cache_indices=(store_indices[:num_decodes] if store_indices is not None else None),
-            )
-
-            query, key, value = self.rearrange_mixed_qkv(mixed_qkv_conv)
-
-            core_attn_out_result, _ = \
-                hpu_fused_recurrent_gated_delta_rule(
-                    q=query, k=key, v=value, g=g, beta=beta,
-                    initial_state=ssm_state,
-                    inplace_final_state=True,
-                    cu_seqlens=(
-                        query_start_loc[:num_decodes + 1]
-                        if query_start_loc is not None else None),
-                    ssm_state_indices=state_indices,
-                    use_qk_l2norm_in_kernel=True,
-                    ssm_store_indices=store_indices,
+            if spec_store_indices is not None and spec_load_indices is not None:
+                mixed_qkv_conv = hpu_causal_conv1d_update_spec(
+                    x=mixed_qkv,
+                    conv_state=conv_state,
+                    weight=conv_weights,
+                    bias=self.conv1d.bias,
+                    activation=self.activation,
+                    spec_load_indices=spec_load_indices,
+                    spec_store_indices=spec_store_indices,
                 )
+                query, key, value = self.rearrange_mixed_qkv(mixed_qkv_conv)
+                core_attn_out_result, _ = hpu_fused_recurrent_gated_delta_rule_spec(
+                    q=query,
+                    k=key,
+                    v=value,
+                    g=g,
+                    beta=beta,
+                    initial_state=ssm_state,
+                    spec_load_indices=spec_load_indices,
+                    spec_store_indices=spec_store_indices,
+                    use_qk_l2norm_in_kernel=True,
+                )
+            else:
+                mixed_qkv_conv = hpu_causal_conv1d_update(
+                    x=mixed_qkv,
+                    conv_state=conv_state,
+                    weight=conv_weights,
+                    bias=self.conv1d.bias,
+                    activation=self.activation,
+                    conv_state_indices=state_indices,
+                    block_idx_last_scheduled_token=None,
+                    initial_state_idx=None,
+                    query_start_loc=query_start_loc,
+                    validate_data=False,
+                    # Read from the load slot, write to the store slot: they differ on
+                    # the step whose token opens a new mamba block.
+                    # Row-aligned kernels: one cache index per padded batch row.
+                    store_cache_indices=store_indices,
+                )
+
+                query, key, value = self.rearrange_mixed_qkv(mixed_qkv_conv)
+
+                core_attn_out_result, _ = \
+                    hpu_fused_recurrent_gated_delta_rule(
+                        q=query, k=key, v=value, g=g, beta=beta,
+                        initial_state=ssm_state,
+                        inplace_final_state=True,
+                        cu_seqlens=query_start_loc,
+                        ssm_state_indices=state_indices,
+                        use_qk_l2norm_in_kernel=True,
+                        ssm_store_indices=store_indices,
+                    )
 
             non_spec_out = core_attn_out_result.squeeze(0)
             if non_spec_out.shape[0] == core_attn_out.shape[0]:

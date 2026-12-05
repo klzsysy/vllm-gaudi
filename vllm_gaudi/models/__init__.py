@@ -101,3 +101,14 @@ def register_model():
     import vllm_gaudi.models.qwen3_5  # noqa: F401
     import vllm_gaudi.models.kimi_k25_vit  # noqa: F401
     import vllm_gaudi.models.kimi_k25  # noqa: F401
+
+    ModelRegistry.register_model("Qwen4MoeForConditionalGeneration",
+                                 "vllm_gaudi.models.qwen4_moe:HpuQwen4MoeForConditionalGeneration")
+    ModelRegistry.register_model("Qwen4ExpForConditionalGeneration",
+                                 "vllm_gaudi.models.qwen4_moe:HpuQwen4MoeForConditionalGeneration")
+    ModelRegistry.register_model("Qwen4ExpForCausalLM",
+                                 "vllm_gaudi.models.qwen4_moe:HpuQwen4MoeForCausalLM")
+    ModelRegistry.register_model("Qwen4ExpMTP",
+                                 "vllm_gaudi.models.qwen4_moe:HpuQwen4MoeMTP")
+    ModelRegistry.register_model("Qwen4MoeMTP",
+                                 "vllm_gaudi.models.qwen4_moe:HpuQwen4MoeMTP")

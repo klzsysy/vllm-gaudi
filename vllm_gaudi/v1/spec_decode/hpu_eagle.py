@@ -25,6 +25,7 @@ class HpuEagleProposer(EagleProposer):
         # [num_seq, total_blocks]
         block_table_cpu_tensor,
         model_runner,
+        skip_extra_drafts: bool = False,
     ):
         # For decode, the virtual batch_size is batch size * num_tokens
         # and the seq_len is always 1
@@ -45,8 +46,13 @@ class HpuEagleProposer(EagleProposer):
             attn_metadata=common_attn_metadata,
         )
 
-        # All MTP related method names are now unified to "mtp"
-        if self.method == "mtp":
+        # All MTP related method names are now unified to "mtp".
+        # Scheme A MTP models (e.g. Qwen4ExpMTP) emit a 2-tuple
+        # (sample_hidden_states [T, H], multi_hidden [T, hc*H]).
+        is_dual_stream = isinstance(ret_hidden_states, tuple)
+        if is_dual_stream:
+            last_hidden_states, hidden_states = ret_hidden_states
+        elif self.method == "mtp":
             last_hidden_states = ret_hidden_states
             hidden_states = last_hidden_states
         else:
@@ -55,16 +61,25 @@ class HpuEagleProposer(EagleProposer):
         sample_hidden_states = last_hidden_states[last_token_indices]
         logits = self.model.compute_logits(sample_hidden_states)
 
-        # Early exit if there is only one draft token to be generated.
+        # Early exit if there is only one draft token to be generated, or if
+        # this is a non-finishing prefill chunk whose drafts will be discarded
+        # (step 0 above already populated the drafter's KV cache for the chunk).
         if self.num_speculative_tokens == 1:
             draft_token_ids = logits.argmax(dim=-1)
             return draft_token_ids.view(-1, 1)
+        if skip_extra_drafts:
+            draft_token_ids = logits.argmax(dim=-1)
+            return draft_token_ids.view(-1, 1).expand(-1, self.num_speculative_tokens).contiguous()
 
-        # [num_tokens, 1]
-        target_positions = target_positions.view(-1)
+        # Handle both 1D/2D [T, 1] positions and 3D MRoPE [3, T] positions.
+        if (target_positions.ndim == 2 and target_positions.shape[0] == 3
+                and target_positions.shape[1] == last_hidden_states.shape[0]):
+            target_positions_1d = target_positions[0].reshape(-1)
+        else:
+            target_positions_1d = target_positions.reshape(-1)
         # [batch_size]
-        positions = target_positions[last_token_indices]
-        if self.method == "mtp":
+        positions = target_positions_1d[last_token_indices]
+        if self.method == "mtp" and not is_dual_stream:
             hidden_states = target_hidden_states.view(-1, target_hidden_states.shape[-1])
         else:
             hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
@@ -78,9 +93,48 @@ class HpuEagleProposer(EagleProposer):
         draft_token_ids_list = [draft_token_ids]
 
         # Positions used by prepare_attn_metadata needs to be cpu because
-        # compile only mode for warmup will not do any real computations
-        target_positions_cpu = target_positions.cpu()
-        positions_cpu = target_positions_cpu[last_token_indices.cpu()]
+        # compile only mode for warmup will not do any real computations.
+        # For MRoPE models with multimodal position deltas (Qwen4), use the
+        # logical KV positions for block-table/slot indexing while advancing
+        # RoPE positions separately.
+        qsa_logical_pos = getattr(common_attn_metadata, "qsa_logical_positions", None)
+        last_idx_cpu = last_token_indices.cpu()
+        if qsa_logical_pos is not None:
+            positions_cpu = qsa_logical_pos.reshape(-1).cpu()[last_idx_cpu].to(torch.int64)
+        else:
+            positions_cpu = target_positions_1d.cpu()[last_idx_cpu].to(torch.int64)
+
+        # For Qwen4 MTP, track the QSA indexer ring buffer slot across multi-step
+        # speculative drafts using dedicated scratch slots so unverified drafts
+        # never overwrite committed prefix ring buffers.
+        draft_qsa_load = None
+        draft_qsa_scratch = None
+        if getattr(model_runner, "is_qwen4", False):
+            drafter_inner = getattr(self.model, "model", None)
+            if hasattr(drafter_inner, "model"):
+                drafter_inner = drafter_inner.model
+            scratch_base = int(getattr(drafter_inner, "_draft_ring_scratch_base", 0))
+            gid = int(getattr(drafter_inner, "_gdn_cache_group_id_cpu", 0))
+            if scratch_base > 0:
+                is_prompt_step = bool(getattr(common_attn_metadata, "is_prompt", False))
+                spec_store = None if is_prompt_step else getattr(common_attn_metadata, "mamba_spec_store_indices", None)
+                if spec_store is not None:
+                    ss_g = spec_store[gid] if spec_store.ndim > 2 else spec_store  # [B, S]
+                    ss_flat = ss_g.reshape(-1)
+                    if ss_flat.numel() > 0:
+                        draft_qsa_load = ss_flat.index_select(
+                            0, last_token_indices.clamp(0, ss_flat.numel() - 1)
+                        ).to(torch.int32)
+                else:
+                    store_all = getattr(common_attn_metadata, "store_indices_tensor", None)
+                    if store_all is not None:
+                        st_g = store_all[gid] if store_all.ndim > 1 else store_all
+                        if st_g.numel() >= batch_size:
+                            draft_qsa_load = st_g[:batch_size].to(torch.int32)
+                if draft_qsa_load is not None:
+                    draft_qsa_scratch = (
+                        scratch_base + torch.arange(batch_size, dtype=torch.int32, device=self.device)
+                    )
 
         # Decode 1 token each time
         for token_index in range(self.num_speculative_tokens - 1):
@@ -96,7 +150,17 @@ class HpuEagleProposer(EagleProposer):
 
             # Prepare the attn metadata
             positions_cpu += 1
-            attn_metadata = self.prepare_attn_metadata(block_table_cpu_tensor, positions_cpu, model_runner)
+            step_qsa_load = (
+                (draft_qsa_load if token_index == 0 else draft_qsa_scratch)
+                if draft_qsa_scratch is not None else None
+            )
+            attn_metadata = self.prepare_attn_metadata(
+                block_table_cpu_tensor,
+                positions_cpu,
+                model_runner,
+                load_indices_tensor=step_qsa_load,
+                store_indices_tensor=draft_qsa_scratch,
+            )
 
             # [batch_size, 1]
             input_ids = input_ids.view(-1, 1)
@@ -113,7 +177,9 @@ class HpuEagleProposer(EagleProposer):
                 inputs_embeds=inputs_embeds,
                 attn_metadata=attn_metadata,
             )
-            if self.method == "mtp":
+            if isinstance(ret_hidden_states, tuple):
+                last_hidden_states, hidden_states = ret_hidden_states
+            elif self.method == "mtp":
                 last_hidden_states = ret_hidden_states
                 hidden_states = ret_hidden_states
             else:
@@ -166,9 +232,11 @@ class HpuEagleProposer(EagleProposer):
             block_table_cpu_tensor,
             # CPU tensor: [batch_size]
             positions,
-            model_runner):
+            model_runner,
+            load_indices_tensor=None,
+            store_indices_tensor=None):
         # Prepare attn metadata on CPU. (Improve for pure HPU based attn metadata preparation)
-        block_size = model_runner.block_size
+        block_size = model_runner.attn_block_size
         batch_size = positions.shape[0]
         exceeds_max_model_len = positions >= self.max_model_len
         clamped_positions = torch.where(exceeds_max_model_len, 0, positions)
@@ -183,17 +251,19 @@ class HpuEagleProposer(EagleProposer):
         # positions are the context lengths, and we need +1 for num_blocks
         num_blocks = torch.ceil((positions + 1) / block_size).int()
         num_blocks = num_blocks[:num_seq].tolist()
+        max_cols = block_table_cpu_tensor.shape[1]
         block_tables_list = []
         for i, n in enumerate(num_blocks):
-            seq_block_table = block_table_cpu_tensor[i, :n].tolist()
-            assert len(seq_block_table) == n
+            n_clamped = max(1, min(int(n), max_cols))
+            seq_block_table = block_table_cpu_tensor[i, :n_clamped].tolist()
+            assert len(seq_block_table) == n_clamped
             block_tables_list.append(seq_block_table)
         # Needs to be resolved by defragmenter
         block_tables_list = model_runner.defragmenter.resolve_all(block_tables_list)
 
         # Compute slot mapping in [batch_size, 1] shape
         clamped_positions = clamped_positions.view(-1, 1)
-        block_numbers = clamped_positions // block_size
+        block_numbers = (clamped_positions // block_size).clamp(0, max_cols - 1)
 
         # Limit with num_seq because block_table_cpu_tensor is in the shape [num_seq, x]
         block_numbers = block_numbers.to(torch.int64)[:num_seq]
@@ -215,13 +285,32 @@ class HpuEagleProposer(EagleProposer):
             model_runner.get_habana_paged_attn_buffers(
                 block_tables_list,
                 slot_mapping.tolist(),
-                batch_size
+                batch_size,
+                block_size=block_size,
             )
 
         block_list_device = async_h2d_copy(block_list, device=self.device)
         block_usage_device = async_h2d_copy(block_usage, device=self.device)
         block_groups_device = async_h2d_copy(block_groups, device=self.device)
         slot_mapping_device = async_h2d_copy(slot_mapping, device=self.device)
+
+        qsa_block_table_device = None
+        qsa_logical_positions_device = None
+        if getattr(model_runner, "is_qwen4", False):
+            max_qsa_blks = max((len(bt) for bt in block_tables_list), default=1)
+            qsa_blk_bucket = 4
+            while qsa_blk_bucket < max_qsa_blks:
+                qsa_blk_bucket *= 2
+            qsa_bt_cpu = torch.zeros((batch_size, qsa_blk_bucket), dtype=torch.int32)
+            for row_i, bt in enumerate(block_tables_list[:batch_size]):
+                if bt:
+                    qsa_bt_cpu[row_i, :len(bt)] = torch.tensor(
+                        [max(0, int(b)) for b in bt], dtype=torch.int32)
+            qsa_pos_cpu = clamped_positions.to(torch.int32).clone()
+            if num_seq < batch_size:
+                qsa_pos_cpu[num_seq:] = -1
+            qsa_block_table_device = async_h2d_copy(qsa_bt_cpu, dtype=torch.int32, device=self.device)
+            qsa_logical_positions_device = async_h2d_copy(qsa_pos_cpu, dtype=torch.int32, device=self.device)
 
         common_attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
             block_list=block_list_device,
@@ -236,6 +325,10 @@ class HpuEagleProposer(EagleProposer):
             chunked_block_list=None,
             chunked_block_usage=None,
             chunked_block_groups=None,
+            load_indices_tensor=load_indices_tensor,
+            store_indices_tensor=store_indices_tensor,
+            qsa_block_table=qsa_block_table_device,
+            qsa_logical_positions=qsa_logical_positions_device,
         )
 
         return common_attn_metadata

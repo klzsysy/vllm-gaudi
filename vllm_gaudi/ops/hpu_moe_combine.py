@@ -141,3 +141,276 @@ def gather_silu_fp8_moe(
     gathered_weights = gate_weights.index_select(1, gather_ids).t()  # [G, T]
     out = (expert_outputs * gathered_weights.unsqueeze(-1)).sum(0)  # [T, H] f32
     return out.to(x.dtype)
+
+
+def gather_silu_bf16_moe(
+    layer,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Active-expert gathered BF16 SiLU MoE for low-concurrency decode.
+
+    For large-expert-count MoE models (e.g. 256 experts, top-8) at small token
+    counts (BS <= 8), reads only ``G = min(E_local, T * K)`` expert weights from
+    HBM (<= 8 experts at BS=1 -> 32x less HBM traffic than scanning all 256
+    experts) and executes two fused MME GEMMs with static shapes suitable for
+    both eager mode and ``torch.compile``.
+    """
+    import torch.nn.functional as F
+
+    tokens, hidden_size = x.shape
+    num_topk = topk_ids.shape[-1]
+    w13 = layer.w13_weight  # [E_local, 2I, H] bf16
+    w2 = layer.w2_weight  # [E_local, H, I] bf16
+    local_experts = w13.shape[0]
+    intermediate_size = w13.shape[1] // 2
+    experts_min = int(layer.moe_config.ep_rank * layer.local_num_experts)
+
+    if tokens == 1:
+        # Ultra-lean BS=1 decode path: gather exactly the K routed experts
+        # directly without scatter_add / topk-over-E / sort overhead.
+        local_ids = topk_ids[0] - experts_min  # [K]
+        in_range = (local_ids >= 0) & (local_ids < local_experts)
+        safe_ids = torch.where(in_range, local_ids, torch.zeros_like(local_ids)).long()
+        safe_weights = torch.where(in_range, topk_weights[0], torch.zeros_like(topk_weights[0])).float()
+
+        w13_g = w13.index_select(0, safe_ids)  # [K, 2I, H]
+        w2_g = w2.index_select(0, safe_ids)  # [K, H, I]
+
+        # Single wide zero-copy BF16 MME GEMM: [1, H] @ [K*2I, H]^T -> [K, 2I].
+        # Avoids materializing a [H, K*2I] transposed weight copy (~1.3 GiB/tok across 40L).
+        projected = F.linear(x, w13_g.reshape(-1, hidden_size)).view(num_topk, 2 * intermediate_size)
+        gate, up = projected[:, :intermediate_size], projected[:, intermediate_size:]
+        act = (F.silu(gate.float()) * up.float()).to(x.dtype)  # [K, I]
+
+        # Single batched BF16 MME GEMM: [K, 1, I] @ [K, I, H] -> [K, H]
+        expert_out = torch.bmm(act.unsqueeze(1), w2_g.transpose(1, 2)).squeeze(1)
+        out = (expert_out.float() * safe_weights.unsqueeze(-1)).sum(dim=0, keepdim=True)
+        return out.to(x.dtype)
+
+    # Multi-token low-concurrency decode path (2 <= T <= max_tokens): static G = min(E, T*K).
+    local_ids = topk_ids - experts_min  # [T, K]
+    in_range = (local_ids >= 0) & (local_ids < local_experts)
+    safe_ids = torch.where(in_range, local_ids, torch.zeros_like(local_ids)).long()
+    safe_weights = torch.where(in_range, topk_weights, torch.zeros_like(topk_weights)).float()
+    gate_weights = x.new_zeros(tokens, local_experts, dtype=torch.float32)
+    gate_weights.scatter_add_(1, safe_ids, safe_weights)  # [T, E_local]
+
+    gathered_experts = min(local_experts, tokens * num_topk)
+    hit_counts = (gate_weights != 0).float().sum(0)  # [E_local]
+    gather_ids = torch.topk(hit_counts, gathered_experts, sorted=False).indices  # [G]
+
+    w13_g = w13.index_select(0, gather_ids)  # [G, 2I, H]
+    w2_g = w2.index_select(0, gather_ids)  # [G, H, I]
+
+    projected = (
+        F.linear(x, w13_g.reshape(-1, hidden_size))
+        .view(tokens, gathered_experts, 2 * intermediate_size)
+        .permute(1, 0, 2)
+    )
+    gate, up = projected[..., :intermediate_size], projected[..., intermediate_size:]
+    act = (F.silu(gate.float()) * up.float()).to(x.dtype)  # [G, T, I]
+
+    expert_out = torch.bmm(act, w2_g.transpose(1, 2))  # [G, T, H]
+    gathered_weights = gate_weights.index_select(1, gather_ids).t()  # [G, T]
+    out = (expert_out.float() * gathered_weights.unsqueeze(-1)).sum(0)  # [T, H]
+    return out.to(x.dtype)
+
+
+GAUDI2_FP8_MAX = 224.0
+
+
+def gaudi2_dynamic_fp8_quant(
+    x: torch.Tensor,
+    fp8_max: float = GAUDI2_FP8_MAX,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row dynamic FP8 quantization clamped to Gaudi2-safe ``fp8_max`` (224.0).
+
+    Returns ``(x_fp8, x_scale_inv)`` where ``x_scale_inv`` has shape
+    ``(*x.shape[:-1], 1)`` in ``float32`` so ``x ≈ x_fp8 * x_scale_inv``.
+    """
+    if x.device.type == "hpu":
+        scale = (x.abs().amax(dim=-1, keepdim=True) + 1e-8) / fp8_max
+        x_fp8 = torch.ops.hpu.cast_to_fp8_v2(
+            x, 1.0 / scale, False, False, torch.float8_e4m3fn
+        )[0]
+        return x_fp8, scale.float()
+
+    xf = x.float()
+    scale = (xf.abs().amax(dim=-1, keepdim=True) + 1e-8) / fp8_max
+    x_fp8 = (xf / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+    return x_fp8, scale
+
+
+def gaudi2_fp8_linear(
+    x: torch.Tensor,
+    weight_fp8: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    fp8_max: float = GAUDI2_FP8_MAX,
+) -> torch.Tensor:
+    """Native Gaudi2 per-channel FP8 linear (``x @ weight^T``) with CPU fallback."""
+    orig_shape = x.shape
+    x2d = x.reshape(-1, orig_shape[-1])
+    x_fp8, x_scale = gaudi2_dynamic_fp8_quant(x2d, fp8_max=fp8_max)
+
+    if x2d.device.type == "hpu":
+        out = torch.ops.hpu.fp8_gemm_v2(
+            A=x_fp8,
+            trans_A=False,
+            B=weight_fp8,
+            trans_B=True,
+            D=None,
+            out_dtype=x.dtype,
+            A_scale_inv=x_scale,
+            B_scale_inv=weight_scale_inv,
+            bias=bias,
+            accumulate=False,
+        )
+    else:
+        import torch.nn.functional as F
+
+        x_dq = x_fp8.float() * x_scale
+        w_dq = weight_fp8.float() * weight_scale_inv.float().unsqueeze(-1)
+        out = F.linear(
+            x_dq,
+            w_dq,
+            bias.float() if bias is not None else None,
+        ).to(x.dtype)
+
+    return out.reshape(*orig_shape[:-1], weight_fp8.shape[0])
+
+
+def gather_silu_gaudi2_fp8_moe(
+    w13_fp8: torch.Tensor,
+    w13_scale_inv: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale_inv: torch.Tensor,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    ep_rank: int = 0,
+    fp8_max: float = GAUDI2_FP8_MAX,
+) -> torch.Tensor:
+    """Both-GEMM native Gaudi2 FP8 gathered-expert SiLU MoE for ``T <= 32``.
+
+    Unlike :func:`gather_silu_fp8_moe` (which dequantizes ``w2`` to FP32), this
+    kernel executes BOTH the up/gate GEMM (zero-copy wide ``fp8_gemm_v2`` with
+    ``trans_B=True``) AND the down GEMM (3D batched ``fp8_gemm_v2`` with dynamic
+    per-row FP8 quantization of ``silu(gate) * up``) in native Gaudi2 FP8, with
+    FP32 accumulation and weighted reduce. Measured 13-23x faster than
+    ``VllmMixtureOfExpertsOpFP8PerChannel`` and 2-3.3x faster than BF16 MoE for
+    256-expert top-8 at ``T <= 32`` with cosine similarity >= 0.9975.
+    """
+    import torch.nn.functional as F
+
+    tokens, hidden_size = x.shape
+    num_topk = topk_ids.shape[-1]
+    local_experts = w13_fp8.shape[0]
+    intermediate_size = w13_fp8.shape[1] // 2
+    experts_min = int(ep_rank * local_experts)
+    is_hpu = x.device.type == "hpu"
+
+    if tokens == 1:
+        local_ids = topk_ids[0] - experts_min  # [K]
+        in_range = (local_ids >= 0) & (local_ids < local_experts)
+        safe_ids = torch.where(in_range, local_ids, torch.zeros_like(local_ids)).long()
+        safe_weights = torch.where(
+            in_range, topk_weights[0], torch.zeros_like(topk_weights[0])
+        ).float()
+
+        w13_g = w13_fp8.index_select(0, safe_ids)  # [K, 2I, H] fp8
+        s13_g = w13_scale_inv.index_select(0, safe_ids)  # [K, 2I] f32
+        w2_g = w2_fp8.index_select(0, safe_ids)  # [K, H, I] fp8
+        s2_g = w2_scale_inv.index_select(0, safe_ids)  # [K, H] f32
+
+        # Zero-copy wide FP8 GEMM: [1, H] @ [K*2I, H]^T -> [K, 2I].
+        projected = gaudi2_fp8_linear(
+            x,
+            w13_g.reshape(-1, hidden_size),
+            s13_g.reshape(-1),
+            fp8_max=fp8_max,
+        ).view(num_topk, 2 * intermediate_size)
+        gate = projected[:, :intermediate_size]
+        up = projected[:, intermediate_size:]
+        act = (F.silu(gate.float()) * up.float()).to(x.dtype)  # [K, I]
+
+        # 3D batched FP8 GEMM: [K, 1, I] @ [K, H, I]^T -> [K, 1, H].
+        act_fp8, act_scale = gaudi2_dynamic_fp8_quant(act, fp8_max=fp8_max)
+        if is_hpu:
+            expert_out = torch.ops.hpu.fp8_gemm_v2(
+                A=act_fp8.unsqueeze(1),
+                trans_A=False,
+                B=w2_g,
+                trans_B=True,
+                D=None,
+                out_dtype=x.dtype,
+                A_scale_inv=act_scale.unsqueeze(1),
+                B_scale_inv=s2_g.unsqueeze(1),
+                bias=None,
+                accumulate=False,
+            ).squeeze(1)  # [K, H]
+        else:
+            act_dq = (act_fp8.float() * act_scale).unsqueeze(1)  # [K, 1, I]
+            w2_dq = w2_g.float() * s2_g.float().unsqueeze(-1)  # [K, H, I]
+            expert_out = torch.bmm(act_dq, w2_dq.transpose(1, 2)).squeeze(1)
+
+        out = (expert_out.float() * safe_weights.unsqueeze(-1)).sum(dim=0, keepdim=True)
+        return out.to(x.dtype)
+
+    # Multi-token decode path (2 <= T <= 32): static G = min(E, T * K).
+    local_ids = topk_ids - experts_min  # [T, K]
+    in_range = (local_ids >= 0) & (local_ids < local_experts)
+    safe_ids = torch.where(in_range, local_ids, torch.zeros_like(local_ids)).long()
+    safe_weights = torch.where(
+        in_range, topk_weights, torch.zeros_like(topk_weights)
+    ).float()
+    gate_weights = x.new_zeros(tokens, local_experts, dtype=torch.float32)
+    gate_weights.scatter_add_(1, safe_ids, safe_weights)  # [T, E_local]
+
+    gathered_experts = min(local_experts, tokens * num_topk)
+    hit_counts = (gate_weights != 0).float().sum(0)  # [E_local]
+    gather_ids = torch.topk(hit_counts, gathered_experts, sorted=False).indices  # [G]
+
+    w13_g = w13_fp8.index_select(0, gather_ids)  # [G, 2I, H]
+    s13_g = w13_scale_inv.index_select(0, gather_ids)  # [G, 2I]
+    w2_g = w2_fp8.index_select(0, gather_ids)  # [G, H, I]
+    s2_g = w2_scale_inv.index_select(0, gather_ids)  # [G, H]
+
+    projected = (
+        gaudi2_fp8_linear(
+            x,
+            w13_g.reshape(-1, hidden_size),
+            s13_g.reshape(-1),
+            fp8_max=fp8_max,
+        )
+        .view(tokens, gathered_experts, 2 * intermediate_size)
+        .permute(1, 0, 2)
+    )  # [G, T, 2I]
+    gate = projected[..., :intermediate_size]
+    up = projected[..., intermediate_size:]
+    act = (F.silu(gate.float()) * up.float()).to(x.dtype)  # [G, T, I]
+
+    act_fp8, act_scale = gaudi2_dynamic_fp8_quant(act, fp8_max=fp8_max)  # [G, T, I], [G, T, 1]
+    if is_hpu:
+        expert_out = torch.ops.hpu.fp8_gemm_v2(
+            A=act_fp8,
+            trans_A=False,
+            B=w2_g,
+            trans_B=True,
+            D=None,
+            out_dtype=x.dtype,
+            A_scale_inv=act_scale,
+            B_scale_inv=s2_g.unsqueeze(1),
+            bias=None,
+            accumulate=False,
+        )  # [G, T, H]
+    else:
+        act_dq = act_fp8.float() * act_scale  # [G, T, I]
+        w2_dq = w2_g.float() * s2_g.float().unsqueeze(-1)  # [G, H, I]
+        expert_out = torch.bmm(act_dq, w2_dq.transpose(1, 2))  # [G, T, H]
+
+    gathered_weights = gate_weights.index_select(1, gather_ids).t()  # [G, T]
+    out = (expert_out.float() * gathered_weights.unsqueeze(-1)).sum(0)  # [T, H]
+    return out.to(x.dtype)

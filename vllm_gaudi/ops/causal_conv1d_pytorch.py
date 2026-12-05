@@ -527,3 +527,71 @@ def hpu_causal_conv1d_fn_update(
         conv_states[safe_store_idx, -state_len:, :] = new_state.transpose(-1, -2)
 
     return out.to(original_dtype)
+
+
+def hpu_causal_conv1d_update_spec(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    activation: bool | str | None,
+    spec_load_indices: torch.Tensor,
+    spec_store_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-graph-break speculative decode conv1d update for GDN/Mamba.
+
+    Reads each request's incoming ``state_len`` history from the trailing
+    ``-state_len:`` slice of ``conv_state[spec_load_indices[b]]`` (matching
+    ``hpu_causal_conv1d_fn`` prefill layout), applies depthwise causal conv1d
+    across ``S = spec_store_indices.shape[-1]`` verify tokens, and writes the
+    exact post-token-``t`` history into ``conv_state[spec_store_indices[b, t], -state_len:, :]``
+    for every ``t in range(S)``.
+
+    Args:
+        x: ``[B * S, dim]`` request-major input tokens.
+        conv_state: ``[num_slots, window_len, dim]`` where ``window_len >= width - 1``.
+        weight: ``[dim, width]`` depthwise kernel weights.
+        spec_load_indices: ``[B]`` incoming state slot per request.
+        spec_store_indices: ``[B, S]`` outgoing state slot per (request, verify_pos).
+    """
+    activation = _normalize_activation(activation)
+    original_dtype = x.dtype
+    work_dtype = conv_state.dtype
+    dim, width = weight.shape
+    state_len = max(width - 1, 0)
+    bsz, num_tokens = spec_store_indices.shape
+    num_slots = conv_state.shape[0]
+
+    load_raw = spec_load_indices.reshape(bsz).long()
+    safe_load = torch.remainder(load_raw, num_slots)
+    init_state = conv_state.index_select(0, safe_load)[:, -state_len:, :]  # [B, state_len, dim]
+    valid_load = (load_raw > 0).view(bsz, 1, 1)
+    init_state = torch.where(valid_load, init_state, torch.zeros_like(init_state))
+
+    x_work = x.to(work_dtype).reshape(bsz, num_tokens, dim).transpose(1, 2)  # [B, dim, S]
+    seq_input = torch.cat([init_state.transpose(1, 2), x_work], dim=2)  # [B, dim, state_len + S]
+
+    weight_work = weight.to(work_dtype)
+    bias_work = bias.to(work_dtype) if bias is not None else None
+    seq_out = _depthwise_conv1d_tpc(seq_input, weight_work, bias_work)  # [B, dim, S]
+    seq_out = _apply_activation(seq_out, activation)
+
+    # Save exact post-token-t state into spec_store_indices[:, t] for every t in 0..S-1.
+    post_states = [
+        seq_input[:, :, t + 1 : t + 1 + state_len].transpose(1, 2)
+        for t in range(num_tokens)
+    ]  # each [B, state_len, dim]
+    all_states = torch.stack(post_states, dim=1).reshape(bsz * num_tokens, state_len, dim)
+    safe_store = torch.remainder(spec_store_indices.reshape(bsz * num_tokens).long(), num_slots)
+    with torch.no_grad():
+        if conv_state.shape[1] == state_len:
+            conv_state.index_copy_(0, safe_store, all_states)
+        else:
+            pad_prefix = torch.zeros(
+                (bsz * num_tokens, conv_state.shape[1] - state_len, dim),
+                dtype=conv_state.dtype,
+                device=conv_state.device,
+            )
+            conv_state.index_copy_(0, safe_store, torch.cat([pad_prefix, all_states], dim=1))
+
+    return seq_out.transpose(1, 2).reshape(bsz * num_tokens, dim).to(original_dtype)

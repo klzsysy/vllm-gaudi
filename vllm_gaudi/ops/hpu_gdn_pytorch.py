@@ -678,6 +678,93 @@ def hpu_fused_recurrent_gated_delta_rule(
     )
 
 
+def hpu_fused_recurrent_gated_delta_rule_spec(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor | None,
+    initial_state: torch.Tensor,
+    spec_load_indices: torch.Tensor,
+    spec_store_indices: torch.Tensor,
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-graph-break speculative verification recurrent GDN for ``S = 1 + K`` tokens.
+
+    Reads each request's incoming state from ``initial_state[spec_load_indices[b]]``,
+    runs a statically unrolled ``S``-step recurrent GDN update in ``_GDN_COMPUTE_DTYPE``
+    (FP32 by default), and writes every intermediate post-token-``t`` state into
+    ``initial_state[spec_store_indices[b, t]]`` in one batched ``index_copy_``.
+
+    Shapes:
+        q, k: ``[1, B * S, H, K]`` (request-major)
+        v: ``[1, B * S, HV, V]``
+        g, beta: ``[1, B * S, HV]``
+        initial_state: ``[num_slots, HV, V, K]``
+        spec_load_indices: ``[B]``
+        spec_store_indices: ``[B, S]``
+    """
+    if beta is None:
+        beta = torch.ones_like(g)
+    if scale is None:
+        scale = k.shape[-1] ** -0.5
+
+    _, total_t, H, Kdim = q.shape
+    _, _, HV, Vdim = v.shape
+    bsz, num_tokens = spec_store_indices.shape
+    assert total_t == bsz * num_tokens, (
+        f"Expected total_t={bsz * num_tokens} (B={bsz}, S={num_tokens}), got {total_t}"
+    )
+
+    if H != HV:
+        repeat = HV // H
+        q = q.repeat_interleave(repeat, dim=2)
+        k = k.repeat_interleave(repeat, dim=2)
+        H = HV
+
+    num_slots = initial_state.shape[0]
+    load_raw = spec_load_indices.reshape(bsz).long()
+    safe_load = torch.remainder(load_raw, num_slots)
+    h = initial_state.index_select(0, safe_load).to(_GDN_COMPUTE_DTYPE)  # [B, HV, V, K]
+    valid_load = (load_raw > 0).view(bsz, 1, 1, 1)
+    h = torch.where(valid_load, h, torch.zeros_like(h))
+
+    qf = q.reshape(bsz, num_tokens, H, Kdim).to(_GDN_COMPUTE_DTYPE)
+    kf = k.reshape(bsz, num_tokens, H, Kdim).to(_GDN_COMPUTE_DTYPE)
+    vf = v.reshape(bsz, num_tokens, HV, Vdim).to(_GDN_COMPUTE_DTYPE)
+    gf = g.reshape(bsz, num_tokens, HV).to(torch.float32)
+    bf = beta.reshape(bsz, num_tokens, HV).to(_GDN_COMPUTE_DTYPE)
+
+    if use_qk_l2norm_in_kernel:
+        qf = _l2norm_last_dim(qf)
+        kf = _l2norm_last_dim(kf)
+
+    outs: list[torch.Tensor] = []
+    states: list[torch.Tensor] = []
+    for t in range(num_tokens):
+        qt = qf[:, t] * scale  # [B, HV, K]
+        kt = kf[:, t]          # [B, HV, K]
+        vt = vf[:, t]          # [B, HV, V]
+        gt = gf[:, t]          # [B, HV]
+        bt = bf[:, t]          # [B, HV]
+
+        h = h * torch.exp(gt).to(h.dtype).unsqueeze(-1).unsqueeze(-1)
+        proj = torch.matmul(h, kt.unsqueeze(-1)).squeeze(-1)
+        v_new = (vt - proj) * bt.unsqueeze(-1)
+        h = h + v_new.unsqueeze(-1) * kt.unsqueeze(2)
+        out_t = torch.matmul(h, qt.unsqueeze(-1)).squeeze(-1)
+        outs.append(out_t)
+        states.append(h)
+
+    all_states = torch.stack(states, dim=1).reshape(bsz * num_tokens, HV, Vdim, Kdim)
+    safe_store = torch.remainder(spec_store_indices.reshape(bsz * num_tokens).long(), num_slots)
+    initial_state.index_copy_(0, safe_store, all_states.to(initial_state.dtype))
+
+    out_all = torch.stack(outs, dim=1).reshape(1, bsz * num_tokens, HV, Vdim).to(v.dtype)
+    return out_all, initial_state
+
+
 @torch._dynamo.disable
 def _recurrent_general_path(
     q: torch.Tensor,

@@ -285,6 +285,24 @@ def _gather_swigluoai_moe(
     return acc
 
 
+_BF16_MOE_GATHER = os.environ.get("VLLM_HPU_BF16_MOE_GATHER", "1").strip().lower() not in ("0", "false", "no")
+_BF16_MOE_GATHER_MAX_TOKENS = int(os.environ.get("VLLM_HPU_BF16_MOE_GATHER_MAX_TOKENS", "32"))
+
+
+def _use_bf16_silu_gather(layer, x: torch.Tensor, topk_ids: torch.Tensor, activation: str) -> bool:
+    return (
+        _BF16_MOE_GATHER
+        and activation == "silu"
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and getattr(layer, "w13_bias", None) is None
+        and getattr(layer, "w2_bias", None) is None
+        and hasattr(layer, "w13_weight")
+        and hasattr(layer, "w2_weight")
+        and layer.w13_weight.shape[0] >= 64
+        and x.shape[0] <= _BF16_MOE_GATHER_MAX_TOKENS
+    )
+
+
 def _swigluoai_moe(
     layer,
     x: torch.Tensor,
@@ -578,6 +596,10 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 beta=self.swiglu_beta,
                 limit=self.swiglu_limit,
             )
+        elif _use_bf16_silu_gather(layer, x, topk_ids, activation):
+            from vllm_gaudi.ops.hpu_moe_combine import gather_silu_bf16_moe
+
+            output = gather_silu_bf16_moe(layer, x, topk_ids, topk_weights)
         else:
             output = layer.moe_op(
                 x,
@@ -671,6 +693,10 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 beta=self.swiglu_beta,
                 limit=self.swiglu_limit,
             )
+        elif _use_bf16_silu_gather(layer, x, topk_ids, activation):
+            from vllm_gaudi.ops.hpu_moe_combine import gather_silu_bf16_moe
+
+            output = gather_silu_bf16_moe(layer, x, topk_ids, topk_weights)
         else:
             output = layer.moe_op(
                 x,

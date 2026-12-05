@@ -20,10 +20,16 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
-from vllm.v1.kv_offload.cpu.gpu_worker import (
-    CPUOffloadingWorker,
-    SingleDirectionOffloadingHandler,
-)
+try:
+    from vllm.v1.kv_offload.cpu.worker import (
+        CPUOffloadingWorker,
+        SingleDirectionOffloadingHandler,
+    )
+except ImportError:
+    from vllm.v1.kv_offload.cpu.gpu_worker import (
+        CPUOffloadingWorker,
+        SingleDirectionOffloadingHandler,
+    )
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import OffloadingConnectorWorker
 

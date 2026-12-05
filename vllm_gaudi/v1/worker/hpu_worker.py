@@ -728,6 +728,45 @@ class HPUWorker(WorkerBase):
                     "real_attn=%s, real_mamba=%s).", (1 - factor) * 100, factor, format_bytes(padded_page),
                     format_bytes(real_attn), format_bytes(real_mamba))
                 available = adjusted
+        elif has_attn and has_gdn and not gdn_scales_with_blocks:
+            # Compact GDN without prefix caching allocates a fixed small state pool
+            # (max_reqs * spec_width * num_gdn_groups + 2 rows per shared layer pos).
+            # Subtract that exact fixed allocation from available KV memory so
+            # num_blocks stays safely within HBM even at 1M-token contexts.
+            gdn_specs = [
+                s for s in kv_cache_spec.values()
+                if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES
+            ]
+            if gdn_specs:
+                num_gdn_layers = len(gdn_specs)
+                real_mamba_per_layer = sum(
+                    math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(gdn_specs[0].shapes, gdn_specs[0].dtypes)
+                )
+                gdn_max_reqs = int(getattr(self.model_runner, "_gdn_max_reqs", self.scheduler_config.max_num_seqs))
+                spec_w = int(getattr(self.model_runner, "_compact_gdn_spec_width", 1))
+                # Shared across GDN groups: total elements = num_gdn_layers * (gdn_max_reqs * spec_w + 2).
+                compact_gdn_bytes = num_gdn_layers * (gdn_max_reqs * spec_w + 2) * real_mamba_per_layer
+                available = max(0, available - compact_gdn_bytes)
+                logger.info(
+                    "HPU compact GDN: reserved %s fixed state (%d layers, max_reqs=%d, spec_w=%d), "
+                    "%s remaining for Attention KV.",
+                    format_bytes(compact_gdn_bytes),
+                    num_gdn_layers,
+                    gdn_max_reqs,
+                    spec_w,
+                    format_bytes(available),
+                )
+
+        if getattr(self.model_runner, "is_qwen4", False):
+            # Reserve 3.5% of Attention KV budget for QSA compressed indexer caches
+            # ([num_kv_blocks+1, 32, 128] BF16 per QSA layer = ~3.125% of QSA KV).
+            qsa_comp_bytes = int(available * 0.035)
+            available = max(0, available - qsa_comp_bytes)
+            logger.info(
+                "Qwen4 QSA indexer: reserved %s (~3.5%%) for compressed key caches, %s remaining.",
+                format_bytes(qsa_comp_bytes),
+                format_bytes(available),
+            )
 
         if has_attn and has_standard_mamba:
             # Standard Mamba2 + ATN hybrids (e.g. Granite): the
