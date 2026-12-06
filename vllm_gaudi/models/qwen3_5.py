@@ -13,10 +13,11 @@ from vllm_gaudi.ops.hpu_gdn_pytorch import (
     hpu_fused_recurrent_gated_delta_rule,
     hpu_fused_recurrent_gated_delta_rule_spec,
 )
+from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
 from vllm_gaudi.v1.attention.backends.hpu_attn import real_decode_request_count
 
 
-def _save_ssm_state(core_attn_out, final_state, ssm_state, state_indices):
+def _save_ssm_state(core_attn_out, final_state, ssm_state, state_indices, pack_tpc_4x16: bool = False):
     """Persist GDN final_state into ssm_state cache for chunked prefill.
 
     Must be @torch._dynamo.disable because HPU torch.compile silently
@@ -25,7 +26,11 @@ def _save_ssm_state(core_attn_out, final_state, ssm_state, state_indices):
     the call — HPU drops dynamo-disabled calls whose results are unused.
     """
     safe_si = torch.remainder(state_indices, ssm_state.shape[0]).long()
-    ssm_state.index_copy_(0, safe_si, final_state.to(device=ssm_state.device, dtype=ssm_state.dtype))
+    to_save = final_state.to(device=ssm_state.device, dtype=ssm_state.dtype)
+    if pack_tpc_4x16:
+        vh = to_save.shape[1]
+        to_save = qtpc.pack_gdn_state_vk(to_save).view(-1, vh, 128, 128)
+    ssm_state.index_copy_(0, safe_si, to_save)
     return core_attn_out
 
 
@@ -47,6 +52,74 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
         self.qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
         self.z_size = self.value_dim // self.tp_size
+
+        # Optional Gaudi2 TPC-C fast decode buffers (populated by prepare_tpc_gdn()).
+        self._use_tpc_gdn: bool = False
+        self._tpc_kh: int = self.num_k_heads // self.tp_size
+        self._tpc_vh: int = self.num_v_heads // self.tp_size
+        self._tpc_has_bias: int = 0
+        self._tpc_gate_is_sigmoid: int = 0
+        self.register_buffer("_tpc_conv_w_t", None, persistent=False)
+        self.register_buffer("_tpc_conv_bias", None, persistent=False)
+        self.register_buffer("_tpc_g_decay", None, persistent=False)
+        self.register_buffer("_tpc_dt_bias", None, persistent=False)
+        self.register_buffer("_tpc_gdn_nw", None, persistent=False)
+
+    def prepare_tpc_gdn(self) -> bool:
+        """Enable fused Gaudi2 TPC-C GDN decode kernels when shapes & dtypes match."""
+        if not qtpc.available:
+            self._use_tpc_gdn = False
+            return False
+        norm_act = getattr(self.norm, "activation", "swish")
+        if (
+            self.gqa_interleaved_layout
+            or float(getattr(self, "beta_scale", 1.0)) != 1.0
+            or self.head_k_dim != 128
+            or self.head_v_dim != 128
+            or (self.qkv_size % 128) != 0
+            or self.conv1d.weight.shape[2] != 4
+            or self.activation not in ("silu", "swish")
+            or not getattr(self.norm, "norm_before_gate", True)
+            or norm_act not in ("silu", "swish", "sigmoid")
+            or getattr(self.norm, "group_size", None) not in (None, self.head_v_dim)
+        ):
+            self._use_tpc_gdn = False
+            return False
+        self._tpc_gate_is_sigmoid = 1 if norm_act == "sigmoid" else 0
+        kv = getattr(self, "kv_cache", None)
+        if not kv or len(kv) < 2 or kv[0] is None or kv[1] is None:
+            self._use_tpc_gdn = False
+            return False
+        conv_st, ssm_st = kv[0], kv[1]
+        if (
+            conv_st.device.type != "hpu"
+            or conv_st.dtype != torch.bfloat16
+            or ssm_st.dtype not in (torch.bfloat16, torch.float32)
+            or conv_st.shape[1] < 3
+            or ssm_st.ndim != 4
+            or ssm_st.shape[1] != self._tpc_vh
+            or ssm_st.shape[2] != 128
+            or ssm_st.shape[3] != 128
+        ):
+            self._use_tpc_gdn = False
+            return False
+
+        dev = conv_st.device
+        with torch.no_grad():
+            self._tpc_conv_w_t = (
+                self.conv1d.weight.detach().view(self.qkv_size, 4).to(device=dev, dtype=torch.float32).transpose(0, 1).contiguous()
+            )
+            if self.conv1d.bias is not None:
+                self._tpc_conv_bias = self.conv1d.bias.detach().to(device=dev, dtype=torch.float32).contiguous()
+                self._tpc_has_bias = 1
+            else:
+                self._tpc_conv_bias = torch.zeros(1, dtype=torch.float32, device=dev)
+                self._tpc_has_bias = 0
+            self._tpc_g_decay = (-torch.exp(self.A_log.detach().to(device=dev, dtype=torch.float32))).contiguous()
+            self._tpc_dt_bias = self.dt_bias.detach().to(device=dev, dtype=torch.float32).contiguous()
+            self._tpc_gdn_nw = self.norm.weight.detach().to(device=dev, dtype=torch.float32).contiguous()
+        self._use_tpc_gdn = True
+        return True
 
     def rearrange_mixed_qkv(self, mixed_qkv):
         """Pure-torch rearrange – avoids einops graph breaks on HPU."""
@@ -143,6 +216,8 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             prefill_num_seqs = int(state_indices.numel())
             prefill_seq_len = (num_tokens // prefill_num_seqs if prefill_num_seqs > 0 else 0)
             initial_state = ssm_state[state_indices].contiguous()
+            if self._use_tpc_gdn:
+                initial_state = qtpc.unpack_gdn_state_vk(initial_state, self._tpc_vh)
             if has_initial_state is not None:
                 # Select instead of multiply: 0 * NaN/Inf cannot discard
                 # non-finite cache rows for requests without initial state.
@@ -191,6 +266,8 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             initial_state = None
             if is_prompt and state_indices is not None:
                 initial_state = ssm_state.index_select(0, state_indices.long()).contiguous()
+                if self._use_tpc_gdn:
+                    initial_state = qtpc.unpack_gdn_state_vk(initial_state, self._tpc_vh)
                 if has_initial_state is not None:
                     keep = (has_initial_state.bool().view(-1) & (state_indices.reshape(-1) != 0))
                     initial_state = torch.where(keep.view(-1, 1, 1, 1), initial_state, torch.zeros_like(initial_state))
@@ -201,15 +278,14 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
              store_indices, spec_load_indices, spec_store_indices) = self._extract_metadata(num_tokens)
 
         # === Part 1: Input Projection ================================
+        b: torch.Tensor | None = None
+        a: torch.Tensor | None = None
         if hasattr(self, 'in_proj_qkv'):
             # LoRA path (Qwen3.5 only): separate in_proj_qkv and in_proj_z
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
             z, _ = self.in_proj_z(hidden_states)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
-            b, a = ba.chunk(2, dim=-1)
-            b = b.contiguous()
-            a = a.contiguous()
         else:
             mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
@@ -226,21 +302,20 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 # Qwen3.5: weights already in [q, k, v, z] and [b, a] order
                 mixed_qkv, z = mixed_qkvz.split([self.qkv_size, self.z_size], dim=-1)
                 z = z.reshape(z.size(0), -1, self.head_v_dim)
-                b, a = ba.chunk(2, dim=-1)
-                b = b.contiguous()
-                a = a.contiguous()
-
-        core_attn_out = torch.zeros(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
 
         if conv_state is None:
             # No attn_metadata — skip core attention (profile run)
-            pass
+            core_attn_out = torch.zeros(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
         elif is_prompt:
             # === Part 2a: Prefill ====================================
+            if b is None or a is None:
+                b, a = ba.chunk(2, dim=-1)
+                b = b.contiguous()
+                a = a.contiguous()
             if (padding_mask_flat is not None and padding_mask_flat.numel() == num_tokens):
                 token_mask_flat = padding_mask_flat.view(-1, 1).to(dtype=mixed_qkv.dtype)
                 mixed_qkv = mixed_qkv * token_mask_flat
@@ -300,13 +375,86 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 final_state,
                 ssm_state,
                 store_indices,
+                pack_tpc_4x16=self._use_tpc_gdn,
             )
 
             non_spec_out = core_attn_out_result.squeeze(0)
-            core_attn_out[:non_spec_out.shape[0]] = non_spec_out
+            if non_spec_out.shape[0] == num_tokens:
+                core_attn_out = non_spec_out
+            else:
+                core_attn_out = torch.zeros(
+                    (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                core_attn_out[:non_spec_out.shape[0]] = non_spec_out
 
         else:
             # === Part 2b: Decode =====================================
+            if (
+                self._use_tpc_gdn
+                and not hasattr(self, "in_proj_qkv")
+                and hidden_states.dtype == torch.bfloat16
+            ):
+                num_slots = ssm_state.shape[0]
+                if spec_store_indices is not None and spec_load_indices is not None:
+                    bsz_tpc, seq_len_tpc = spec_store_indices.shape
+                    load_idx_i32 = spec_load_indices.reshape(bsz_tpc).to(torch.int32)
+                    store_idx_flat_l = torch.remainder(
+                        spec_store_indices.reshape(bsz_tpc * seq_len_tpc).long(), num_slots
+                    )
+                else:
+                    bsz_tpc = state_indices.numel()
+                    seq_len_tpc = 1
+                    load_idx_i32 = state_indices.reshape(bsz_tpc).to(torch.int32)
+                    store_idx_flat_l = torch.remainder(store_indices.reshape(bsz_tpc).long(), num_slots)
+
+                if 1 <= seq_len_tpc <= 8 and (bsz_tpc * seq_len_tpc) == num_tokens:
+                    mixed_qkv_conv, conv_post = qtpc.gdn_conv_silu(
+                        mixed_qkv.contiguous(),
+                        conv_state,
+                        self._tpc_conv_w_t,
+                        self._tpc_conv_bias,
+                        load_idx_i32,
+                        seq_len_tpc,
+                        self._tpc_has_bias,
+                    )
+                    conv_state.index_copy_(0, store_idx_flat_l, conv_post)
+
+                    if ssm_state.dtype == torch.bfloat16:
+                        ssm_packed = ssm_state.view(num_slots, self._tpc_vh * 8, 16, 128)
+                    else:
+                        ssm_packed = ssm_state.view(num_slots, self._tpc_vh * 8, 32, 64)
+                    ssm_post, normed_out = qtpc.gdn_rec_norm(
+                        ssm_packed,
+                        mixed_qkv_conv,
+                        ba.contiguous(),
+                        z.reshape(num_tokens, self.z_size).contiguous(),
+                        self._tpc_g_decay,
+                        self._tpc_dt_bias,
+                        self._tpc_gdn_nw,
+                        load_idx_i32,
+                        seq_len_tpc,
+                        self._tpc_kh,
+                        self._tpc_vh,
+                        128,
+                        float(self.norm.eps),
+                        self._tpc_gate_is_sigmoid,
+                    )
+                    ssm_state.index_copy_(0, store_idx_flat_l, ssm_post.view(-1, self._tpc_vh, 128, 128))
+                    output, _ = self.out_proj(normed_out)
+                    return output.view(orig_shape)
+
+            core_attn_out = torch.zeros(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            if b is None or a is None:
+                b, a = ba.chunk(2, dim=-1)
+                b = b.contiguous()
+                a = a.contiguous()
+
             # NOTE: the conv/GDN decode kernels below are row-aligned: they
             # expect one cache index per PADDED batch row and route pad rows
             # to the reserved terminal cache row themselves (remainder

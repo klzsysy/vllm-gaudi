@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Portable single-card Intel Gaudi2 launcher for Qwen/Qwen4-35B-A3B
-# (Phase 4+: Selective Gaudi2 FP8 + FP8 PLE in HBM + Native 1M Context + 1-Layer MTP + Persistent Recipe Cache).
+# (Phase 7: 17 Gaudi2 TPC-C Kernels including Fused Prefill QSA Top-512 + 24-core HC +
+#  Regime-1 Sparse-Masked FusedSDPA + Adaptive Tile-Union Sparse GQA + Direct-Slice
+#  tc=128 Rec2x2 FP32-State GDN + Fast MTP Prefill + Fused Single-Graph K=2 MTP Draft +
+#  Fused Async Spec Decode Prep + Fused Non-Greedy Top-K Rejection Sampler + On-Device
+#  HBM FP8 PLE + Native 1M Context).
 #
 # Convert checkpoint once before serving with Selective FP8 + HBM FP8 PLE (native 1M context):
 #   python examples/convert_qwen4_gaudi2_fp8.py \
@@ -14,7 +18,7 @@
 #     ./examples/serve_qwen4_35b_a3b_gaudi2.sh
 #   MTP_TOKENS=0  # Disable MTP for maximum KV capacity & high-batch concurrency
 #   MTP_TOKENS=1  # High-batch speculative sweet spot
-#   MTP_TOKENS=2  # Default: peak single-user latency (68-85 tok/s @ BS=1)
+#   MTP_TOKENS=2  # Default: peak single-user latency (125-145+ tok/s @ BS=1 across 8K-262K)
 set -euo pipefail
 
 MODEL_PATH="${MODEL_PATH:-Qwen/Qwen4-35B-A3B}"
@@ -52,12 +56,27 @@ export PT_HPU_LAZY_MODE=0
 export PT_HPU_ENABLE_SYNAPSE_INPUT_REUSE=0
 export PT_HPU_RECIPE_CACHE_CONFIG="${PT_HPU_RECIPE_CACHE_CONFIG:-${CACHE_BASE}/recipes,false,${RECIPE_CACHE_MB},false}"
 export GC_KERNEL_PATH="${GC_KERNEL_PATH:-/usr/lib/habanalabs/libtpc_kernels.so}"
+# Use single-file delegating TPC-C bundle when built (keeps GC_KERNEL_PATH a single
+# regular file so PT_HPU_RECIPE_CACHE_CONFIG persistent disk caching works cleanly).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TPC_BUILD_DIR="${VLLM_QWEN4_TPC_BUILD_DIR:-${SCRIPT_DIR}/../build/hpu}"
+TPC_BUNDLE_LIB="${TPC_BUILD_DIR}/libvllm_qwen4_tpc_bundle.so"
+TPC_KERNEL_LIB="${TPC_BUILD_DIR}/libvllm_qwen4_tpc.so"
+if [[ "${VLLM_QWEN4_DISABLE_TPC:-0}" != "1" ]]; then
+  if [[ -f "${TPC_BUNDLE_LIB}" ]]; then
+    export GC_KERNEL_PATH="${TPC_BUNDLE_LIB}"
+  elif [[ -f "${TPC_KERNEL_LIB}" && ":${GC_KERNEL_PATH}:" != *":${TPC_KERNEL_LIB}:"* ]]; then
+    export GC_KERNEL_PATH="${GC_KERNEL_PATH}:${TPC_KERNEL_LIB}"
+  fi
+fi
 export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-${CACHE_BASE}/vllm}"
 export VLLM_QWEN4_PLE_MODE="${VLLM_QWEN4_PLE_MODE:-auto}"
 export VLLM_GRAPH_RESERVED_MEM
 export VLLM_GDN_COMPUTE_FP32="${VLLM_GDN_COMPUTE_FP32:-1}"
 export VLLM_HPU_FSDPA_Q_TILE_ENABLE="${VLLM_HPU_FSDPA_Q_TILE_ENABLE:-1}"
 export VLLM_HPU_BF16_MOE_GATHER="${VLLM_HPU_BF16_MOE_GATHER:-1}"
+export VLLM_HPU_DROP_WEIGHT_PAGE_CACHE="${VLLM_HPU_DROP_WEIGHT_PAGE_CACHE:-1}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export VLLM_SKIP_WARMUP
 
 EXTRA_ARGS=()

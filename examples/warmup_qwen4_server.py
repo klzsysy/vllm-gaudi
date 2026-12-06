@@ -147,7 +147,7 @@ def main() -> int:
     parser.add_argument("--health-timeout", type=float, default=300.0)
     parser.add_argument(
         "--prompt-buckets",
-        default="128,256,384,512,768,1024,1536,2048,2944,4096",
+        default="128,256,384,512,768,1024,1536,2048,2944,4096,5888,8192",
         help="Comma-separated approximate prompt token lengths to warm",
     )
     parser.add_argument(

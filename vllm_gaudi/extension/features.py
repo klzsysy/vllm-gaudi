@@ -97,7 +97,11 @@ def get_features():
         ValueFromList('prompt_attn_impl', supported_attn_impls),
         Value('skip_warmup', False),
         Value('merged_prefill', False),
-        Value('use_contiguous_pa', Disabled('prefix_caching'), env_var='VLLM_CONTIGUOUS_PA'),
+        Value('use_contiguous_pa',
+              All(Disabled('prefix_caching'),
+                  Not(Any(ModelType('qwen4_moe'), ModelType('qwen4_moe_text'),
+                          ModelType('qwen4_exp'), ModelType('qwen4_exp_text')))),
+              env_var='VLLM_CONTIGUOUS_PA'),
         Value('use_bucketing', True, env_var='VLLM_ENABLE_BUCKETING'),
         Value('bucketing_strategy',
               'exp',
@@ -134,7 +138,9 @@ def get_features():
         # validated, unless contiguous PA is on. Off: speculative decoding
         # schedules synchronously. HpuPlatform mirrors the default.
         Value('async_spec_decode',
-              All(ModelType('nemotron_h'), Disabled('use_contiguous_pa')),
+              All(Any(ModelType('nemotron_h'), ModelType('qwen4_moe'), ModelType('qwen4_moe_text'),
+                      ModelType('qwen4_exp'), ModelType('qwen4_exp_text')),
+                  Disabled('use_contiguous_pa')),
               env_var='VLLM_HPU_ASYNC_SPEC_DECODE',
               env_var_type=boolean),
         Value('track_graph_compilation', False, env_var='PT_HPU_METRICS_GC_DETAILS', env_var_type=boolean),

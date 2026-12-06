@@ -564,7 +564,8 @@ def test_hpu_gated_residual_fused_weights_parity(device: torch.device, use_combi
     hc.prepare_fused_weights()
     fus_h, fus_m, fus_i = hc(x, bo, inj)
 
-    assert torch.allclose(fus_h.float(), ref_h.float(), atol=1e-3, rtol=1e-3)
+    # TPC-C hc_combine_rmsnorm uses single-rounded FP32 FMA vs BF16 mul+add (<= 1 BF16 ULP).
+    assert torch.allclose(fus_h.float(), ref_h.float(), atol=1e-2, rtol=1e-2)
     assert torch.allclose(fus_m.float(), ref_m.float(), atol=1e-2, rtol=1e-2)
     if use_combine:
         assert ref_i is not None and fus_i is not None
@@ -1121,5 +1122,472 @@ def test_qwen4_metadata_processor_skips_dense_attn_bias():
     # Non-Qwen4 models still keep standard dense metadata processing enabled.
     llama_proc = HPUAttentionMetadataProcessor(_make_vllm_cfg("llama", False))
     assert llama_proc.skip_dense_attn_metadata is False
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "hpu"])
+@pytest.mark.parametrize("seq_len", [100, 256, 512])
+def test_gdn_euler6_fp32st_parity_and_chained_stability(device_str: str, seq_len: int, monkeypatch):
+    if device_str == "hpu" and not _hpu_available():
+        pytest.skip("HPU not available")
+    device = torch.device(device_str)
+    from vllm_gaudi.ops import hpu_gdn_pytorch as gdn_mod
+
+    torch.manual_seed(311 + seq_len)
+    HK, HV, D = 4, 8, 64
+    # Include highly collinear keys + high beta (~0.85) to guard against triangular-inversion blowup!
+    base_k = torch.randn((1, 1, HK, D), dtype=torch.float32, device=device)
+    q = (base_k + 0.2 * torch.randn((1, seq_len, HK, D), dtype=torch.float32, device=device)).to(torch.bfloat16)
+    k = (base_k + 0.1 * torch.randn((1, seq_len, HK, D), dtype=torch.float32, device=device)).to(torch.bfloat16)
+    v = torch.randn((1, seq_len, HV, D), dtype=torch.bfloat16, device=device) * 0.5
+    g = -torch.rand((1, seq_len, HV), dtype=torch.float32, device=device) * 0.05
+    beta = (torch.rand((1, seq_len, HV), dtype=torch.float32, device=device) * 0.3 + 0.7).to(torch.bfloat16)
+    init_st = torch.randn((1, HV, D, D), dtype=torch.bfloat16, device=device) * 0.05
+
+    # Exact FP32 reference (bypassing Euler-6 via float32 input + exact solve).
+    monkeypatch.setattr(gdn_mod, "_USE_EXACT_SOLVE", True)
+    ref_out, ref_st = gdn_mod.hpu_chunk_gated_delta_rule(
+        q=q.float(), k=k.float(), v=v.float(), g=g, beta=beta.float(),
+        initial_state=init_st.float(), output_final_state=True,
+        use_qk_l2norm_in_kernel=True, chunk_size=64,
+        prefill_num_seqs=1, prefill_seq_len=seq_len,
+    )
+    monkeypatch.setattr(gdn_mod, "_USE_EXACT_SOLVE", False)
+
+    monkeypatch.setenv("VLLM_GDN_EULER6_FORCE", "1")
+    out, st = gdn_mod.hpu_chunk_gated_delta_rule(
+        q=q, k=k, v=v, g=g, beta=beta,
+        initial_state=init_st, output_final_state=True,
+        use_qk_l2norm_in_kernel=True, chunk_size=128,
+        prefill_num_seqs=1, prefill_seq_len=seq_len,
+    )
+    if device_str == "hpu":
+        torch.hpu.synchronize()
+
+    assert out.shape == (1, seq_len, HV, D) and out.dtype == torch.bfloat16
+    assert st is not None and st.shape == (1, HV, D, D) and st.dtype == torch.bfloat16
+    assert torch.isfinite(out.cpu().float()).all() and torch.isfinite(st.cpu().float()).all()
+    assert F.cosine_similarity(out.cpu().float().flatten(), ref_out.cpu().float().flatten(), dim=0).item() > 0.999
+    assert F.cosine_similarity(st.cpu().float().flatten(), ref_st.cpu().float().flatten(), dim=0).item() > 0.999
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "hpu"])
+def test_qsa_sparse_gqa_tile_union_parity_and_overflow_repair(device_str: str, monkeypatch):
+    if device_str == "hpu" and not _hpu_available():
+        pytest.skip("HPU not available")
+    device = torch.device(device_str)
+    from vllm_gaudi.models.qwen4_moe import HpuQwen4MoeQSAAttention
+
+    attn = HpuQwen4MoeQSAAttention.__new__(HpuQwen4MoeQSAAttention)
+    torch.nn.Module.__init__(attn)
+    attn.num_heads = 8
+    attn.num_kv_heads = 2
+    attn.head_dim = 64
+    attn.scaling = 64 ** -0.5
+    attn._fsdpa = None
+    attn._allow_tile_compile = False
+    attn._compiled_sparse_gqa_tile = None
+    attn.indexer = SimpleNamespace(compress_ratio=4)
+
+    torch.manual_seed(312)
+    gpb = 32
+    total_blks = 256
+    total_groups = total_blks * gpb  # 8192
+    kc = torch.randn((total_groups * 4, 2, 64), dtype=torch.bfloat16, device=device) * 0.3
+    vc = torch.randn((total_groups * 4, 2, 64), dtype=torch.bfloat16, device=device) * 0.3
+    bt = torch.randperm(total_blks, dtype=torch.int32, device=device).unsqueeze(0)
+
+    # 4 tiles of 32: tile 0 (pos=0..31, vis=0..8), tile 1 (high overlap <=1024),
+    # tile 2 (overflow >2048 -> triggers exact per-tile repair), tile 3 (all pad pos=-1).
+    B, L = 1, 128
+    q = torch.randn((B, L, 8, 64), dtype=torch.bfloat16, device=device) * 0.5
+    pos = torch.full((B, L), -1, dtype=torch.int32, device=device)
+    pos[0, :32] = torch.arange(0, 32, dtype=torch.int32, device=device)
+    pos[0, 32:64] = torch.arange(8192, 8224, dtype=torch.int32, device=device)
+    pos[0, 64:96] = torch.arange(28000, 28032, dtype=torch.int32, device=device)
+    vis = ((pos + 1).clamp_min(0) // 4).to(torch.int32)
+
+    gids = torch.zeros((B, L, 512), dtype=torch.int32, device=device)
+    gids[0, :32] = torch.arange(512, dtype=torch.int32, device=device)
+    pool1 = torch.randperm(2040, dtype=torch.int32, device=device)[:800]
+    for ql in range(32):
+        gids[0, 32 + ql] = pool1[(torch.arange(512, device=device) + ql * 13) % 800]
+    gids[0, 64:96] = torch.randint(0, 6900, (32, 512), dtype=torch.int32, device=device)
+
+    monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_DEDUP", "1")
+    ref_out = attn._sparse_gqa_prefill_loop(q, gids, vis, pos, kc, vc, bt, 128)
+    monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_DEDUP", "0")
+    opt_out = attn._sparse_gqa_prefill_loop(q, gids, vis, pos, kc, vc, bt, 128)
+    if device_str == "hpu":
+        torch.hpu.synchronize()
+
+    valid = pos >= 0
+    assert torch.isfinite(opt_out.cpu().float()).all()
+    assert (opt_out[valid].cpu().float() - ref_out[valid].cpu().float()).abs().max().item() < 1e-2
+    assert F.cosine_similarity(opt_out[valid].cpu().float().flatten(), ref_out[valid].cpu().float().flatten(), dim=0).item() > 0.9999
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "hpu"])
+def test_hpu_rejection_sampler_topk_fused_parity(device_str: str):
+    if device_str == "hpu" and not _hpu_available():
+        pytest.skip("HPU not available")
+    device = torch.device(device_str)
+    from vllm_gaudi.v1.sample.hpu_rejection_sampler import _random_rejection_sample_topk_fused
+    from vllm_gaudi.v1._vendored.sample.ops.topk_topp_sampler import apply_top_k_top_p
+
+    torch.manual_seed(313)
+    BS, K, V = 4, 2, 1024
+    logits = torch.randn((BS * (K + 1), V), dtype=torch.float32, device=device)
+    bonus_idx = torch.arange(K, BS * (K + 1), K + 1, dtype=torch.int32, device=device)
+    target_idx = torch.cat([torch.arange(b * (K + 1), b * (K + 1) + K, dtype=torch.int32, device=device) for b in range(BS)])
+    temp = torch.tensor([-1.0, 0.8, 1.0, 1.2], dtype=torch.float32, device=device)
+    topk = torch.tensor([V, 5, 1, 20], dtype=torch.int32, device=device)
+    topp = torch.tensor([1.0, 0.9, 0.5, 1.0], dtype=torch.float32, device=device)
+    num_drafts = torch.full((BS, 1), K, dtype=torch.int32, device=device)
+
+    ref_support = []
+    for r in range(BS * (K + 1)):
+        b = r // (K + 1)
+        row = logits[r : r + 1].clone()
+        if temp[b].item() < 1e-5:
+            supp = {int(row.argmax().item())}
+        else:
+            row = apply_top_k_top_p(row / temp[b], topk[b : b + 1], topp[b : b + 1])
+            supp = set(torch.nonzero(torch.isfinite(row[0]), as_tuple=False).squeeze(-1).cpu().tolist())
+        ref_support.append(supp)
+
+    drafts = torch.zeros((BS * K,), dtype=torch.int32, device=device)
+    drafts[0] = int(logits[0].argmax().item())
+    drafts[1] = int(logits[1].argmax().item())
+    drafts[2] = next(i for i in range(V) if i not in ref_support[3])
+    drafts[3] = drafts[2]
+    drafts[4] = int(logits[6].argmax().item())
+    drafts[5] = int(logits[7].argmax().item())
+    drafts[6] = int(logits[9].argmax().item())
+    drafts[7] = int(logits[10].argmax().item())
+
+    for _ in range(25):
+        out = _random_rejection_sample_topk_fused(logits, bonus_idx, target_idx, drafts, num_drafts, temp, topk, topp, 64, True)
+        o = out.cpu().tolist()
+        assert o[0] == [int(drafts[0]), int(drafts[1]), next(iter(ref_support[2]))]
+        assert o[1][0] in ref_support[3] and o[1][1] == -1 and o[1][2] == -1
+        assert o[2] == [int(drafts[4]), int(drafts[5]), next(iter(ref_support[8]))]
+        for pos_i, tok in enumerate(o[3]):
+            if tok == -1:
+                break
+            assert tok in ref_support[9 + pos_i]
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "hpu"])
+def test_qsa_regime1_sparse_fsdpa_parity(device_str: str, monkeypatch):
+    """Verify Regime 1 single-gather sparse-masked FusedSDPA matches exact per-token sparse GQA."""
+    if device_str == "hpu" and not _hpu_available():
+        pytest.skip("HPU not available")
+    device = torch.device(device_str)
+    from vllm_gaudi.models.qwen4_moe import HpuQwen4MoeQSAAttention
+
+    attn = HpuQwen4MoeQSAAttention.__new__(HpuQwen4MoeQSAAttention)
+    torch.nn.Module.__init__(attn)
+    attn.num_heads = 8
+    attn.num_kv_heads = 2
+    attn.head_dim = 64
+    attn.scaling = 64 ** -0.5
+    attn._fsdpa = None
+    attn._allow_tile_compile = False
+    attn._compiled_sparse_gqa_tile = None
+    attn.indexer = SimpleNamespace(compress_ratio=4)
+
+    torch.manual_seed(314)
+    block_size = 128
+    gpb = 32
+    total_blks = 64  # 8192 tokens -> Regime 1 (<=128 active blocks)
+    total_groups = total_blks * gpb
+    kc = torch.randn((total_groups * 4, 2, 64), dtype=torch.bfloat16) * 0.3
+    vc = torch.randn((total_groups * 4, 2, 64), dtype=torch.bfloat16) * 0.3
+    bt = torch.randperm(total_blks, dtype=torch.int32).unsqueeze(0)
+    kc, vc, bt = kc.to(device), vc.to(device), bt.to(device)
+
+    B, L = 1, 256
+    q = (torch.randn((B, L, 8, 64), dtype=torch.bfloat16) * 0.5).to(device)
+    # Mix of early positions (0..63), mid-context positions (4096..4223), and padding (-1).
+    pos = torch.full((B, L), -1, dtype=torch.int32)
+    pos[0, :64] = torch.arange(0, 64, dtype=torch.int32)
+    pos[0, 64:192] = torch.arange(4096, 4224, dtype=torch.int32)
+    pos = pos.to(device)
+    vis = ((pos + 1).clamp_min(0) // 4).to(torch.int32)
+    # Real QSA Top-512 returns 512 distinct group IDs per query token.
+    gids = torch.argsort(torch.rand((B, L, 1050)), dim=-1)[..., :512].to(torch.int32).to(device)
+    max_vis_cpu = torch.tensor([(4224 + 3) // 4], dtype=torch.int32, device="cpu")
+
+    monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_REGIME1", "1")
+    monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_DEDUP", "1")
+    ref_out = attn._sparse_gqa_prefill_loop(q, gids, vis, pos, kc, vc, bt, block_size, max_vis_grp_cpu=max_vis_cpu)
+
+    monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_REGIME1", "0")
+    r1_out = attn._sparse_gqa_prefill_regime1(q, gids, vis, pos, kc, vc, bt, block_size, max_vis_grp_cpu=max_vis_cpu)
+    assert r1_out is not None
+    if device_str == "hpu":
+        torch.hpu.synchronize()
+
+    valid = pos >= 0
+    assert torch.isfinite(r1_out.cpu().float()).all()
+    assert (r1_out[valid].cpu().float() - ref_out[valid].cpu().float()).abs().max().item() < 1.5e-2
+    assert F.cosine_similarity(r1_out[valid].cpu().float().flatten(), ref_out[valid].cpu().float().flatten(), dim=0).item() > 0.9999
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "hpu"])
+def test_qwen4_mtp_prefill_fast_parity(device_str: str):
+    """Verify forward_qwen4_prefill_fast matches full L40 MTP forward on KV/comp/ring caches & last-token outputs."""
+    if device_str == "hpu" and not _hpu_available():
+        pytest.skip("HPU not available")
+    device = torch.device(device_str)
+    import torch.nn as nn
+    from vllm_gaudi.models.qwen4_moe import (
+        HpuGatedResidual,
+        HpuGemmaRMSNorm,
+        HpuQSAIndexer,
+        HpuQwen4MoeMTP,
+        HpuQwen4MoeMultiTokenPredictor,
+        HpuQwen4MoeQSAAttention,
+    )
+
+    torch.manual_seed(315)
+    H = 64
+    hc = 2
+    n_heads, n_kv, hd = 4, 2, 16
+    idx_heads, idx_hd, ratio = 2, 16, 4
+    block_size = 16
+    num_blocks = 8
+    gpb = block_size // ratio
+    num_slots = 4
+
+    class _MiniLinear(nn.Module):
+        def __init__(self, in_f: int, out_f: int):
+            super().__init__()
+            self.lin = nn.Linear(in_f, out_f, bias=False, dtype=torch.bfloat16)
+
+        def forward(self, x: torch.Tensor):
+            return self.lin(x), None
+
+    class _MiniMLP(nn.Module):
+        def __init__(self, hidden: int):
+            super().__init__()
+            self.w1 = nn.Linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
+            self.w2 = nn.Linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
+
+        def forward(self, x: torch.Tensor):
+            return self.w2(F.silu(self.w1(x)))
+
+    class _MiniLayer(nn.Module):
+        def __init__(self, attn: HpuQwen4MoeQSAAttention, mlp: _MiniMLP, hc_attn: HpuGatedResidual, hc_mlp: HpuGatedResidual):
+            super().__init__()
+            self.self_attn = attn
+            self.mlp = mlp
+            self.attn_hyper_connection = hc_attn
+            self.mlp_hyper_connection = hc_mlp
+
+        def forward(self, hidden_states, prev_block_output, prev_injection, positions, input_ids=None, attn_step_meta=None):
+            h, block_in, inj = self.attn_hyper_connection.combine_and_mix(hidden_states, prev_block_output, prev_injection)
+            attn_out = self.self_attn(positions=positions, hidden_states=block_in, qsa_step_meta=attn_step_meta)
+            h, mlp_in, mlp_inj = self.mlp_hyper_connection.combine_and_mix(h, attn_out, inj)
+            mlp_out = self.mlp(mlp_in)
+            return h, mlp_out, mlp_inj
+
+    def _build_mtp_pair():
+        cfg = _make_mini_config(
+            hidden_size=H,
+            num_attention_heads=n_heads,
+            num_key_value_heads=n_kv,
+            head_dim=hd,
+            indexer_n_heads=idx_heads,
+            indexer_head_dim=idx_hd,
+            indexer_compress_ratio=ratio,
+            indexer_budget=16,
+            hc_count=hc,
+        )
+        rotary = _DummyRotary(rotary_dim=hd, max_pos=256).to(device)
+        attn = HpuQwen4MoeQSAAttention.__new__(HpuQwen4MoeQSAAttention)
+        nn.Module.__init__(attn)
+        attn.config = cfg
+        attn.layer_idx = 0
+        attn.hidden_size = H
+        attn.num_heads = n_heads
+        attn.num_kv_heads = n_kv
+        attn.head_dim = hd
+        attn.q_size = n_heads * hd
+        attn.kv_size = n_kv * hd
+        attn.scaling = hd ** -0.5
+        attn.attn_output_gate = True
+        attn.qkv_proj = _MiniLinear(H, attn.q_size * 2 + 2 * attn.kv_size)
+        attn.o_proj = _MiniLinear(attn.q_size, H)
+        attn.q_norm = HpuGemmaRMSNorm(hd, eps=1e-6, dtype=torch.bfloat16)
+        attn.k_norm = HpuGemmaRMSNorm(hd, eps=1e-6, dtype=torch.bfloat16)
+        attn.rotary_emb = rotary
+        attn.indexer = HpuQSAIndexer(cfg, rotary, torch.bfloat16)
+        attn._fsdpa = None
+        attn._allow_tile_compile = False
+        attn._compiled_sparse_gqa_tile = None
+        attn.indexer._allow_topk_compile = False
+        attn.indexer._use_packed_layout = False
+        attn._key_cache = torch.zeros((num_blocks * block_size, n_kv, hd), dtype=torch.bfloat16, device=device)
+        attn._value_cache = torch.zeros((num_blocks * block_size, n_kv, hd), dtype=torch.bfloat16, device=device)
+        attn.indexer._compressed_key_cache = torch.zeros(((num_blocks + 1) * gpb, idx_hd), dtype=torch.bfloat16, device=device)
+        attn.indexer._raw_key_ring = torch.zeros((num_slots, ratio, idx_hd), dtype=torch.bfloat16, device=device)
+        attn.indexer._rope_pos_ring = torch.zeros((num_slots, ratio, 3), dtype=torch.int32, device=device)
+
+        hc_attn = HpuGatedResidual(
+            hc_count=hc, hidden_size=H, hc_lowrank=16, rms_norm_eps=1e-6,
+            params_dtype=torch.bfloat16, use_mix=True, use_combine=True,
+        )
+        hc_mlp = HpuGatedResidual(
+            hc_count=hc, hidden_size=H, hc_lowrank=16, rms_norm_eps=1e-6,
+            params_dtype=torch.bfloat16, use_mix=True, use_combine=True,
+        )
+        hc_mix = HpuGatedResidual(
+            hc_count=hc, hidden_size=H, hc_lowrank=16, rms_norm_eps=1e-6,
+            params_dtype=torch.bfloat16, use_mix=True, use_combine=False,
+        )
+        layer = _MiniLayer(attn, _MiniMLP(H), hc_attn, hc_mlp)
+
+        mtp_model = HpuQwen4MoeMultiTokenPredictor.__new__(HpuQwen4MoeMultiTokenPredictor)
+        nn.Module.__init__(mtp_model)
+        mtp_model.config = cfg
+        mtp_model.hidden_size = H
+        mtp_model.hc_count = hc
+        mtp_model.num_mtp_layers = 1
+        mtp_model.embed_tokens = nn.Embedding(128, H, dtype=torch.bfloat16)
+        mtp_model.pre_fc_norm_embedding = HpuGemmaRMSNorm(H, eps=1e-6, dtype=torch.bfloat16)
+        mtp_model.pre_fc_norm_hidden = HpuGemmaRMSNorm(hc * H, eps=1e-6, dtype=torch.bfloat16)
+        mtp_model.fc_embedding = nn.Linear(H, H, bias=False, dtype=torch.bfloat16)
+        mtp_model.fc_hidden = nn.Linear(H, H, bias=False, dtype=torch.bfloat16)
+        mtp_model.layers = nn.ModuleList([layer])
+        mtp_model.hyper_connection_mixer = hc_mix
+        mtp_model._caches_prepared = True
+        mtp_model._gdn_cache_group_id_cpu = 0
+        mtp_model._qsa_rotary_ref = rotary
+        mtp_model._draft_ring_scratch_base = 2
+
+        mtp = HpuQwen4MoeMTP.__new__(HpuQwen4MoeMTP)
+        nn.Module.__init__(mtp)
+        mtp.model = mtp_model
+        mtp._prefill_kv_only_impl = None
+        mtp._prefill_kv_only_by_key = {}
+        mtp.to(device)
+        return mtp
+
+    with torch.no_grad():
+        mtp_ref = _build_mtp_pair()
+        for p in mtp_ref.parameters():
+            p.copy_(torch.randn(p.shape, dtype=torch.float32).mul(0.1).to(p.dtype).to(device))
+        mtp_fast = _build_mtp_pair()
+        mtp_fast.load_state_dict(mtp_ref.state_dict())
+
+        L = 24
+        input_ids = torch.randint(0, 128, (L,), dtype=torch.int32).to(device)
+        positions = torch.arange(L, dtype=torch.int32).to(device)
+        hidden_states = (torch.randn((L, hc * H), dtype=torch.bfloat16) * 0.2).to(device)
+        bt = torch.tensor([[1, 3, 5, 2]], dtype=torch.int32).to(device)
+        qsa_pos = torch.arange(L, dtype=torch.int32).view(1, L).to(device)
+        slot_map = torch.tensor([16 + i if i < 16 else 48 + (i - 16) for i in range(L)], dtype=torch.int64).to(device)
+        slot_idx = torch.tensor([[1]], dtype=torch.int32).to(device)
+        meta = SimpleNamespace(
+            is_prompt=True,
+            qsa_block_table=bt,
+            qsa_logical_positions=qsa_pos,
+            slot_mapping=slot_map,
+            load_indices_tensor=slot_idx,
+            store_indices_tensor=slot_idx,
+            has_initial_states_p=torch.tensor([False], device=device),
+            block_size=block_size,
+        )
+        last_idx = torch.tensor([L - 1], dtype=torch.int64, device=device)
+
+        ref_s, ref_m = mtp_ref.model.forward(input_ids, positions, hidden_states, attn_metadata=meta)
+        fast_res = mtp_fast.forward_qwen4_prefill_fast(input_ids, positions, hidden_states, last_idx, meta, skip_extra_drafts=False)
+        assert fast_res is not None
+        fast_s, fast_m = fast_res
+        if device_str == "hpu":
+            torch.hpu.synchronize()
+
+        a_ref = mtp_ref.model.layers[0].self_attn
+        a_fast = mtp_fast.model.layers[0].self_attn
+        assert torch.allclose(a_ref._key_cache.cpu().float(), a_fast._key_cache.cpu().float(), atol=1e-2, rtol=1e-2)
+        assert torch.allclose(a_ref._value_cache.cpu().float(), a_fast._value_cache.cpu().float(), atol=1e-2, rtol=1e-2)
+        assert torch.allclose(
+            a_ref.indexer._compressed_key_cache.cpu().float(),
+            a_fast.indexer._compressed_key_cache.cpu().float(),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        assert torch.allclose(ref_s[-1:].cpu().float(), fast_s.cpu().float(), atol=2e-2, rtol=2e-2)
+        assert torch.allclose(ref_m[-1:].cpu().float(), fast_m.cpu().float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "hpu"])
+def test_qwen4_compiled_decode_prep_fn_shift_variants(device_str: str):
+    """Verify fused single-graph Qwen4 async spec decode prep handles shift=0/1/2 identically across CPU & HPU."""
+    if device_str == "hpu" and not _hpu_available():
+        pytest.skip("HPU not available")
+    device = torch.device(device_str)
+    from vllm_gaudi.v1.worker.hpu_model_runner import HPUModelRunner
+
+    runner = HPUModelRunner.__new__(HPUModelRunner)
+    runner.device = device
+    runner.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))
+    # Test B=2, S=3 (K=2, NS=3), G=1, prev_B=2, drafts_B=2.
+    G, B, S, K = 1, 2, 3, 2
+    NS, BS, BK = K + 1, B * S, B * K
+    prep_fn = runner._get_compiled_qwen4_decode_prep_fn(G, B, S, K, prev_bsz=2, drafts_bsz=2)
+
+    # Row 0: prev_nd=2, prev_num_valid=3 -> delta=0 (all accepted), resume_valid=3 -> offset=2.
+    # Row 1: prev_nd=2, prev_num_valid=1 -> delta=2 (both drafts rejected), resume_valid=1 -> offset=0.
+    prev_rows = torch.tensor([0, 1], dtype=torch.int32)
+    prev_nd = torch.tensor([2, 2], dtype=torch.int32)
+    host_nv = torch.tensor([1, 1], dtype=torch.int32)
+    pos_raw = torch.tensor([100, 101, 102, 200, 201, 202], dtype=torch.int32)
+    qsa_pos = torch.tensor([100, 101, 102, 200, 201, -1], dtype=torch.int32)
+    slot_vars = torch.tensor([
+        # shift=0, 1, 2 across BS=6
+        10, 11, 12, 20, 21, 22,
+        100, 101, 102, 200, 201, 202,
+        1000, 1001, 1002, 2000, 2001, 2002,
+    ], dtype=torch.int32)
+    mamba_cands = torch.tensor([[[7, 8, 9], [17, 18, 19]]], dtype=torch.int32).reshape(G * B * NS)
+    spec_store = torch.tensor([[[7, 8, 9], [17, 18, 19]]], dtype=torch.int32).reshape(G * B * S)
+    load_st = torch.tensor([7, 17], dtype=torch.int32)
+    store_st = torch.tensor([7, 17], dtype=torch.int32)
+    seq_lens = torch.tensor([1, 1, 1, 1, 1, 0], dtype=torch.int32)
+    qsl = torch.tensor([0, 1, 2, 3, 4, 5, 5], dtype=torch.int32)
+    tok_raw = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int32)
+    draft_mask = torch.tensor([1, 1, 1, 0], dtype=torch.int32)
+    cu_draft = torch.tensor([2, 3], dtype=torch.int32)
+    cu_samp = torch.tensor([3, 5], dtype=torch.int32)
+    tgt_idx = torch.tensor([0, 1, 3, -1], dtype=torch.int32)
+    bon_idx = torch.tensor([2, 4], dtype=torch.int32)
+    log_idx = torch.tensor([0, 1, 2, 3, 4, -1], dtype=torch.int32)
+
+    packed = torch.cat([
+        prev_rows, prev_nd, host_nv, pos_raw, qsa_pos, slot_vars,
+        mamba_cands, spec_store, load_st, store_st, seq_lens, qsl,
+        tok_raw, draft_mask, cu_draft, cu_samp, tgt_idx, bon_idx, log_idx,
+    ]).to(device)
+    prev_sampled = torch.tensor([[501, 502, 503], [601, -1, -1]], dtype=torch.int32).to(device)
+    prev_nv = torch.tensor([3, 1], dtype=torch.int32).to(device)
+    prev_rv = torch.tensor([3, 1], dtype=torch.int32).to(device)
+    prev_drafts = torch.tensor([[701, 702], [801, 802]], dtype=torch.int64).to(device)
+
+    out = prep_fn(packed, prev_sampled, prev_nv, prev_rv, prev_drafts)
+    if device_str == "hpu":
+        torch.hpu.synchronize()
+    delta, pos_d, qsa_d, slot_d, tok_d, draft_d, m_load, m_off = [x.cpu() for x in out[:8]]
+
+    assert delta.tolist() == [0, 2]
+    assert pos_d.squeeze(-1).tolist() == [100, 101, 102, 198, 199, 200]
+    assert qsa_d.tolist() == [[100, 101, 102], [198, 199, -1]]
+    assert slot_d.squeeze(-1).tolist() == [10, 11, 12, 2000, 2001, 2002]
+    assert tok_d.squeeze(-1).tolist() == [503, 701, 702, 601, 801, 6]
+    assert m_load.tolist() == [[9, 17]]
+    assert m_off.tolist() == [2, 0]
+
+
 
 

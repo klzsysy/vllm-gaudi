@@ -389,7 +389,8 @@ class HpuPlatform(Platform):
         spec_config = vllm_config.speculative_config
         if spec_config is not None and vllm_config.scheduler_config.async_scheduling and not (
                 cls._async_spec_decode_enabled(vllm_config) and uses_eagle_proposer(spec_config)
-                and spec_config.num_speculative_tokens == 1):
+                and (spec_config.num_speculative_tokens == 1
+                     or (is_qwen4_model(vllm_config.model_config) and spec_config.num_speculative_tokens >= 1))):
             vllm_config.scheduler_config.async_scheduling = False
         # Since the Model Runner V1 removal (vLLM aac1b2a4f3) vLLM enables async scheduling for pipeline
         # parallelism too; the HPU runner does not support that combination.
@@ -397,8 +398,8 @@ class HpuPlatform(Platform):
             logger.warning("[HPU] Async scheduling is not supported with pipeline parallelism; disabling it.")
             vllm_config.scheduler_config.async_scheduling = False
         if (vllm_config.scheduler_config.async_scheduling and is_qwen4_model(vllm_config.model_config)
-                and os.environ.get("VLLM_QWEN4_PLE_MODE", "cpu").strip().lower() != "hbm"):
-            logger.info("[HPU] Disabling async scheduling for Qwen4 host/disk PLE so CPU lookup has exact token ids.")
+                and not cls._qwen4_on_device_ple_enabled(vllm_config.model_config)):
+            logger.info("[HPU] Disabling async scheduling for Qwen4 host/non-TPC PLE so CPU lookup has exact token ids.")
             vllm_config.scheduler_config.async_scheduling = False
         # Runs after the async scheduling decisions above, which it depends on.
         cls._maybe_use_hpu_scheduler(vllm_config)
@@ -422,24 +423,54 @@ class HpuPlatform(Platform):
             scheduler_config.scheduler_cls = "vllm_gaudi.v1.core.sched.hpu_scheduler.HPUScheduler"
 
     @classmethod
+    def _qwen4_on_device_ple_enabled(cls, model_config: Optional[ModelConfig]) -> bool:
+        """Whether Qwen4 runs PLE n-gram hashing + FP8 HBM gather 100% on-device via TPC-C."""
+        if not is_qwen4_model(model_config):
+            return False
+        if (os.environ.get("VLLM_QWEN4_DISABLE_TPC", "0") == "1"
+                or os.environ.get("VLLM_QWEN4_DISABLE_TPC_PLE", "0") == "1"):
+            return False
+        hf_text = getattr(model_config, "hf_text_config", None)
+        gaudi2_fp8_cfg = getattr(hf_text, "gaudi2_fp8_config", None) if hf_text is not None else None
+        if not isinstance(gaudi2_fp8_cfg, dict):
+            hf_cfg = getattr(model_config, "hf_config", None)
+            gaudi2_fp8_cfg = getattr(hf_cfg, "gaudi2_fp8_config", None) if hf_cfg is not None else None
+        fp8_ple = bool(isinstance(gaudi2_fp8_cfg, dict) and gaudi2_fp8_cfg.get("fp8_ple", False))
+        if not fp8_ple:
+            return False
+        raw_mode = os.environ.get("VLLM_QWEN4_PLE_MODE", "auto").strip().lower()
+        if raw_mode not in ("", "auto", "hbm"):
+            return False
+        try:
+            from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
+            return bool(qtpc.available)
+        except Exception:
+            return False
+
+    @classmethod
     def _async_spec_decode_enabled(cls, vllm_config: VllmConfig) -> bool:
         """Whether async scheduling may stay on with speculative decoding.
 
         Mirrors the async_spec_decode feature value, which the worker resolves
         once it knows the model type; the runtime config does not know it yet
-        at engine-construction time. On by default for Nemotron-H unless
-        contiguous PA is on. An explicitly set VLLM_HPU_ASYNC_SPEC_DECODE takes
-        precedence. With prefix caching on a hybrid model, the mamba state
-        blocks of a step follow the tokens the previous step accepted, so the
-        runner decides them on the device (see
+        at engine-construction time. On by default for Nemotron-H and Qwen4
+        with on-device TPC PLE unless contiguous PA is on. An explicitly set
+        VLLM_HPU_ASYNC_SPEC_DECODE takes precedence. With prefix caching on a
+        hybrid model, the mamba state blocks of a step follow the tokens the
+        previous step accepted, so the runner decides them on the device (see
         HPUModelRunner._copy_mamba_spec_boundary_states_async).
         """
         explicit = get_config().VLLM_HPU_ASYNC_SPEC_DECODE
         model_config = getattr(vllm_config, 'model_config', None)
         if explicit is not None:
             return explicit
-        return (model_config is not None and getattr(model_config.hf_config, 'model_type', None) == 'nemotron_h'
-                and not get_config().VLLM_CONTIGUOUS_PA)
+        if get_config().VLLM_CONTIGUOUS_PA:
+            return False
+        if model_config is None:
+            return False
+        if getattr(model_config.hf_config, 'model_type', None) == 'nemotron_h':
+            return True
+        return cls._qwen4_on_device_ple_enabled(model_config)
 
     @classmethod
     def _reject_unsupported_engine_features(cls, vllm_config: "VllmConfig") -> None:
