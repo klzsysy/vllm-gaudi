@@ -992,8 +992,83 @@ def test_tpc_hc_24core_decode_and_prefill_parity(tokens: int):
 
 
 @requires_tpc
+def test_tpc_moe_bin_pack_and_unpermute_reduce_parity():
+    """Verify Kernels #18/#19 (moe_bin_pack, moe_unpermute_reduce) & pigeonhole_batched_gaudi2_fp8_moe."""
+    from vllm_gaudi.ops.hpu_moe_combine import pigeonhole_batched_gaudi2_fp8_moe
+
+    device = torch.device("hpu")
+    torch.manual_seed(401)
+    E, H, I, K = 32, 256, 256, 4
+    w13_bf = torch.randn((E, 2 * I, H), dtype=torch.bfloat16, device=device) * 0.1
+    w2_bf = torch.randn((E, H, I), dtype=torch.bfloat16, device=device) * 0.1
+    s13 = ((w13_bf.float().abs().amax(dim=-1) + 1e-8) / 224.0).float()
+    w13_q = (w13_bf.float() / s13.unsqueeze(-1)).clamp(-224.0, 224.0).to(torch.float8_e4m3fn)
+    s2 = ((w2_bf.float().abs().amax(dim=-1) + 1e-8) / 224.0).float()
+    w2_q = (w2_bf.float() / s2.unsqueeze(-1)).clamp(-224.0, 224.0).to(torch.float8_e4m3fn)
+
+    # Test both T=192 (non-128-multiple, tile_sz=64) with extreme power-law routing
+    # (90% of tokens routed to experts 0..3!) and T=1100 (tile_sz=128).
+    for tokens in (192, 1100):
+        x = torch.randn((tokens, H), dtype=torch.bfloat16, device=device) * 0.5
+        logits = torch.randn((tokens, E), dtype=torch.float32, device=device) * 0.2
+        logits[:, :4] += 6.0  # Extreme power-law skew onto 4 hot experts!
+        probs = F.softmax(logits, dim=-1)
+        topk_w, topk_ids = torch.topk(probs, k=K, dim=-1)
+        topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+
+        out = pigeonhole_batched_gaudi2_fp8_moe(
+            w13_fp8=w13_q,
+            w13_scale_inv=s13,
+            w2_fp8=w2_q,
+            w2_scale_inv=s2,
+            x=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_w,
+        )
+        assert out is not None
+        torch.hpu.synchronize()
+
+        # Compare against exact per-token TPC MoE reference (moe_fp8_w13_silu + moe_fp8_w2_reduce).
+        x_fp8, x_sc = qtpc.quant_fp8(x.contiguous(), 224.0)
+        act_fp8, act_sc = qtpc.moe_fp8_w13_silu(
+            x_fp8, x_sc, w13_q, s13, topk_ids.to(torch.int32).contiguous(), 224.0
+        )
+        ref = qtpc.moe_fp8_w2_reduce(
+            act_fp8, act_sc, w2_q, s2, topk_ids.to(torch.int32).contiguous(), topk_w.float().contiguous()
+        )
+        torch.hpu.synchronize()
+        cos = F.cosine_similarity(out.cpu().float().flatten(), ref.cpu().float().flatten(), dim=0).item()
+        assert cos > 0.9995, f"tokens={tokens}: cos={cos:.6f}"
+        diff = (out.cpu().float() - ref.cpu().float()).abs()
+        assert diff.mean().item() < 6e-3 and diff.max().item() < 6e-2
+
+        # Also directly exercise inline exact overflow repair inside moe_unpermute_reduce (orig_slot = -1).
+        if tokens == 192:
+            dummy_e_out = torch.zeros((64, H), dtype=torch.bfloat16, device=device)
+            all_ovf_slots = torch.full((tokens, K), -1, dtype=torch.int32, device=device)
+            repaired = qtpc.moe_unpermute_reduce(
+                dummy_e_out,
+                all_ovf_slots,
+                topk_ids.to(torch.int32).contiguous(),
+                topk_w.float().contiguous(),
+                x_fp8,
+                x_sc,
+                w13_q,
+                s13,
+                w2_q,
+                s2,
+                224.0,
+            )
+            torch.hpu.synchronize()
+            cos_rep = F.cosine_similarity(
+                repaired.cpu().float().flatten(), ref.cpu().float().flatten(), dim=0
+            ).item()
+            assert cos_rep > 0.9999, f"overflow repair cos={cos_rep:.6f}"
+
+
+@requires_tpc
 def test_tpc_all_kernels_compile_zero_graph_breaks():
-    """Verify all 17 custom_op::vllm_qwen4_* kernels capture with fullgraph=True on hpu_backend."""
+    """Verify all 19 custom_op::vllm_qwen4_* kernels capture with fullgraph=True on hpu_backend."""
     torch.manual_seed(108)
     device = torch.device("hpu")
 
@@ -1061,13 +1136,21 @@ def test_tpc_all_kernels_compile_zero_graph_breaks():
     pf_gstart = torch.tensor([0], dtype=torch.int32, device=device)
     pf_ds = torch.empty((1, 1, 512), dtype=torch.float32, device=device)
     pf_dg = torch.empty((1, 1, 512), dtype=torch.int32, device=device)
+    bp_flat = tids.view(-1).contiguous()
+    bp_wstarts = torch.zeros((24, 16), dtype=torch.int32, device=device)
+    bp_cnts = torch.zeros((16,), dtype=torch.int32, device=device)
+    bp_cnts[0] = 24
+    bp_starts = torch.arange(16, dtype=torch.int32, device=device)
+    bp_tiles = torch.ones((16,), dtype=torch.int32, device=device)
+    ur_eout = torch.zeros((16 * 64, 2048), dtype=torch.bfloat16, device=device)
+    ur_oslot = torch.zeros((3, 8), dtype=torch.int32, device=device)
 
     def all_ops(
         x_c, c_s, c_w, c_b, l_i, s_f32, s_bf16, mq, ba_t, z_t, g_d, dt_b, n_w, h_i, p_o, p_i, w_1,
         g_u, r_l, qkv_t, q_w, k_w, cs_t, x_q, w13_t, s13_t, w2_t, s2_t, tid_t, tw_t,
         rk_t, lp_t, mp_t, qbt_t, rr_t, pr_t, kn128_t, cs64_t, cc_t, qi_t, vg_t,
         pt_t, ph_t, phi_t, pal_t, phbm_t, psc_t, pm_t, psz_t, prc_t, pof_t, pcs_t,
-        pfl_t, pfg_t, pfds_t, pfdg_t,
+        pfl_t, pfg_t, pfds_t, pfdg_t, bpf_t, bpw_t, bpc_t, bps_t, bpt_t, ureo_t, uros_t,
     ):
         c_out, c_post = qtpc.gdn_conv_silu(x_c, c_s, c_w, c_b, l_i, 3, 0)
         s1, y1 = qtpc.gdn_rec_norm(s_f32, mq, ba_t, z_t, g_d, dt_b, n_w, l_i, 3, 16, 32, 128, 1e-6, 0)
@@ -1090,9 +1173,11 @@ def test_tpc_all_kernels_compile_zero_graph_breaks():
         pco, pcp = qtpc.ple_dilated_conv_silu(x_c, pcs_t, c_w, l_i, 3)
         pfs, pfg = qtpc.qsa_prefill_score_topk(pfl_t, vg_t, pfg_t, pfds_t, pfdg_t, 0)
         pfs2, pfg2 = qtpc.qsa_prefill_score_topk(pfl_t, vg_t, pfg_t, pfs, pfg, 1)
+        bp_g, bp_os = qtpc.moe_bin_pack(bpf_t, bpw_t, bpc_t, bps_t, bpt_t, 1, 64, 16)
+        ur_o = qtpc.moe_unpermute_reduce(ureo_t, uros_t, tid_t, tw_t, q8, qsc, w13_t, s13_t, w2_t, s2_t, 224.0)
         return (
             c_out, c_post, s1, y1, s2_o, y2, mx, mq8, msc, tw, ti, qo, ko, go, q8, qsc,
-            mo, cb_o, pb_o, nrk_o, nrp_o, tg, pe, pnh, pco, pcp, pfs2, pfg2,
+            mo, cb_o, pb_o, nrk_o, nrp_o, tg, pe, pnh, pco, pcp, pfs2, pfg2, bp_g, bp_os, ur_o,
         )
 
     compiled = torch.compile(all_ops, backend="hpu_backend", dynamic=False, fullgraph=True)
@@ -1101,10 +1186,10 @@ def test_tpc_all_kernels_compile_zero_graph_breaks():
         h_in, po, pi, wp1, gu, rl, qkv, qnw, knw, cs128, xq, w13, s13, w2, s2, tids, tw_in,
         rk, lpos, mpos, qbt, rring, pring, kn128, cs64, ccache, qidx, vgrp,
         ptoks, phist, phinit, palens, phbm, pscales, pmult, psizes, precips, poffs, pconv_st,
-        pf_logits, pf_gstart, pf_ds, pf_dg,
+        pf_logits, pf_gstart, pf_ds, pf_dg, bp_flat, bp_wstarts, bp_cnts, bp_starts, bp_tiles, ur_eout, ur_oslot,
     )
     torch.hpu.synchronize()
-    assert len(res) == 28
+    assert len(res) == 31
 
 
 def test_tpc_disable_env_graceful_fallback():

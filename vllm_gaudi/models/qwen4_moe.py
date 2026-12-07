@@ -128,6 +128,7 @@ from vllm_gaudi.ops.hpu_moe_combine import (
     GAUDI2_FP8_MAX,
     gaudi2_fp8_linear,
     gather_silu_gaudi2_fp8_moe,
+    pigeonhole_batched_gaudi2_fp8_moe,
 )
 
 logger = init_logger()
@@ -425,7 +426,10 @@ class HpuGaudi2FP8Experts(nn.Module):
         self.intermediate_size = int(intermediate_size)
         self.fp8_max = float(fp8_max)
         self.gather_max_tokens = int(
-            os.environ.get("VLLM_QWEN4_FP8_MOE_GATHER_MAX_TOKENS", "32")
+            os.environ.get("VLLM_QWEN4_FP8_MOE_GATHER_MAX_TOKENS", "128")
+        )
+        self.batched_prefill_max_tokens = int(
+            os.environ.get("VLLM_QWEN4_BATCHED_PREFILL_MOE_MAX_TOKENS", "2048")
         )
 
         # Parameter names match checkpoint keys directly (zero copy / zero rename).
@@ -508,6 +512,20 @@ class HpuGaudi2FP8Experts(nn.Module):
                 ep_rank=0,
                 fp8_max=self.fp8_max,
             )
+        if x.shape[0] <= self.batched_prefill_max_tokens:
+            batched_out = pigeonhole_batched_gaudi2_fp8_moe(
+                w13_fp8=self.gate_up_proj,
+                w13_scale_inv=self.gate_up_proj_scale_inv,
+                w2_fp8=self.down_proj,
+                w2_scale_inv=self.down_proj_scale_inv,
+                x=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                ep_rank=0,
+                fp8_max=self.fp8_max,
+            )
+            if batched_out is not None:
+                return batched_out
         return self._moe_op_box[0](
             x,
             topk_ids,
@@ -1008,6 +1026,8 @@ def prepare_qwen4_hc_weights(model: nn.Module) -> int:
     count = 0
     fp8_moe_count = 0
     fused_moe_proj = 0
+    prefill_fp8_proj = 0
+    is_mtp = isinstance(model, HpuQwen4MoeMultiTokenPredictor)
     for module in model.modules():
         if isinstance(module, HpuGatedResidual):
             module.prepare_fused_weights()
@@ -1018,12 +1038,16 @@ def prepare_qwen4_hc_weights(model: nn.Module) -> int:
         elif isinstance(module, HpuGaudi2FP8SparseMoeBlock):
             if module.prepare_fused_weights():
                 fused_moe_proj += 1
-    if fp8_moe_count > 0 or fused_moe_proj > 0:
+        elif not is_mtp and hasattr(module, "prepare_prefill_fp8_proj"):
+            if module.prepare_prefill_fp8_proj():
+                prefill_fp8_proj += 1
+    if fp8_moe_count > 0 or fused_moe_proj > 0 or prefill_fp8_proj > 0:
         logger.info(
-            "Prepared Qwen4 post-load fusions: %d HC mixers, %d FP8 MoE ops, %d MoE gate+SE",
+            "Prepared Qwen4 post-load fusions: %d HC mixers, %d FP8 MoE ops, %d MoE gate+SE, %d prefill scalar-FP8 projs",
             count,
             fp8_moe_count,
             fused_moe_proj,
+            prefill_fp8_proj,
         )
     return count
 
@@ -3668,6 +3692,38 @@ class HpuQwen4MoeQSAAttention(nn.Module):
         self._key_cache: torch.Tensor | None = None
         self._value_cache: torch.Tensor | None = None
         self._cached_block_size: int = 128
+        self.register_buffer("_prefill_fp8_qkv_w", None, persistent=False)
+        self.register_buffer("_prefill_fp8_qkv_s", None, persistent=False)
+
+    def prepare_prefill_fp8_proj(self) -> bool:
+        """Populate dual-precision Gaudi2-safe scalar-FP8 prefill buffer for qkv_proj."""
+        if getattr(self, "_prefill_fp8_qkv_w", None) is not None:
+            return True
+        if (
+            os.environ.get("VLLM_QWEN4_PREFILL_FP8_PROJ", "1") == "0"
+            or not hasattr(self, "qkv_proj")
+            or not hasattr(self.qkv_proj, "weight")
+            or self.qkv_proj.weight.device.type != "hpu"
+            or self.qkv_proj.weight.dtype != torch.bfloat16
+            or getattr(self.qkv_proj, "bias", None) is not None
+            or hasattr(self.qkv_proj, "lora_a_stacked")
+            or self.num_heads != getattr(self, "total_num_heads", self.num_heads)
+        ):
+            return False
+        dev = self.qkv_proj.weight.device
+        with torch.no_grad():
+            w_f32 = self.qkv_proj.weight.detach().float()
+            w_s = ((w_f32.abs().max() + 1e-8) * (1.0 / 224.0)).reshape(1).to(
+                dtype=torch.float32, device=dev
+            )
+            self._prefill_fp8_qkv_w = (
+                (w_f32 / w_s.to(w_f32.device))
+                .clamp(-224.0, 224.0)
+                .to(dtype=torch.float8_e4m3fn, device=dev)
+                .contiguous()
+            )
+            self._prefill_fp8_qkv_s = w_s.contiguous()
+        return True
 
     def bind_qsa_caches(self, block_size: int) -> bool:
         """Bind paged KV cache and pre-allocate indexer caches before compilation."""
@@ -3696,6 +3752,7 @@ class HpuQwen4MoeQSAAttention(nn.Module):
             device=key_cache.device,
             dtype=key_cache.dtype,
         )
+        self.prepare_prefill_fp8_proj()
         return True
 
     def set_gdn_state_group(
@@ -4014,13 +4071,16 @@ class HpuQwen4MoeQSAAttention(nn.Module):
         block_size: int,
         max_vis_grp_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
-        """Adaptive exact Tile-Union deduplicated MME attention for QSA prefill (16K-128K ctx).
+        """Two-tier adaptive exact Tile-Union MME sparse GQA for QSA prefill (16K-1M ctx).
 
-        Tries ``t_q=32`` (FusedSDPA) first; if >1/3 tiles overflow ``u_cap=4096`` (typical on
-        deeper layers L23..L39 at 64K-128K), retries ``t_q=16`` with GQA-folded MME ``bmm``
-        (``16*8=128`` full Gaudi2 MME tile). Skips sort completely above ``max_dedup_blocks``
-        (default 1024 blocks = 128K ctx) where per-token gather avoids wasted sort overhead.
-        Any rare overflowing tiles (|U| > 4096) are repaired via exact ``_sparse_gqa_tile``.
+        - Up to 64K ctx (``active_blks <= 512``): tries ``t_q=32`` (``u_cap`` up to 5120);
+          falls back to ``t_q=16`` if >25% of tiles exceed ``u_cap``.
+        - Beyond 64K up to 1M ctx (``512 < active_blks <= 8192``): jumps directly to
+          ``t_q=16`` with native head-shared GQA ``FusedSDPA`` (``16*8=128`` full MME tile
+          internally without 16x ``attn_bias`` HBM expansion, reducing 128K-262K QSA from
+          ~507 ms/10L down to ~250-355 ms/10L).
+        - Any residual overflowing tiles (``|U| > u_cap``) are repaired via exact
+          batched compiled ``_qsa_sparse_tile_static``.
         """
         bsz, seq_len, n_heads, dim = q.shape
         device = q.device
@@ -4030,51 +4090,101 @@ class HpuQwen4MoeQSAAttention(nn.Module):
         if (block_size % ratio) != 0 or total_groups <= 0:
             return None
 
-        # Beyond 128K ctx (1024 blocks), real QSA unions exceed 4096 across almost all tiles;
-        # skip Tile-Union sort immediately to avoid ~45 ms/chunk of wasted sort + HPU sync.
-        max_dedup_blocks = int(os.environ.get("VLLM_QWEN4_QSA_DEDUP_MAX_BLOCKS", "1024"))
-        if max_dedup_blocks > 0 and max_vis_grp_cpu is not None and max_vis_grp_cpu.device.type == "cpu":
-            gpb = block_size // ratio
-            active_blks = max(1, (int(max_vis_grp_cpu.item()) + gpb - 1) // gpb)
-            if active_blks > max_dedup_blocks:
-                return None
+        gpb = block_size // ratio
+        max_blocks = qsa_block_table.shape[1]
+        if max_vis_grp_cpu is not None and max_vis_grp_cpu.device.type == "cpu":
+            active_blks = min(max_blocks, max(1, (int(max_vis_grp_cpu.item()) + gpb - 1) // gpb))
+        else:
+            active_blks = max_blocks
 
-        t_q = int(os.environ.get("VLLM_QWEN4_QSA_DEDUP_TQ", "32"))
-        if t_q < 8 or seq_len < t_q or (seq_len % t_q) != 0:
+        max_dedup_blocks = int(os.environ.get("VLLM_QWEN4_QSA_DEDUP_MAX_BLOCKS", "8192"))
+        if max_dedup_blocks > 0 and active_blks > max_dedup_blocks:
             return None
 
         use_compile = self._allow_tile_compile and device.type == "hpu"
+        raw_tq_env = os.environ.get("VLLM_QWEN4_QSA_DEDUP_TQ", "auto").strip().lower()
+        if raw_tq_env not in ("", "auto", "0"):
+            cand_tqs = [int(raw_tq_env)]
+        elif active_blks <= 512:
+            cand_tqs = [32, 16]
+        else:
+            cand_tqs = [16]
+
+        chosen_tq = 0
+        u_cap = 0
+        s_val = s_idx = valid_s = uid_s = None
+        n_uniq_list: list[int] = []
+        best_ovf_cnt = 0
+
+        for cand_tq in cand_tqs:
+            if cand_tq < 8 or seq_len < cand_tq or (seq_len % cand_tq) != 0:
+                continue
+            tiles_per_b_c = seq_len // cand_tq
+            n_tiles_c = bsz * tiles_per_b_c
+            sort_fn = (
+                _get_compiled_qsa_sort_fn(cand_tq, n_tiles_c)
+                if use_compile
+                else _qsa_tile_sort_and_rank
+            )
+            sv_c, si_c, vs_c, us_c, nu_c = sort_fn(
+                selected_gids.reshape(n_tiles_c, cand_tq, selected_gids.shape[-1]),
+                visible_groups.reshape(n_tiles_c, cand_tq),
+                logical_pos.reshape(n_tiles_c, cand_tq),
+                ratio,
+            )
+            nu_list_c = nu_c.to("cpu").tolist()
+            if not nu_list_c:
+                continue
+
+            if cand_tq >= 32:
+                cap_costs = (
+                    (1024, 15.2),
+                    (1536, 18.4),
+                    (2048, 22.0),
+                    (3072, 24.5),
+                    (4096, 27.5),
+                    (5120, 36.5),
+                )
+                max_est_ms = 36.5 if len(cand_tqs) > 1 else 46.5
+                max_ovf_num, max_ovf_den = 1, 4
+            else:
+                cap_costs = (
+                    (1536, 18.0),
+                    (2048, 26.0),
+                    (2560, 27.5),
+                    (3072, 33.5),
+                    (3584, 38.0),
+                    (4096, 46.5),
+                )
+                max_est_ms = 47.5
+                max_ovf_num, max_ovf_den = 1, 3
+
+            best_cap_c = cap_costs[-1][0]
+            best_est_c = 1e9
+            best_ovf_c = n_tiles_c
+            for cand_cap, base_ms in cap_costs:
+                ovf_cnt = sum(1 for c in nu_list_c if c > cand_cap)
+                est_ms = base_ms + 51.0 * (ovf_cnt / n_tiles_c) + (1.6 if ovf_cnt > 0 else 0.0)
+                if est_ms < best_est_c:
+                    best_est_c = est_ms
+                    best_cap_c = cand_cap
+                    best_ovf_c = ovf_cnt
+
+            if best_est_c <= max_est_ms and best_ovf_c * max_ovf_den <= n_tiles_c * max_ovf_num:
+                chosen_tq = cand_tq
+                u_cap = best_cap_c
+                s_val, s_idx, valid_s, uid_s = sv_c, si_c, vs_c, us_c
+                n_uniq_list = nu_list_c
+                best_ovf_cnt = best_ovf_c
+                break
+
+        if chosen_tq == 0 or s_val is None or s_idx is None or valid_s is None or uid_s is None:
+            return None
+
+        t_q = chosen_tq
         tiles_per_b = seq_len // t_q
         n_tiles = bsz * tiles_per_b
-        sort_fn = _get_compiled_qsa_sort_fn(t_q, n_tiles) if use_compile else _qsa_tile_sort_and_rank
-        gids_tiled = selected_gids.reshape(n_tiles, t_q, selected_gids.shape[-1])
-        vis_tiled = visible_groups.reshape(n_tiles, t_q)
         pos_tiled = logical_pos.reshape(n_tiles, t_q)
-
-        s_val, s_idx, valid_s, uid_s, n_uniq = sort_fn(
-            gids_tiled, vis_tiled, pos_tiled, ratio
-        )
-        n_uniq_list = n_uniq.to("cpu").tolist()
-        if not n_uniq_list:
-            return None
-
-        # Cost-model selection over u_cap buckets (measured ms/L on Gaudi2 @ L=8192):
-        # batched compiled repair costs ~51.0 ms * ovf_frac (+ 1.6 ms pad when ovf > 0).
-        cap_costs = ((1024, 15.2), (1536, 18.4), (2048, 25.3), (3072, 27.4), (4096, 28.6))
-        best_u_cap = 4096
-        best_est = 1e9
-        best_ovf_cnt = n_tiles
-        for cand_cap, base_ms in cap_costs:
-            ovf_cnt = sum(1 for c in n_uniq_list if c > cand_cap)
-            est_ms = base_ms + 51.0 * (ovf_cnt / n_tiles) + (1.6 if ovf_cnt > 0 else 0.0)
-            if est_ms < best_est:
-                best_est = est_ms
-                best_u_cap = cand_cap
-                best_ovf_cnt = ovf_cnt
-
-        if best_est > 43.0 or best_ovf_cnt * 4 > n_tiles:
-            return None
-        u_cap = best_u_cap
         ovf_tiles = (
             [idx for idx, cnt in enumerate(n_uniq_list) if cnt > u_cap]
             if best_ovf_cnt > 0
@@ -4090,8 +4200,6 @@ class HpuQwen4MoeQSAAttention(nn.Module):
         u_gids, u_mask = scatter_fn(s_val, s_idx, valid_s, uid_s, t_q, k_all, u_cap)
 
         # Resolve physical KV group slots outside compiled scatter (zero recompiles across ctx widths!).
-        gpb = block_size // ratio
-        max_blocks = qsa_block_table.shape[1]
         u_g_safe = torch.where(u_gids < _QSA_DEDUP_SENTINEL, u_gids, torch.zeros_like(u_gids))
         bt_t = qsa_block_table.unsqueeze(1).expand(bsz, tiles_per_b, max_blocks).reshape(n_tiles, max_blocks)
         blk_col = torch.div(u_g_safe, gpb, rounding_mode="floor").clamp(0, max_blocks - 1).long()
@@ -4103,7 +4211,9 @@ class HpuQwen4MoeQSAAttention(nn.Module):
         q_tiled = q.reshape(n_tiles, t_q, n_heads, dim)
 
         # Macro-batch tiles to bound KV + bias scratch while saturating MME.
-        if u_cap <= 1536:
+        if t_q <= 16:
+            macro_m = min(n_tiles, 64 if u_cap <= 2560 else 32)
+        elif u_cap <= 1536:
             macro_m = min(n_tiles, 64)
         elif u_cap <= 3072:
             macro_m = min(n_tiles, 32)
@@ -4410,7 +4520,33 @@ class HpuQwen4MoeQSAAttention(nn.Module):
         x2d = hidden_states.reshape(-1, orig_shape[-1])
         num_tokens = x2d.shape[0]
 
-        qkv, _ = self.qkv_proj(x2d)
+        prefill_fp8_w = getattr(self, "_prefill_fp8_qkv_w", None)
+        prefill_fp8_s = getattr(self, "_prefill_fp8_qkv_s", None)
+        if (
+            num_tokens >= 1024
+            and prefill_fp8_w is not None
+            and prefill_fp8_s is not None
+            and x2d.device.type == "hpu"
+            and not hasattr(self.qkv_proj, "lora_a_stacked")
+        ):
+            x_s = ((x2d.abs().max() + 1e-8) * (1.0 / 224.0)).float().reshape(1)
+            x_f8 = torch.ops.hpu.cast_to_fp8_v2(
+                x2d, 1.0 / x_s, False, False, torch.float8_e4m3fn
+            )[0]
+            qkv = torch.ops.hpu.fp8_gemm_v2(
+                A=x_f8,
+                trans_A=False,
+                B=prefill_fp8_w,
+                trans_B=True,
+                D=None,
+                out_dtype=x2d.dtype,
+                A_scale_inv=x_s,
+                B_scale_inv=prefill_fp8_s,
+                bias=None,
+                accumulate=False,
+            )
+        else:
+            qkv, _ = self.qkv_proj(x2d)
         rope_cs128 = (
             qsa_step_meta[8]
             if (qsa_step_meta is not None and len(qsa_step_meta) >= 9)

@@ -27,6 +27,8 @@ extern "C" const unsigned char vllm_qsa_idx_s2_start[], vllm_qsa_idx_s2_end[];
 extern "C" const unsigned char vllm_ple_lookup_fp8_start[], vllm_ple_lookup_fp8_end[];
 extern "C" const unsigned char vllm_ple_dilated_conv_silu_start[], vllm_ple_dilated_conv_silu_end[];
 extern "C" const unsigned char vllm_qsa_prefill_score_topk_start[], vllm_qsa_prefill_score_topk_end[];
+extern "C" const unsigned char vllm_moe_bin_pack_start[], vllm_moe_bin_pack_end[];
+extern "C" const unsigned char vllm_moe_unpermute_reduce_start[], vllm_moe_unpermute_reduce_end[];
 
 static const char* const kGuids[] = {
     "vllm_qwen4_gdn_conv_bf16",
@@ -46,6 +48,8 @@ static const char* const kGuids[] = {
     "vllm_qwen4_ple_lookup_fp8",
     "vllm_qwen4_ple_dilated_conv_bf16",
     "vllm_qwen4_qsa_prefill_topk_bf16",
+    "vllm_qwen4_moe_bin_pack_i32",
+    "vllm_qwen4_moe_unpermute_reduce_bf16",
 };
 static constexpr uint32_t kNumGuids = sizeof(kGuids) / sizeof(kGuids[0]);
 
@@ -133,6 +137,8 @@ static uint64_t custom_kernels_version_hash() {
         {vllm_ple_lookup_fp8_start, vllm_ple_lookup_fp8_end},
         {vllm_ple_dilated_conv_silu_start, vllm_ple_dilated_conv_silu_end},
         {vllm_qsa_prefill_score_topk_start, vllm_qsa_prefill_score_topk_end},
+        {vllm_moe_bin_pack_start, vllm_moe_bin_pack_end},
+        {vllm_moe_unpermute_reduce_start, vllm_moe_unpermute_reduce_end},
     };
     uint64_t h = 14695981039346656037ULL;
     for (const auto& sp : spans) {
@@ -483,6 +489,35 @@ extern "C" GlueCodeReturn GetShapeInference(DeviceId device, const ShapeInferenc
         auto& o1 = out->outputTensors[1]->geometry;
         o1 = o0;
         o1.dataType = DATA_I32;
+        return GLUE_SUCCESS;
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_bin_pack_i32")) {
+        const auto* prm = static_cast<const VllmMoeBinPackParams*>(p->nodeParams.nodeParams);
+        const auto& tg = p->inputTensors[0]->geometry;
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 1;
+        o0.dataType = DATA_I32;
+        o0.maxSizes[0] = o0.minSizes[0] =
+            static_cast<uint64_t>(prm->m_tiles) * static_cast<uint64_t>(prm->tile_sz);
+        auto& o1 = out->outputTensors[1]->geometry;
+        std::memset(&o1, 0, sizeof(TensorGeometry));
+        o1.dims = 1;
+        o1.dataType = DATA_I32;
+        o1.maxSizes[0] = o1.minSizes[0] = tg.maxSizes[0];
+        return GLUE_SUCCESS;
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_unpermute_reduce_bf16")) {
+        const auto& eg = p->inputTensors[0]->geometry; // [H, EC]
+        const auto& sg = p->inputTensors[1]->geometry; // [K, T]
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 2;
+        o0.dataType = DATA_BF16;
+        o0.maxSizes[0] = o0.minSizes[0] = eg.maxSizes[0];
+        o0.maxSizes[1] = o0.minSizes[1] = sg.maxSizes[1];
         return GLUE_SUCCESS;
     }
 
@@ -887,6 +922,63 @@ extern "C" GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKern
         std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
         out->kernel.paramsNr = 4;
         return copy_elf(out, vllm_qsa_prefill_score_topk_start, vllm_qsa_prefill_score_topk_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_bin_pack_i32")) {
+        if (p->inputTensorNr != 5 || p->outputTensorNr != 2) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const VllmMoeBinPackParams*>(p->nodeParams.nodeParams);
+        const auto& tg = p->inputTensors[0].geometry;  // [N]
+        const auto& wg = p->inputTensors[1].geometry;  // [num_experts, num_workers]
+        const int total_items = int(tg.maxSizes[0]);
+        const int num_experts = int(wg.maxSizes[0]);
+        const int num_workers = int(wg.maxSizes[1]);
+        const int slice_len = prm->slice_len;
+        const int tile_sz = prm->tile_sz;
+        const int m_tiles = prm->m_tiles;
+        if (total_items < 1 || num_experts < 1 || num_experts > 4096 ||
+            num_workers < 1 || slice_len < 1 ||
+            tile_sz < 64 || (tile_sz % 64) != 0 || m_tiles < 1)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {
+            uint32_t(total_items), uint32_t(num_experts), uint32_t(num_workers),
+            uint32_t(slice_len), uint32_t(tile_sz), uint32_t(m_tiles),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = static_cast<uint64_t>(num_workers);
+        out->preferredSplitDim = 0;
+        set_all_required(out, 5, 2);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 6;
+        return copy_elf(out, vllm_moe_bin_pack_start, vllm_moe_bin_pack_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_unpermute_reduce_bf16")) {
+        if (p->inputTensorNr != 10 || p->outputTensorNr != 1) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const VllmMoeUnpermuteReduceParams*>(p->nodeParams.nodeParams);
+        const auto& eg = p->inputTensors[0].geometry;   // [H, EC]
+        const auto& sg = p->inputTensors[1].geometry;   // [K, T]
+        const auto& w13g = p->inputTensors[6].geometry; // [H, 2*I, E]
+        const int hidden_size = int(eg.maxSizes[0]);
+        const int ec = int(eg.maxSizes[1]);
+        const int topk = int(sg.maxSizes[0]);
+        const int tokens = int(sg.maxSizes[1]);
+        const int inter_dim = int(w13g.maxSizes[1]) / 2;
+        const int num_experts = int(w13g.maxSizes[2]);
+        if (tokens < 1 || topk < 1 || (hidden_size % 256) != 0 || hidden_size > 4096 ||
+            (inter_dim % 256) != 0 || inter_dim > 2048 || num_experts < 1 || ec < 1)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        const int num_workers = (tokens < 384) ? tokens : 384;
+        uint32_t sp[] = {
+            uint32_t(tokens), uint32_t(topk), uint32_t(inter_dim), uint32_t(hidden_size),
+            uint32_t(num_experts), uint32_t(ec), uint32_t(num_workers), f2u(prm->fp8_max),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = static_cast<uint64_t>(num_workers);
+        out->preferredSplitDim = 0;
+        set_all_required(out, 10, 1);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 8;
+        return copy_elf(out, vllm_moe_unpermute_reduce_start, vllm_moe_unpermute_reduce_end);
     }
 
     return GLUE_NODE_NOT_FOUND;

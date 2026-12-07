@@ -67,6 +67,8 @@ def send_chat(
     content,
     max_tokens: int,
     temperature: float = 0.0,
+    top_k: int | None = None,
+    top_p: float | None = None,
 ) -> tuple[float, int]:
     payload = {
         "model": model,
@@ -75,8 +77,12 @@ def send_chat(
         "temperature": temperature,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if top_k is not None:
+        payload["top_k"] = top_k
+    if top_p is not None:
+        payload["top_p"] = top_p
     t0 = time.perf_counter()
-    res = _http_json(f"{base_url.rstrip('/')}/v1/chat/completions", payload, timeout=300.0)
+    res = _http_json(f"{base_url.rstrip('/')}/v1/chat/completions", payload, timeout=600.0)
     dt = time.perf_counter() - t0
     usage = res.get("usage") or {}
     comp = int(usage.get("completion_tokens", 0))
@@ -152,8 +158,13 @@ def main() -> int:
     )
     parser.add_argument(
         "--decode-batches",
-        default="2,4",
+        default="2,4,6,8",
         help="Comma-separated concurrent decode batch sizes to warm beyond BS=1",
+    )
+    parser.add_argument(
+        "--long-ctx-buckets",
+        default="24576,98304",
+        help="Comma-separated long-context lengths to warm QSA t_q=32 (<=64K) and t_q=16 (>64K) buckets",
     )
     parser.add_argument("--skip-vision", action="store_true")
     args = parser.parse_args()
@@ -164,16 +175,27 @@ def main() -> int:
     model = args.model or detect_model_name(args.base_url)
     print(f"[warmup] Server healthy. Model: {model}", flush=True)
 
-    # 1. Warm BS=1 short prompt + multi-block decode (160 tokens crosses 128-token block boundary).
+    # 1. Warm BS=1 short prompt + multi-block decode (both greedy & non-greedy Top-K/Top-P).
     dt, ntok = send_chat(
         args.base_url,
         model,
         "Write a concise Python implementation of binary search with docstring.",
         max_tokens=160,
+        temperature=0.0,
     )
-    print(f"[warmup] BS=1 initial prompt+decode (128 bucket, {ntok} tok): {dt:.2f}s", flush=True)
+    print(f"[warmup] BS=1 greedy prompt+decode (128 bucket, {ntok} tok): {dt:.2f}s", flush=True)
+    dt, ntok = send_chat(
+        args.base_url,
+        model,
+        "Write a concise Python implementation of merge sort with docstring.",
+        max_tokens=96,
+        temperature=1.0,
+        top_k=20,
+        top_p=0.95,
+    )
+    print(f"[warmup] BS=1 non-greedy prompt+decode ({ntok} tok): {dt:.2f}s", flush=True)
 
-    # 2. Warm core prompt length buckets (256..4096).
+    # 2. Warm core prompt length buckets (256..8192) and long-context QSA tiers (t_q=32 & t_q=16).
     for bucket in [int(x) for x in args.prompt_buckets.split(",") if x.strip()]:
         if bucket <= 128:
             continue
@@ -182,26 +204,57 @@ def main() -> int:
         dt, ntok = send_chat(args.base_url, model, prompt, max_tokens=16)
         print(f"[warmup] Prompt bucket {bucket:4d} (~{approx_tokens:4d} tok): {dt:.2f}s ({ntok} out)", flush=True)
 
-    # 3. Warm concurrent decode batch sizes (BS=2, BS=4).
+    for lctx in [int(x) for x in args.long_ctx_buckets.split(",") if x.strip()]:
+        if lctx <= 8192:
+            continue
+        prompt = make_prompt_of_approx_tokens(lctx, salt=f"warm-lctx{lctx}")
+        dt, ntok = send_chat(args.base_url, model, prompt, max_tokens=16, temperature=1.0, top_k=20, top_p=0.95)
+        print(f"[warmup] Long-ctx QSA bucket (~{lctx:6d} tok): {dt:.2f}s ({ntok} out)", flush=True)
+
+    # 3. Warm concurrent decode batch sizes (BS=2, 4, 6, 8) for both greedy & non-greedy,
+    #    plus concurrent 2048-chunk partial prefill + decode interleaving.
     for bs in [int(x) for x in args.decode_batches.split(",") if x.strip()]:
         if bs <= 1:
             continue
-        t0 = time.perf_counter()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=bs) as pool:
-            futs = [
-                pool.submit(
-                    send_chat,
-                    args.base_url,
-                    model,
-                    f"List {i + 5} key facts about computer architecture item {i}.",
-                    48,
-                )
-                for i in range(bs)
-            ]
-            results = [f.result() for f in futs]
-        dt = time.perf_counter() - t0
-        tot_toks = sum(r[1] for r in results)
-        print(f"[warmup] Concurrent BS={bs}: {dt:.2f}s ({tot_toks} tok)", flush=True)
+        for mode_name, temp, tk, tp in (("greedy", 0.0, None, None), ("top-k", 1.0, 20, 0.95)):
+            t0 = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=bs) as pool:
+                futs = [
+                    pool.submit(
+                        send_chat,
+                        args.base_url,
+                        model,
+                        f"List {i + 6} key architectural principles of modern CPUs ({mode_name}-{bs}-{i}).",
+                        48,
+                        temp,
+                        tk,
+                        tp,
+                    )
+                    for i in range(bs)
+                ]
+                results = [f.result() for f in futs]
+            dt = time.perf_counter() - t0
+            tot_toks = sum(r[1] for r in results)
+            print(f"[warmup] Concurrent BS={bs} ({mode_name}): {dt:.2f}s ({tot_toks} tok)", flush=True)
+
+    # Warm concurrent partial-prefill (2048-token threshold) + active decode interleaving.
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [
+            pool.submit(
+                send_chat,
+                args.base_url,
+                model,
+                make_prompt_of_approx_tokens(9600, salt=f"warm-interleave-{i}"),
+                48,
+                1.0,
+                20,
+                0.95,
+            )
+            for i in range(2)
+        ]
+        results = [f.result() for f in futs]
+    print(f"[warmup] Concurrent 2x9.6K partial-prefill interleave: {time.perf_counter() - t0:.2f}s", flush=True)
 
     # 4. Warm Vision path.
     if not args.skip_vision:

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Portable single-card Intel Gaudi2 launcher for Qwen/Qwen4-35B-A3B
-# (Phase 7: 17 Gaudi2 TPC-C Kernels including Fused Prefill QSA Top-512 + 24-core HC +
-#  Regime-1 Sparse-Masked FusedSDPA + Adaptive Tile-Union Sparse GQA + Direct-Slice
-#  tc=128 Rec2x2 FP32-State GDN + Fast MTP Prefill + Fused Single-Graph K=2 MTP Draft +
-#  Fused Async Spec Decode Prep + Fused Non-Greedy Top-K Rejection Sampler + On-Device
-#  HBM FP8 PLE + Native 1M Context).
+# (Phase 8: 19 Gaudi2 TPC-C Kernels + Zero-Copy Concurrent Decode MoE up to T=128 +
+#  Zero-Sync 3D Batched FP8 Prefill MoE + Adaptive T_q=32/16 Tile-Union Sparse GQA up to 1M +
+#  Dual-Precision Scalar-FP8 Prefill Projections + Concurrent Smooth Chunked Prefill +
+#  Direct-Slice tc=128 Rec2x2 FP32-State GDN + Fast MTP Prefill + Fused Single-Graph K=2
+#  MTP Draft + Fused Async Spec Decode Prep + Fused Non-Greedy Top-K Rejection Sampler +
+#  On-Device HBM FP8 PLE + Native 1M Context).
 #
 # Convert checkpoint once before serving with Selective FP8 + HBM FP8 PLE (native 1M context):
 #   python examples/convert_qwen4_gaudi2_fp8.py \
@@ -18,7 +19,7 @@
 #     ./examples/serve_qwen4_35b_a3b_gaudi2.sh
 #   MTP_TOKENS=0  # Disable MTP for maximum KV capacity & high-batch concurrency
 #   MTP_TOKENS=1  # High-batch speculative sweet spot
-#   MTP_TOKENS=2  # Default: peak single-user latency (125-145+ tok/s @ BS=1 across 8K-262K)
+#   MTP_TOKENS=2  # Default: peak single-user & concurrent latency across 8K-262K
 set -euo pipefail
 
 MODEL_PATH="${MODEL_PATH:-Qwen/Qwen4-35B-A3B}"
@@ -29,8 +30,12 @@ ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-[\"*\"]}"
 ALLOWED_METHODS="${ALLOWED_METHODS:-[\"*\"]}"
 ALLOWED_HEADERS="${ALLOWED_HEADERS:-[\"*\"]}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-12}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
+# Prevent tiny leftover-budget head slivers (e.g. 15 tokens after an 8177-token prompt) from
+# burning a full extra 40-layer hybrid prefill pass under high concurrency (Conc=2..8).
+VLLM_HPU_MIN_PREFILL_CHUNK="${VLLM_HPU_MIN_PREFILL_CHUNK:-2048}"
+LONG_PREFILL_TOKEN_THRESHOLD="${LONG_PREFILL_TOKEN_THRESHOLD:-0}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.88}"
 VLLM_GRAPH_RESERVED_MEM="${VLLM_GRAPH_RESERVED_MEM:-0.05}"
 MTP_TOKENS="${MTP_TOKENS:-2}"
@@ -76,6 +81,7 @@ export VLLM_GDN_COMPUTE_FP32="${VLLM_GDN_COMPUTE_FP32:-1}"
 export VLLM_HPU_FSDPA_Q_TILE_ENABLE="${VLLM_HPU_FSDPA_Q_TILE_ENABLE:-1}"
 export VLLM_HPU_BF16_MOE_GATHER="${VLLM_HPU_BF16_MOE_GATHER:-1}"
 export VLLM_HPU_DROP_WEIGHT_PAGE_CACHE="${VLLM_HPU_DROP_WEIGHT_PAGE_CACHE:-1}"
+export VLLM_HPU_MIN_PREFILL_CHUNK
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export VLLM_SKIP_WARMUP
 
@@ -90,6 +96,9 @@ else
 fi
 if [[ "${MTP_TOKENS}" =~ ^[1-9][0-9]*$ ]]; then
   EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP_TOKENS}}")
+fi
+if [[ "${LONG_PREFILL_TOKEN_THRESHOLD}" =~ ^[1-9][0-9]*$ ]]; then
+  EXTRA_ARGS+=(--long-prefill-token-threshold "${LONG_PREFILL_TOKEN_THRESHOLD}")
 fi
 if [[ -n "${DISABLE_ACCESS_LOG_FOR_ENDPOINTS}" ]]; then
   EXTRA_ARGS+=(--disable-access-log-for-endpoints "${DISABLE_ACCESS_LOG_FOR_ENDPOINTS}")

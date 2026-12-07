@@ -70,3 +70,13 @@ struct VllmPleDilatedConvParams {
 struct VllmQsaPrefillTopkParams {
     int32_t has_prev;
 };
+
+struct VllmMoeBinPackParams {
+    int32_t slice_len;
+    int32_t tile_sz;
+    int32_t m_tiles;
+};
+
+struct VllmMoeUnpermuteReduceParams {
+    float fp8_max;
+};

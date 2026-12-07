@@ -240,6 +240,22 @@ if available:
             logits.new_empty((bsz, seq_len, 512), dtype=torch.int32),
         )
 
+    @torch.library.register_fake("custom_op::vllm_qwen4_moe_bin_pack")
+    def _fake_moe_bin_pack(
+        topk_flat, worker_starts, counts, tile_starts, tiles_per_e, slice_len, tile_sz, m_tiles
+    ):
+        return (
+            topk_flat.new_empty((m_tiles * tile_sz,), dtype=torch.int32),
+            topk_flat.new_empty((topk_flat.shape[0],), dtype=torch.int32),
+        )
+
+    @torch.library.register_fake("custom_op::vllm_qwen4_moe_unpermute_reduce")
+    def _fake_moe_unpermute_reduce(
+        e_out, orig_slot, topk_ids, topk_weights, x_fp8, x_scale,
+        w13_fp8, w13_scale, w2_fp8, w2_scale, fp8_max,
+    ):
+        return e_out.new_empty((orig_slot.shape[0], e_out.shape[1]), dtype=torch.bfloat16)
+
 
 def gdn_conv_silu(
     x: torch.Tensor,
@@ -497,4 +513,54 @@ def qsa_prefill_score_topk(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.ops.custom_op.vllm_qwen4_qsa_prefill_topk(
         logits, vis_groups, g_start_t, prev_scores, prev_gids, int(has_prev)
+    )
+
+
+def moe_bin_pack(
+    topk_flat: torch.Tensor,
+    worker_starts: torch.Tensor,
+    counts: torch.Tensor,
+    tile_starts: torch.Tensor,
+    tiles_per_e: torch.Tensor,
+    slice_len: int,
+    tile_sz: int,
+    m_tiles: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops.custom_op.vllm_qwen4_moe_bin_pack(
+        topk_flat,
+        worker_starts,
+        counts,
+        tile_starts,
+        tiles_per_e,
+        int(slice_len),
+        int(tile_sz),
+        int(m_tiles),
+    )
+
+
+def moe_unpermute_reduce(
+    e_out: torch.Tensor,
+    orig_slot: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale: torch.Tensor,
+    fp8_max: float = 224.0,
+) -> torch.Tensor:
+    return torch.ops.custom_op.vllm_qwen4_moe_unpermute_reduce(
+        e_out,
+        orig_slot,
+        topk_ids,
+        topk_weights,
+        x_fp8,
+        x_scale,
+        w13_fp8,
+        w13_scale,
+        w2_fp8,
+        w2_scale,
+        float(fp8_max),
     )

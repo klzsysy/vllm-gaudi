@@ -382,6 +382,61 @@ static std::tuple<at::Tensor, at::Tensor> exec_qsa_prefill_topk(
     return {r[0], r[1]};
 }
 
+// ---- 17. vllm_moe_bin_pack ----
+static habana::PartialOutputMetaDataVector meta_moe_bin_pack(const at::Stack& s) {
+    auto topk_flat = s.at(0).toTensor();
+    int64_t tile_sz = s.at(6).toInt();
+    int64_t m_tiles = s.at(7).toInt();
+    return {
+        {at::kInt, {m_tiles * tile_sz}},
+        {at::kInt, {topk_flat.size(0)}},
+    };
+}
+static std::shared_ptr<void> fill_moe_bin_pack(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(VllmMoeBinPackParams);
+    params->slice_len = static_cast<int32_t>(s.at(5).toInt());
+    params->tile_sz = static_cast<int32_t>(s.at(6).toInt());
+    params->m_tiles = static_cast<int32_t>(s.at(7).toInt());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor> exec_moe_bin_pack(
+    const at::Tensor& topk_flat, const at::Tensor& worker_starts,
+    const at::Tensor& counts, const at::Tensor& tile_starts,
+    const at::Tensor& tiles_per_e, int64_t slice_len, int64_t tile_sz, int64_t m_tiles) {
+    TORCH_CHECK(
+        topk_flat.scalar_type() == at::kInt &&
+        worker_starts.scalar_type() == at::kInt &&
+        counts.scalar_type() == at::kInt &&
+        tile_starts.scalar_type() == at::kInt &&
+        tiles_per_e.scalar_type() == at::kInt,
+        "vllm_qwen4_moe_bin_pack expects int32 tensors");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_moe_bin_pack");
+    auto r = op.execute({topk_flat, worker_starts, counts, tile_starts, tiles_per_e,
+                         slice_len, tile_sz, m_tiles});
+    return {r[0], r[1]};
+}
+
+// ---- 18. vllm_moe_unpermute_reduce ----
+static habana::PartialOutputMetaDataVector meta_moe_unpermute_reduce(const at::Stack& s) {
+    auto orig_slot = s.at(1).toTensor(); // [T, K]
+    auto e_out = s.at(0).toTensor();     // [EC, H]
+    return {{at::kBFloat16, {orig_slot.size(0), e_out.size(1)}}};
+}
+static std::shared_ptr<void> fill_moe_unpermute_reduce(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(VllmMoeUnpermuteReduceParams);
+    params->fp8_max = static_cast<float>(s.at(10).toDouble());
+    return params;
+}
+static at::Tensor exec_moe_unpermute_reduce(
+    const at::Tensor& e_out, const at::Tensor& orig_slot, const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights, const at::Tensor& x_fp8, const at::Tensor& x_scale,
+    const at::Tensor& w13_fp8, const at::Tensor& w13_scale,
+    const at::Tensor& w2_fp8, const at::Tensor& w2_scale, double fp8_max) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_moe_unpermute_reduce");
+    return op.execute({e_out, orig_slot, topk_ids, topk_weights, x_fp8, x_scale,
+                       w13_fp8, w13_scale, w2_fp8, w2_scale, fp8_max})[0];
+}
+
 TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
     lib.def("vllm_qwen4_gdn_conv_silu(Tensor x, Tensor conv_state, Tensor conv_w_t, Tensor conv_bias, Tensor load_indices, int seq_len, int has_bias) -> (Tensor, Tensor)");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_gdn_conv_silu", "vllm_qwen4_gdn_conv_bf16", meta_gdn_conv, fill_gdn_conv);
@@ -433,6 +488,12 @@ TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
 
     lib.def("vllm_qwen4_qsa_prefill_topk(Tensor logits, Tensor vis_groups, Tensor g_start_t, Tensor prev_scores, Tensor prev_gids, int has_prev) -> (Tensor, Tensor)");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_qsa_prefill_topk", "vllm_qwen4_qsa_prefill_topk_bf16", meta_qsa_prefill_topk, fill_qsa_prefill_topk);
+
+    lib.def("vllm_qwen4_moe_bin_pack(Tensor topk_flat, Tensor worker_starts, Tensor counts, Tensor tile_starts, Tensor tiles_per_e, int slice_len, int tile_sz, int m_tiles) -> (Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_moe_bin_pack", "vllm_qwen4_moe_bin_pack_i32", meta_moe_bin_pack, fill_moe_bin_pack);
+
+    lib.def("vllm_qwen4_moe_unpermute_reduce(Tensor e_out, Tensor orig_slot, Tensor topk_ids, Tensor topk_weights, Tensor x_fp8, Tensor x_scale, Tensor w13_fp8, Tensor w13_scale, Tensor w2_fp8, Tensor w2_scale, float fp8_max) -> Tensor");
+    habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_moe_unpermute_reduce", "vllm_qwen4_moe_unpermute_reduce_bf16", meta_moe_unpermute_reduce, fill_moe_unpermute_reduce);
 }
 
 TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
@@ -453,4 +514,6 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
     lib.impl("vllm_qwen4_ple_lookup_fp8", exec_ple_lookup_fp8);
     lib.impl("vllm_qwen4_ple_dilated_conv_silu", exec_ple_dilated_conv);
     lib.impl("vllm_qwen4_qsa_prefill_topk", exec_qsa_prefill_topk);
+    lib.impl("vllm_qwen4_moe_bin_pack", exec_moe_bin_pack);
+    lib.impl("vllm_qwen4_moe_unpermute_reduce", exec_moe_unpermute_reduce);
 }

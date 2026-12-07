@@ -48,7 +48,7 @@ _MOE_QUANT_SUFFIXES = (
     ".mlp.experts.down_proj",
 )
 
-_EXTRA_ALL_MAIN_QUANT_SUFFIXES = (
+_ATTN_QUANT_SUFFIXES = (
     # GDN linear attention projections (keep in_proj_a / in_proj_b BF16)
     ".linear_attn.in_proj_qkv.weight",
     ".linear_attn.in_proj_z.weight",
@@ -58,6 +58,9 @@ _EXTRA_ALL_MAIN_QUANT_SUFFIXES = (
     ".self_attn.k_proj.weight",
     ".self_attn.v_proj.weight",
     ".self_attn.o_proj.weight",
+)
+
+_EXTRA_ALL_MAIN_QUANT_SUFFIXES = _ATTN_QUANT_SUFFIXES + (
     # Shared expert MLP (keep mlp.gate & mlp.shared_expert_gate BF16)
     ".mlp.shared_expert.gate_proj.weight",
     ".mlp.shared_expert.up_proj.weight",
@@ -67,6 +70,7 @@ _EXTRA_ALL_MAIN_QUANT_SUFFIXES = (
     ".input_mix_weight_up.weight",
 )
 
+_MOE_ATTN_QUANT_SUFFIXES = _MOE_QUANT_SUFFIXES + _ATTN_QUANT_SUFFIXES
 _QUANT_SUFFIXES = _MOE_QUANT_SUFFIXES + _EXTRA_ALL_MAIN_QUANT_SUFFIXES
 
 _QUANT_EXACT = {
@@ -128,9 +132,13 @@ def should_quantize_tensor(
         return quantize_lm_head
     if scheme == "moe_lmhead":
         return name.endswith(_MOE_QUANT_SUFFIXES)
+    if scheme == "moe_attn_lmhead":
+        return name.endswith(_MOE_ATTN_QUANT_SUFFIXES)
     if scheme == "all_main":
         return name.endswith(_QUANT_SUFFIXES)
-    raise ValueError(f"Unsupported scheme {scheme!r}; expected 'moe_lmhead' or 'all_main'")
+    raise ValueError(
+        f"Unsupported scheme {scheme!r}; expected 'moe_lmhead', 'moe_attn_lmhead', or 'all_main'"
+    )
 
 
 def quantize_per_tensor_gaudi2_fp8(
@@ -378,13 +386,14 @@ def convert_checkpoint(
         cfg = json.load(f)
 
     is_all_main = scheme == "all_main"
+    has_fp8_attn = scheme in ("moe_attn_lmhead", "all_main")
     fp8_meta = {
         "format": "e4m3fnuz_per_channel",
         "fp8_max": float(fp8_max),
         "scheme": f"qwen4_{scheme}",
         "fp8_moe": True,
         "fp8_lm_head": bool(quantize_lm_head),
-        "fp8_attn": is_all_main,
+        "fp8_attn": has_fp8_attn,
         "fp8_hc": is_all_main,
         "fp8_shared_expert": is_all_main,
         "fp8_ple": bool(quantize_ple),
@@ -428,10 +437,11 @@ def main() -> None:
     parser.add_argument("--fp8-max", type=float, default=GAUDI2_SAFE_FP8_MAX)
     parser.add_argument(
         "--scheme",
-        choices=("moe_lmhead", "all_main"),
+        choices=("moe_lmhead", "moe_attn_lmhead", "all_main"),
         default="moe_lmhead",
         help="moe_lmhead (default, fastest on Gaudi2) quantizes 256E MoE + lm_head; "
-        "all_main also quantizes attention/HC/shared-expert projections.",
+        "moe_attn_lmhead also quantizes GDN/QSA projections (keeping HC/shared_expert BF16); "
+        "all_main also quantizes HC/shared-expert projections.",
     )
     parser.add_argument("--no-quantize-lm-head", action="store_true")
     parser.add_argument(

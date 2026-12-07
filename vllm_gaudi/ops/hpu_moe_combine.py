@@ -305,19 +305,17 @@ def gather_silu_gaudi2_fp8_moe(
     ep_rank: int = 0,
     fp8_max: float = GAUDI2_FP8_MAX,
 ) -> torch.Tensor:
-    """Both-GEMM native Gaudi2 FP8 gathered-expert SiLU MoE for ``T <= 32``.
+    """Both-GEMM native Gaudi2 FP8 gathered-expert SiLU MoE for ``T <= 128``.
 
     Unlike :func:`gather_silu_fp8_moe` (which dequantizes ``w2`` to FP32), this
     kernel executes BOTH the up/gate GEMM and the down GEMM in native Gaudi2
     FP8 with FP32 accumulation and weighted reduce:
 
-    - ``T == 1``: zero-copy wide ``fp8_gemm_v2`` for ``w13`` + 3D batched
-      ``fp8_gemm_v2`` for ``w2``.
-    - ``2 <= T <= direct_3d_max_tokens`` (default ``12``, covering MTP verify
-      ``T=3`` and concurrent decode ``T=4..12``): direct per-token 3D batched
-      ``fp8_gemm_v2`` over ``T * K`` slots without ``scatter_add`` / ``topk``
-      dedup or redundant cross-token expert GEMMs.
-    - Larger ``T <= 32``: static deduplicated ``G = min(E, T * K)`` path.
+    - ``T <= direct_3d_max_tokens`` (default ``128``, covering MTP verify
+      ``T=3``, concurrent decode ``T=6..36``, and short chunks): zero-copy
+      Gaudi2 TPC-C ``moe_fp8_w13_silu`` + ``moe_fp8_w2_reduce`` when TPC-C is
+      loaded, or direct per-token 3D batched ``fp8_gemm_v2`` fallback.
+    - Larger ``T``: static deduplicated ``G = min(E, T * K)`` path.
     - When Gaudi2 TPC-C kernels are built and loaded, fuses
       ``SiLU(gate) * up + dynamic FP8 quantization`` into a single TPC wave.
     """
@@ -340,12 +338,14 @@ def gather_silu_gaudi2_fp8_moe(
         and intermediate_size <= 2048
     )
 
-    # Direct per-token FP8 MoE for decode & small batches (T=1..12):
+    # Direct per-token FP8 MoE for decode & small batches (T=1..128):
     # - Zero-copy Gaudi2 TPC-C kernels (w13_silu + w2_reduce) stream weights
     #   directly from [E, ...] with 3x less HBM traffic, beat MME fp8_gemm_v2
-    #   even at T=1 (57.4 us vs 65.4 us), and leave MME free to overlap
-    #   shared_expert in the same Synapse graph.
-    direct_3d_max = int(os.environ.get("VLLM_QWEN4_MOE_DIRECT3D_MAX_TOKENS", "12"))
+    #   at T=1 (57.4 us vs 65.4 us), beat index_select+dense by 1.87x at
+    #   BS=6..8 (T=18..24: 13.7..17.7 ms vs 25.5..33.2 ms across 40L), beat
+    #   Habana mixture_of_experts by 3.38x at T=48 and 2.11x at T=128, and
+    #   leave MME free to overlap shared_expert in the same Synapse graph.
+    direct_3d_max = int(os.environ.get("VLLM_QWEN4_MOE_DIRECT3D_MAX_TOKENS", "128"))
     if (
         is_hpu
         and tokens <= direct_3d_max
@@ -543,3 +543,140 @@ def gather_silu_gaudi2_fp8_moe(
     gathered_weights = gate_weights.index_select(1, gather_ids).t()  # [G, T]
     out = (expert_out.float() * gathered_weights.unsqueeze(-1)).sum(0)  # [T, H]
     return out.to(x.dtype)
+
+
+def pigeonhole_batched_gaudi2_fp8_moe(
+    w13_fp8: torch.Tensor,
+    w13_scale_inv: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale_inv: torch.Tensor,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    ep_rank: int = 0,
+    fp8_max: float = GAUDI2_FP8_MAX,
+) -> torch.Tensor | None:
+    """Zero-sync, pigeonhole-overflow-free 3D batched FP8 prefill MoE on Gaudi2.
+
+    Packs routed ``(token, k)`` assignments per expert into fixed-width MME tiles
+    (``tile_sz = 64`` for ``T <= 1024``, ``128`` for ``T > 1024``) bounded by the
+    exact pigeonhole upper bound ``m_tiles >= floor((N + E*(tile_sz - 1)) / tile_sz)``
+    so NO routing distribution (even power-law ``1600+`` tokens on one expert) can
+    ever overflow! Executes two 3D ``fp8_gemm_v2`` calls + 3 lightweight 24-core
+    Gaudi2 TPC-C kernels (``moe_bin_pack``, ``moe_silu_mul_quant``,
+    ``moe_unpermute_reduce``) with zero host syncs and 4-tensor Synapse graphs.
+    """
+    import os
+
+    from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
+
+    tokens, hidden_size = x.shape
+    num_topk = topk_ids.shape[-1]
+    local_experts = w13_fp8.shape[0]
+    intermediate_size = w13_fp8.shape[1] // 2
+    if (
+        x.device.type != "hpu"
+        or not qtpc.available
+        or ep_rank != 0
+        or x.dtype != torch.bfloat16
+        or tokens < 1
+        or num_topk < 1
+        or (hidden_size % 256) != 0
+        or hidden_size > 4096
+        or (intermediate_size % 256) != 0
+        or intermediate_size > 2048
+        or os.environ.get("VLLM_QWEN4_DISABLE_BATCHED_PREFILL_MOE", "0") == "1"
+        or os.environ.get("VLLM_QWEN4_DISABLE_TPC_MOE", "0") == "1"
+    ):
+        return None
+
+    tile_sz = 64 if tokens <= 1024 else 128
+    total_items = tokens * num_topk
+    m_raw = (total_items + local_experts * (tile_sz - 1)) // tile_sz
+    m_tiles = max(16, ((m_raw + 15) // 16) * 16)
+    ec = m_tiles * tile_sz
+
+    ids_i32 = topk_ids.clamp(0, local_experts - 1).to(torch.int32).contiguous()
+    ids_flat = ids_i32.view(-1)
+    w_f32 = topk_weights.to(torch.float32).contiguous()
+    x_fp8, x_scale = qtpc.quant_fp8(x.contiguous(), fp8_max)
+
+    num_workers = 24
+    slice_len = (total_items + num_workers - 1) // num_workers
+    pad_items = num_workers * slice_len
+    if pad_items == total_items:
+        ids_2d = ids_flat.view(num_workers, slice_len)
+    else:
+        pad_tail = torch.full(
+            (pad_items - total_items,), local_experts, dtype=torch.int32, device=x.device
+        )
+        ids_2d = torch.cat([ids_flat, pad_tail], dim=0).view(num_workers, slice_len)
+    ones_2d = torch.ones_like(ids_2d)
+    slice_cnt_pad = torch.zeros(
+        (num_workers, local_experts + 1), dtype=torch.int32, device=x.device
+    ).scatter_add_(1, ids_2d.long(), ones_2d)
+    slice_cnt = slice_cnt_pad[:, :local_experts]  # [24, E]
+    counts = slice_cnt.sum(dim=0, dtype=torch.int32).contiguous()  # [E]
+    tiles_per_e = torch.div(counts + (tile_sz - 1), tile_sz, rounding_mode="floor").to(torch.int32).contiguous()
+    tile_ends = torch.cumsum(tiles_per_e, dim=0, dtype=torch.int32)
+    tile_starts = (tile_ends - tiles_per_e).to(torch.int32).contiguous()
+    worker_starts = (
+        tile_starts.unsqueeze(0) * tile_sz
+        + (torch.cumsum(slice_cnt, dim=0, dtype=torch.int32) - slice_cnt)
+    ).to(torch.int32).contiguous()
+
+    tile_idx = torch.arange(m_tiles, dtype=torch.int32, device=x.device)
+    tile_eid = torch.searchsorted(tile_ends, tile_idx, right=True).clamp(0, local_experts - 1).long()
+
+    grid_flat_p1, orig_slot_flat = qtpc.moe_bin_pack(
+        ids_flat, worker_starts, counts, tile_starts, tiles_per_e, slice_len, tile_sz, m_tiles
+    )
+    grid_tok = torch.div((grid_flat_p1 - 1).clamp_min(0), num_topk, rounding_mode="floor").long()
+    orig_slot = orig_slot_flat.view(tokens, num_topk).contiguous()
+
+    a_fp8 = x_fp8.index_select(0, grid_tok).view(m_tiles, tile_sz, hidden_size)
+    a_scale = x_scale.index_select(0, grid_tok).view(m_tiles, tile_sz, 1)
+    w13_t = w13_fp8.index_select(0, tile_eid)
+    s13_t = w13_scale_inv.index_select(0, tile_eid)
+    w2_t = w2_fp8.index_select(0, tile_eid)
+    s2_t = w2_scale_inv.index_select(0, tile_eid)
+
+    proj = torch.ops.hpu.fp8_gemm_v2(
+        A=a_fp8,
+        trans_A=False,
+        B=w13_t,
+        trans_B=True,
+        D=None,
+        out_dtype=x.dtype,
+        A_scale_inv=a_scale,
+        B_scale_inv=s13_t.unsqueeze(1),
+        bias=None,
+        accumulate=False,
+    )
+    act_fp8, act_scale = qtpc.moe_silu_mul_quant(proj.view(ec, 2 * intermediate_size), fp8_max)
+    e_out = torch.ops.hpu.fp8_gemm_v2(
+        A=act_fp8.view(m_tiles, tile_sz, intermediate_size),
+        trans_A=False,
+        B=w2_t,
+        trans_B=True,
+        D=None,
+        out_dtype=x.dtype,
+        A_scale_inv=act_scale.view(m_tiles, tile_sz, 1),
+        B_scale_inv=s2_t.unsqueeze(1),
+        bias=None,
+        accumulate=False,
+    ).view(ec, hidden_size)
+
+    return qtpc.moe_unpermute_reduce(
+        e_out,
+        orig_slot,
+        ids_i32,
+        w_f32,
+        x_fp8,
+        x_scale,
+        w13_fp8,
+        w13_scale_inv,
+        w2_fp8,
+        w2_scale_inv,
+        fp8_max,
+    )

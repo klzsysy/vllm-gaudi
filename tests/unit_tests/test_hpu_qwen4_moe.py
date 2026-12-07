@@ -690,12 +690,20 @@ def test_gaudi2_fp8_converter_rules_and_safety():
     ]
     for name in must_quant_moe_lmhead:
         assert mod.should_quantize_tensor(name, scheme="moe_lmhead"), f"Expected FP8 (moe_lmhead) for {name}"
+        assert mod.should_quantize_tensor(name, scheme="moe_attn_lmhead"), f"Expected FP8 (moe_attn_lmhead) for {name}"
         assert mod.should_quantize_tensor(name, scheme="all_main"), f"Expected FP8 (all_main) for {name}"
     for name in must_quant_all_main_only:
         assert not mod.should_quantize_tensor(name, scheme="moe_lmhead"), f"Expected BF16 (moe_lmhead) for {name}"
+        is_attn_proj = any(
+            seg in name for seg in (".linear_attn.in_proj_qkv", ".linear_attn.in_proj_z", ".linear_attn.out_proj", ".self_attn.")
+        )
+        assert mod.should_quantize_tensor(name, scheme="moe_attn_lmhead") is is_attn_proj, (
+            f"Unexpected moe_attn_lmhead decision for {name}"
+        )
         assert mod.should_quantize_tensor(name, scheme="all_main"), f"Expected FP8 (all_main) for {name}"
     for name in must_keep_bf16:
         assert not mod.should_quantize_tensor(name, scheme="moe_lmhead"), f"Expected BF16 for {name}"
+        assert not mod.should_quantize_tensor(name, scheme="moe_attn_lmhead"), f"Expected BF16 (moe_attn_lmhead) for {name}"
         assert not mod.should_quantize_tensor(name, scheme="all_main"), f"Expected BF16 for {name}"
 
     torch.manual_seed(11)
@@ -794,7 +802,7 @@ def test_gaudi2_fp8_lm_head_and_gated_residual_parity(device_str: str):
 
 
 @pytest.mark.parametrize("device_str", ["cpu", "hpu"])
-@pytest.mark.parametrize("tokens", [1, 4, 8])
+@pytest.mark.parametrize("tokens", [1, 4, 8, 18, 24, 48])
 def test_gather_silu_gaudi2_fp8_moe_parity(device_str: str, tokens: int):
     if device_str == "hpu" and not _hpu_available():
         pytest.skip("HPU not available")
@@ -1587,6 +1595,171 @@ def test_qwen4_compiled_decode_prep_fn_shift_variants(device_str: str):
     assert tok_d.squeeze(-1).tolist() == [503, 701, 702, 601, 801, 6]
     assert m_load.tolist() == [[9, 17]]
     assert m_off.tolist() == [2, 0]
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "hpu"])
+def test_qsa_sparse_gqa_tile_union_long_ctx_tq16_parity(device_str: str, monkeypatch):
+    """Verify P3 2-tier t_q=16 Tile-Union Sparse GQA (>64K ctx, active_blks > 512) matches exact loop."""
+    if device_str == "hpu" and not _hpu_available():
+        pytest.skip("HPU not available")
+    device = torch.device(device_str)
+    import vllm_gaudi.extension.kernels as hpu_kernels
+    from vllm_gaudi.models.qwen4_moe import HpuQwen4MoeQSAAttention
+
+    attn = HpuQwen4MoeQSAAttention.__new__(HpuQwen4MoeQSAAttention)
+    torch.nn.Module.__init__(attn)
+    attn.num_heads = 16
+    attn.num_kv_heads = 2
+    attn.head_dim = 64
+    attn.scaling = 64 ** -0.5
+    attn._fsdpa = hpu_kernels.fsdpa() if device_str == "hpu" else None
+    attn._allow_tile_compile = False
+    attn._compiled_sparse_gqa_tile = None
+    attn.indexer = SimpleNamespace(compress_ratio=4)
+
+    torch.manual_seed(412)
+    gpb = 32
+    total_blks = 768  # > 512 blocks -> directly selects t_q=16 long-context tier!
+    total_groups = total_blks * gpb  # 24,576 groups (~98K tokens)
+    kc = (torch.randn((total_groups * 4, 2, 64), dtype=torch.bfloat16) * 0.25).to(device)
+    vc = (torch.randn((total_groups * 4, 2, 64), dtype=torch.bfloat16) * 0.25).to(device)
+    bt = torch.randperm(total_blks, dtype=torch.int32).unsqueeze(0).to(device)
+
+    B, L = 1, 64  # 4 tiles of t_q=16
+    q = (torch.randn((B, L, 16, 64), dtype=torch.bfloat16) * 0.5).to(device)
+    pos = torch.full((B, L), -1, dtype=torch.int32, device=device)
+    pos[0, :48] = torch.arange(80000, 80048, dtype=torch.int32, device=device)
+    vis = ((pos + 1).clamp_min(0) // 4).to(torch.int32)
+    max_vis_cpu = torch.tensor([20016], dtype=torch.int32, device="cpu")  # 626 active_blks > 512
+
+    gids = torch.zeros((B, L, 512), dtype=torch.int32, device=device)
+    # Tiles 0..1: realistic long-context overlap (~1800 unique groups per 16 queries <= u_cap)
+    pool = torch.randperm(19500, dtype=torch.int32, device=device)[:1600]
+    for ql in range(32):
+        gids[0, ql] = pool[(torch.arange(512, device=device) + ql * 29) % 1600]
+    # Tile 2: extreme disjoint random (>4096 unique -> exercises exact per-tile overflow repair!)
+    gids[0, 32:48] = torch.randint(0, 19500, (16, 512), dtype=torch.int32, device=device)
+
+    monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_DEDUP", "1")
+    ref_out = attn._sparse_gqa_prefill_loop(
+        q, gids, vis, pos, kc, vc, bt, 128, max_vis_grp_cpu=max_vis_cpu
+    )
+    monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_DEDUP", "0")
+    dedup_out = attn._sparse_gqa_prefill_tile_union(
+        q, gids, vis, pos, kc, vc, bt, 128, max_vis_grp_cpu=max_vis_cpu
+    )
+    assert dedup_out is not None
+    if device_str == "hpu":
+        torch.hpu.synchronize()
+
+    valid = pos >= 0
+    assert torch.isfinite(dedup_out.cpu().float()).all()
+    assert (dedup_out[valid].cpu().float() - ref_out[valid].cpu().float()).abs().max().item() < 1.5e-2
+    assert (
+        F.cosine_similarity(
+            dedup_out[valid].cpu().float().flatten(),
+            ref_out[valid].cpu().float().flatten(),
+            dim=0,
+        ).item()
+        > 0.9999
+    )
+
+
+def test_hpu_fp8_experts_batched_prefill_and_dual_precision_qkv_parity(monkeypatch):
+    """Verify P2 HpuGaudi2FP8Experts batched prefill dispatch & P4 dual-precision QKV scalar FP8."""
+    if not _hpu_available():
+        pytest.skip("HPU not available")
+    device = torch.device("hpu")
+    import torch.nn as nn
+    from vllm_gaudi.models.qwen4_moe import HpuGaudi2FP8Experts, HpuQwen4MoeQSAAttention
+
+    torch.manual_seed(415)
+    # 1. P2: HpuGaudi2FP8Experts at T=160 (> gather_max_tokens=128) vs fallback
+    E, H, I, K = 16, 256, 256, 4
+    exp = HpuGaudi2FP8Experts(num_experts=E, hidden_size=H, intermediate_size=I, fp8_max=224.0)
+    w13_bf = torch.randn((E, 2 * I, H), dtype=torch.bfloat16) * 0.1
+    w2_bf = torch.randn((E, H, I), dtype=torch.bfloat16) * 0.1
+    w13_q, s13 = _quantize_gaudi2_fp8_tensor(w13_bf)
+    w2_q, s2 = _quantize_gaudi2_fp8_tensor(w2_bf)
+    with torch.no_grad():
+        exp.gate_up_proj.copy_(w13_q)
+        exp.gate_up_proj_scale_inv.copy_(s13)
+        exp.down_proj.copy_(w2_q)
+        exp.down_proj_scale_inv.copy_(s2)
+    exp = exp.to(device)
+
+    x_moe = (torch.randn((160, H), dtype=torch.bfloat16) * 0.5).to(device)
+    logits = torch.randn((160, E), dtype=torch.float32, device=device)
+    logits[:, 0] += 5.0
+    probs = F.softmax(logits, dim=-1)
+    topk_w, topk_ids = torch.topk(probs, k=K, dim=-1)
+    topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+
+    monkeypatch.setenv("VLLM_QWEN4_DISABLE_BATCHED_PREFILL_MOE", "0")
+    out_batched = exp(x_moe, topk_ids, topk_w)
+    monkeypatch.setenv("VLLM_QWEN4_FP8_MOE_GATHER_MAX_TOKENS", "256")
+    exp.gather_max_tokens = 256
+    out_ref = exp(x_moe, topk_ids, topk_w)
+    torch.hpu.synchronize()
+    assert F.cosine_similarity(out_batched.cpu().float().flatten(), out_ref.cpu().float().flatten(), dim=0).item() > 0.9995
+
+    # 2. P4: Dual-precision scalar FP8 on QSA qkv_proj (T < 1024 exact BF16, T >= 1024 scalar FP8)
+    attn = HpuQwen4MoeQSAAttention.__new__(HpuQwen4MoeQSAAttention)
+    nn.Module.__init__(attn)
+    attn.num_heads = 4
+    attn.total_num_heads = 4
+    attn.num_kv_heads = 2
+    attn.head_dim = 64
+    attn.hidden_size = 256
+    attn.q_size = 256
+    attn.kv_size = 128
+    attn.scaling = 64 ** -0.5
+    attn.attn_output_gate = True
+    lin = nn.Linear(256, 768, bias=False, dtype=torch.bfloat16).to(device)
+
+    class _WrapLin(nn.Module):
+        def __init__(self, inner: nn.Linear):
+            super().__init__()
+            self.weight = inner.weight
+            self.bias = None
+
+        def forward(self, inp: torch.Tensor):
+            return F.linear(inp, self.weight), None
+
+    attn.qkv_proj = _WrapLin(lin)
+    attn.attn = SimpleNamespace(
+        kv_cache=(
+            torch.zeros((256, 2, 64), dtype=torch.bfloat16, device=device),
+            torch.zeros((256, 2, 64), dtype=torch.bfloat16, device=device),
+        )
+    )
+    attn.indexer = SimpleNamespace(ensure_caches=lambda **kw: None)
+    attn._get_num_gdn_slots = lambda: 4
+    attn.register_buffer("_prefill_fp8_qkv_w", None, persistent=False)
+    attn.register_buffer("_prefill_fp8_qkv_s", None, persistent=False)
+    assert attn.bind_qsa_caches(128)
+    assert attn._prefill_fp8_qkv_w is not None and attn._prefill_fp8_qkv_s is not None
+    assert (attn._prefill_fp8_qkv_w.cpu().view(torch.uint8) & 0x7F).max().item() <= 0x76
+
+    x_1024 = (torch.randn((1024, 256), dtype=torch.bfloat16) * 0.5).to(device)
+    x_s = ((x_1024.abs().max() + 1e-8) * (1.0 / 224.0)).float().reshape(1)
+    x_f8 = torch.ops.hpu.cast_to_fp8_v2(x_1024, 1.0 / x_s, False, False, torch.float8_e4m3fn)[0]
+    qkv_fp8 = torch.ops.hpu.fp8_gemm_v2(
+        A=x_f8,
+        trans_A=False,
+        B=attn._prefill_fp8_qkv_w,
+        trans_B=True,
+        D=None,
+        out_dtype=torch.bfloat16,
+        A_scale_inv=x_s,
+        B_scale_inv=attn._prefill_fp8_qkv_s,
+        bias=None,
+        accumulate=False,
+    )
+    qkv_bf16, _ = attn.qkv_proj(x_1024)
+    torch.hpu.synchronize()
+    assert F.cosine_similarity(qkv_fp8.cpu().float().flatten(), qkv_bf16.cpu().float().flatten(), dim=0).item() > 0.9985
+
 
 
 

@@ -43,6 +43,8 @@ KERNELS = (
     ("vllm_ple_lookup_fp8", "vllm_ple_lookup_fp8.c"),
     ("vllm_ple_dilated_conv_silu", "vllm_ple_dilated_conv_silu.c"),
     ("vllm_qsa_prefill_score_topk", "vllm_qsa_prefill_score_topk.c"),
+    ("vllm_moe_bin_pack", "vllm_moe_bin_pack.c"),
+    ("vllm_moe_unpermute_reduce", "vllm_moe_unpermute_reduce.c"),
 )
 
 EXTRA_SOURCES = ("params.h", "glue.cpp", "bridge.cpp")

@@ -1,3 +1,4 @@
+import os
 import torch
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.forward_context import get_forward_context
@@ -64,6 +65,33 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         self.register_buffer("_tpc_g_decay", None, persistent=False)
         self.register_buffer("_tpc_dt_bias", None, persistent=False)
         self.register_buffer("_tpc_gdn_nw", None, persistent=False)
+        self.register_buffer("_prefill_fp8_qkvz_w", None, persistent=False)
+        self.register_buffer("_prefill_fp8_qkvz_s", None, persistent=False)
+
+    def prepare_prefill_fp8_proj(self) -> bool:
+        """Populate dual-precision Gaudi2-safe scalar-FP8 prefill buffer for in_proj_qkvz."""
+        if getattr(self, "_prefill_fp8_qkvz_w", None) is not None:
+            return True
+        if (
+            os.environ.get("VLLM_QWEN4_PREFILL_FP8_PROJ", "1") == "0"
+            or not hasattr(self, "in_proj_qkvz")
+            or not hasattr(self.in_proj_qkvz, "weight")
+            or self.in_proj_qkvz.weight.device.type != "hpu"
+            or self.in_proj_qkvz.weight.dtype != torch.bfloat16
+            or getattr(self.in_proj_qkvz, "bias", None) is not None
+            or hasattr(self.in_proj_qkvz, "lora_a_stacked")
+            or self.tp_size != 1
+        ):
+            return False
+        dev = self.in_proj_qkvz.weight.device
+        with torch.no_grad():
+            w_f32 = self.in_proj_qkvz.weight.detach().float()
+            w_s = ((w_f32.abs().max() + 1e-8) * (1.0 / 224.0)).reshape(1).to(dtype=torch.float32, device=dev)
+            self._prefill_fp8_qkvz_w = (
+                (w_f32 / w_s.to(w_f32.device)).clamp(-224.0, 224.0).to(dtype=torch.float8_e4m3fn, device=dev).contiguous()
+            )
+            self._prefill_fp8_qkvz_s = w_s.contiguous()
+        return True
 
     def prepare_tpc_gdn(self) -> bool:
         """Enable fused Gaudi2 TPC-C GDN decode kernels when shapes & dtypes match."""
@@ -118,6 +146,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             self._tpc_g_decay = (-torch.exp(self.A_log.detach().to(device=dev, dtype=torch.float32))).contiguous()
             self._tpc_dt_bias = self.dt_bias.detach().to(device=dev, dtype=torch.float32).contiguous()
             self._tpc_gdn_nw = self.norm.weight.detach().to(device=dev, dtype=torch.float32).contiguous()
+        self.prepare_prefill_fp8_proj()
         self._use_tpc_gdn = True
         return True
 
@@ -287,7 +316,34 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             z, _ = self.in_proj_z(hidden_states)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
         else:
-            mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            prefill_fp8_w = getattr(self, "_prefill_fp8_qkvz_w", None)
+            prefill_fp8_s = getattr(self, "_prefill_fp8_qkvz_s", None)
+            if (
+                is_prompt
+                and num_tokens >= 1024
+                and prefill_fp8_w is not None
+                and prefill_fp8_s is not None
+                and hidden_states.device.type == "hpu"
+                and not hasattr(self.in_proj_qkvz, "lora_a_stacked")
+            ):
+                x_s = ((hidden_states.abs().max() + 1e-8) * (1.0 / 224.0)).float().reshape(1)
+                x_f8 = torch.ops.hpu.cast_to_fp8_v2(
+                    hidden_states, 1.0 / x_s, False, False, torch.float8_e4m3fn
+                )[0]
+                mixed_qkvz = torch.ops.hpu.fp8_gemm_v2(
+                    A=x_f8,
+                    trans_A=False,
+                    B=prefill_fp8_w,
+                    trans_B=True,
+                    D=None,
+                    out_dtype=hidden_states.dtype,
+                    A_scale_inv=x_s,
+                    B_scale_inv=prefill_fp8_s,
+                    bias=None,
+                    accumulate=False,
+                )
+            else:
+                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
 
             if self.gqa_interleaved_layout:
