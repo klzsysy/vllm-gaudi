@@ -301,9 +301,10 @@ def drop_weight_page_cache_during_load(model_config=None):
     mode = drop_mode()
     if mode == "auto":
         from vllm_gaudi.patches import _is_kimi_k3_config
+        from vllm_gaudi.platform import is_qwen4_model
 
-        if not _is_kimi_k3_config(model_config):
-            logger.info("Weight page cache: disabled (auto mode is limited to Kimi-K3; set %s=1 to force)", _ENV_DROP)
+        if not (_is_kimi_k3_config(model_config) or is_qwen4_model(model_config)):
+            logger.info("Weight page cache: disabled (auto mode is limited to Kimi-K3/Qwen4; set %s=1 to force)", _ENV_DROP)
             mode = "off"
     if mode == "off":
         yield

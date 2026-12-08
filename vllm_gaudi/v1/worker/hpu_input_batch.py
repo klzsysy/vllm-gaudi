@@ -736,6 +736,16 @@ class InputBatch:
             async_h2d_copy(self.allowed_token_ids_mask_cpu_tensor, self.allowed_token_ids_mask)
             allowed_token_ids_mask = self.allowed_token_ids_mask[:num_reqs]
 
+        max_top_k_cpu: int | None = None
+        if not self.all_greedy and not self.no_top_k and num_reqs > 0:
+            rand_ks = [
+                int(self.top_k_cpu[i])
+                for i in range(num_reqs)
+                if self.temperature_cpu[i] >= 1e-5
+            ]
+            if rand_ks:
+                max_top_k_cpu = max(rand_ks)
+
         return SamplingMetadata(
             temperature=temperature,
             all_greedy=self.all_greedy,
@@ -757,6 +767,7 @@ class InputBatch:
             allowed_token_ids_mask=allowed_token_ids_mask,
             bad_words_token_ids=self.bad_words_token_ids,
             logitsprocs=self.logitsprocs,
+            max_top_k_cpu=max_top_k_cpu,
         )
 
     def _get_cached_prompt_token_ids(self) -> Optional[torch.Tensor]:
@@ -812,10 +823,13 @@ class InputBatch:
         if self._sampling_rows_moved:
             self._resync_moved_rows()
         req_indices: list[int] = [self.req_id_to_index[req_id] for req_id, _ in req_id_output_token_ids]
+        n_reqs = len(req_indices)
+        is_prefix = n_reqs > 0 and all(r == i for i, r in enumerate(req_indices))
+        need_idx = (not is_prefix) or (not skip_copy) or (not self.no_allowed_token_ids)
         # One asynchronous copy of the indices for every per-request tensor.
         # Indexing a device tensor with the Python list instead makes each one
         # a synchronous copy, which stalls the host on every step.
-        idx = async_h2d_copy(req_indices, dtype=torch.long, device=self.device)
+        idx = async_h2d_copy(req_indices, dtype=torch.long, device=self.device) if need_idx else None
         prompt_token_ids = None
         if not skip_copy:
             async_h2d_update(self.temperature_cpu_tensor, self.temperature, req_indices, indices_device=idx)
@@ -881,7 +895,8 @@ class InputBatch:
                              self.allowed_token_ids_mask,
                              req_indices,
                              indices_device=idx)
-            allowed_token_ids_mask = self.allowed_token_ids_mask.index_select(0, idx)
+            allowed_token_ids_mask = (self.allowed_token_ids_mask[:n_reqs]
+                                      if is_prefix else self.allowed_token_ids_mask.index_select(0, idx))
         # Keyed by row in this selection. A padded selection repeats its first
         # request, so only the first occurrence of each request gets an entry.
         bad_words_token_ids: dict[int, list[list[int]]] = {}
@@ -909,19 +924,44 @@ class InputBatch:
                 if req_idx not in seen_rows and req_idx not in discarded_rows and generator is not None:
                     generators[i] = generator
                 seen_rows.add(req_idx)
+        if is_prefix:
+            temp_sel = self.temperature[:n_reqs]
+            top_p_sel = None if self.no_top_p else self.top_p[:n_reqs]
+            top_k_sel = None if self.no_top_k else self.top_k[:n_reqs]
+            freq_sel = self.frequency_penalties[:n_reqs]
+            pres_sel = self.presence_penalties[:n_reqs]
+            rep_sel = self.repetition_penalties[:n_reqs]
+        else:
+            assert idx is not None
+            temp_sel = self.temperature.index_select(0, idx)
+            top_p_sel = None if self.no_top_p else self.top_p.index_select(0, idx)
+            top_k_sel = None if self.no_top_k else self.top_k.index_select(0, idx)
+            freq_sel = self.frequency_penalties.index_select(0, idx)
+            pres_sel = self.presence_penalties.index_select(0, idx)
+            rep_sel = self.repetition_penalties.index_select(0, idx)
+        max_top_k_cpu_sel: int | None = None
+        if not self.all_greedy and not self.no_top_k:
+            rand_ks_sel = [
+                int(self.top_k_cpu[i])
+                for i in req_indices
+                if self.temperature_cpu[i] >= 1e-5
+            ]
+            if rand_ks_sel:
+                max_top_k_cpu_sel = max(rand_ks_sel)
+
         return SamplingMetadata(
-            temperature=self.temperature.index_select(0, idx),
+            temperature=temp_sel,
             all_greedy=self.all_greedy,
             all_random=self.all_random,
-            top_p=None if self.no_top_p else self.top_p.index_select(0, idx),
-            top_k=None if self.no_top_k else self.top_k.index_select(0, idx),
+            top_p=top_p_sel,
+            top_k=top_k_sel,
             generators=generators,
             max_num_logprobs=self.max_num_logprobs,
             logprob_token_ids=logprob_token_ids or None,
             prompt_token_ids=prompt_token_ids,
-            frequency_penalties=self.frequency_penalties.index_select(0, idx),
-            presence_penalties=self.presence_penalties.index_select(0, idx),
-            repetition_penalties=self.repetition_penalties.index_select(0, idx),
+            frequency_penalties=freq_sel,
+            presence_penalties=pres_sel,
+            repetition_penalties=rep_sel,
             output_token_ids=cast(list[list[int]], output_token_ids),
             no_penalties=self.no_penalties,
             allowed_token_ids_mask=allowed_token_ids_mask,
@@ -929,6 +969,7 @@ class InputBatch:
             logitsprocs=logitsprocs_for_call(self.logitsprocs, req_indices, self.num_reqs, self.device),
             thinking_budget_state_holder=thinking_budget_for_call(self.thinking_budget_state_holder, req_indices,
                                                                   spec_decode),
+            max_top_k_cpu=max_top_k_cpu_sel,
         )
 
     def set_async_sampled_token_ids(

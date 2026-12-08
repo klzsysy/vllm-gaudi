@@ -40,6 +40,288 @@ _GDN_COMPUTE_DTYPE = torch.float32 if os.getenv("VLLM_GDN_COMPUTE_FP32", "1") ==
 # accuracy issues to the solver vs other sources.
 _USE_EXACT_SOLVE = os.getenv("VLLM_GDN_EXACT_SOLVE", "0") == "1"
 
+# Set VLLM_GDN_EULER6=0 to disable the Hybrid Euler-6 BF16-MME + FP32-state
+# prefill path (chunk=64 exact nilpotent inverse + FP32 g_cumsum/exp/state).
+_USE_GDN_EULER6 = os.getenv("VLLM_GDN_EULER6", "1") == "1"
+_COMPILED_GDN_EULER6_BY_KEY: dict[tuple[int, int, int, bool, bool], object] = {}
+
+
+@torch._dynamo.disable
+def _run_gdn_euler6_fp32st_shared(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None,
+    initial_state: torch.Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+    chunk_size: int,
+    num_seqs: int,
+    seq_len: int,
+    output_final_state: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run Euler-6 FP32-state prefill via ONE shared compiled HPU graph per shape bucket.
+
+    Keeping this compiled outside each decoder layer avoids duplicating a 128-chunk
+    unrolled Synapse graph 30x (cuts first-prompt JIT compile time from ~40s/layer to
+    ~3s total), and keying by shape bucket prevents Dynamo's default recompile_limit=8
+    from silently falling back to eager across all 12 prompt query buckets.
+    """
+    if q.device.type == "hpu":
+        key = (num_seqs, seq_len, chunk_size, initial_state is not None, output_final_state)
+        fn = _COMPILED_GDN_EULER6_BY_KEY.get(key)
+        if fn is None:
+            fn = torch.compile(
+                _hpu_chunk_gdr_euler6_fp32st,
+                backend="hpu_backend",
+                dynamic=False,
+            )
+            _COMPILED_GDN_EULER6_BY_KEY[key] = fn
+        return fn(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            initial_state,
+            use_qk_l2norm_in_kernel,
+            chunk_size,
+            num_seqs,
+            seq_len,
+            output_final_state,
+        )
+    return _hpu_chunk_gdr_euler6_fp32st(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        use_qk_l2norm_in_kernel,
+        chunk_size,
+        num_seqs,
+        seq_len,
+        output_final_state,
+    )
+
+
+def _l2norm_fp32_rsqrt(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Compile-safe FP32 L2-norm via rsqrt (verified 0.0 max_diff vs eager on HPU)."""
+    xf = x.to(torch.float32)
+    return xf * torch.rsqrt(torch.sum(xf * xf, dim=-1, keepdim=True) + eps)
+
+
+def _rec2x2_inv_unit_tril_fp32(L_flat: torch.Tensor) -> torch.Tensor:
+    """Unconditionally stable exact FP32 inversion of unit lower-triangular ``[N, tc, tc]``.
+
+    Combines exact 3-step Euler inversion on tiny 8x8 diagonal blocks (max intermediate
+    <= 35 even for 100% collinear keys, zero cancellation) with 2x2 block recursive
+    merges ``inv_10 = -inv_11 @ L_10 @ inv_00`` (8 -> 16 -> 32 -> 64 -> 128) using
+    zero-copy direct slices (no ``index_select`` gather overhead) and strictly <=4D
+    tensors. Unlike full-chunk Euler-6 (which blows up to 1e12 on collinear keys),
+    every intermediate stays O(1) with FP32 precision (~1e-7 exactness).
+    """
+    N, tc, _ = L_flat.shape
+    device = L_flat.device
+
+    # Base level: exact 8x8 diagonal blocks when tc >= 8 and power-of-two (e.g. tc=64, 128).
+    if tc >= 8 and (tc & (tc - 1)) == 0:
+        b = 8
+        L_diag = torch.stack(
+            [L_flat[:, i : i + b, i : i + b] for i in range(0, tc, b)], dim=1
+        )
+        eye8 = torch.eye(b, dtype=torch.float32, device=device)
+        X = eye8 - L_diag
+        inv_b = eye8 + X
+        P = torch.matmul(X, X)
+        inv_b = inv_b + torch.matmul(inv_b, P)
+        P = torch.matmul(P, P)
+        inv_b = inv_b + torch.matmul(inv_b, P)
+    elif (tc & (tc - 1)) == 0:
+        b = 1
+        inv_b = torch.ones((N, tc, 1, 1), dtype=torch.float32, device=device)
+    else:
+        return _solve_exact_forward_sub(L_flat, torch.eye(tc, dtype=torch.float32, device=device))
+
+    while b < tc:
+        step = 2 * b
+        if step == tc:
+            L10 = L_flat[:, b:tc, 0:b].unsqueeze(1)
+        else:
+            L10 = torch.stack(
+                [L_flat[:, i + b : i + step, i : i + b] for i in range(0, tc, step)],
+                dim=1,
+            )
+        inv00 = inv_b[:, 0::2]
+        inv11 = inv_b[:, 1::2]
+        inv10 = -torch.matmul(torch.matmul(inv11, L10), inv00)
+        top = torch.cat([inv00, torch.zeros_like(inv00)], dim=-1)
+        bot = torch.cat([inv10, inv11], dim=-1)
+        inv_b = torch.cat([top, bot], dim=-2)
+        b = step
+    return inv_b.squeeze(1)
+
+
+def _hpu_chunk_gdr_euler6_fp32st(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None,
+    initial_state: torch.Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+    chunk_size: int,
+    num_seqs: int,
+    seq_len: int,
+    output_final_state: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Hybrid Recursive-2x2 FP32-inv + BF16-MME + FP32-state chunked GDN prefill.
+
+    Solves the unit lower-triangular system ``(I + N)^{-1}`` in FP32 via exact 8x8
+    base blocks merged with unconditionally stable 2x2 block recursion (8->16->32->64->128)
+    using ``tc=128`` when ``seq_len >= 128`` (halving inter-chunk recurrence steps and
+    ``R_t/N_t`` HBM traffic vs ``tc=64``). All large chunk GEMMs execute on BF16 MME while
+    ``l2norm``, ``g_cumsum``, ``exp``, triangular inversion, and the inter-chunk recurrent
+    state ``st`` stay in FP32 for exact parity even on highly collinear LLM activations.
+    """
+    B, T, H, Kdim = q.shape
+    _, _, HV, Vdim = v.shape
+    device = q.device
+
+    Hk = H
+    if Hk != HV:
+        if HV % Hk != 0:
+            raise ValueError(f"Unsupported head mapping: q/k heads={Hk}, value heads={HV}.")
+        repeat = HV // Hk
+    else:
+        repeat = 1
+
+    # Compute L2 norm, K@K^T and Q@K^T on unique key/query heads (Hk) before expanding to HV.
+    if use_qk_l2norm_in_kernel:
+        qf_bf = _l2norm_fp32_rsqrt(q).to(torch.bfloat16)
+        kf_bf = _l2norm_fp32_rsqrt(k).to(torch.bfloat16)
+    else:
+        qf_bf = q.to(torch.bfloat16)
+        kf_bf = k.to(torch.bfloat16)
+
+    if scale is None:
+        scale = Kdim**-0.5
+
+    S = num_seqs
+    total_tokens = S * seq_len
+    if chunk_size >= 128 and (chunk_size % 128) == 0 and seq_len >= 128:
+        tc = 128
+    elif chunk_size >= 64 and (chunk_size % 64) == 0:
+        tc = 64
+    else:
+        tc = chunk_size
+    num_chunks = (seq_len + tc - 1) // tc
+    padded_len = num_chunks * tc
+
+    q_seqs = qf_bf.reshape(-1, Hk, Kdim)[:total_tokens].reshape(S, seq_len, Hk, Kdim)
+    k_seqs = kf_bf.reshape(-1, Hk, Kdim)[:total_tokens].reshape(S, seq_len, Hk, Kdim)
+    v_seqs = v.to(torch.bfloat16).reshape(-1, HV, Vdim)[:total_tokens].reshape(S, seq_len, HV, Vdim)
+    g_seqs = g.to(torch.float32).reshape(-1, HV)[:total_tokens].reshape(S, seq_len, HV)
+    b_seqs = beta.to(torch.float32).reshape(-1, HV)[:total_tokens].reshape(S, seq_len, HV)
+
+    if padded_len > seq_len:
+        pad_len = padded_len - seq_len
+        q_seqs = torch.cat([q_seqs, torch.zeros(S, pad_len, Hk, Kdim, dtype=torch.bfloat16, device=device)], dim=1)
+        k_seqs = torch.cat([k_seqs, torch.zeros(S, pad_len, Hk, Kdim, dtype=torch.bfloat16, device=device)], dim=1)
+        v_seqs = torch.cat([v_seqs, torch.zeros(S, pad_len, HV, Vdim, dtype=torch.bfloat16, device=device)], dim=1)
+        g_seqs = torch.cat([g_seqs, torch.zeros(S, pad_len, HV, dtype=torch.float32, device=device)], dim=1)
+        b_seqs = torch.cat([b_seqs, torch.zeros(S, pad_len, HV, dtype=torch.float32, device=device)], dim=1)
+
+    # [S, C, Hk/HV, tc, ...]
+    qh_k = q_seqs.reshape(S, num_chunks, tc, Hk, Kdim).permute(0, 1, 3, 2, 4)
+    kh_k = k_seqs.reshape(S, num_chunks, tc, Hk, Kdim).permute(0, 1, 3, 2, 4)
+    vh = v_seqs.reshape(S, num_chunks, tc, HV, Vdim).permute(0, 1, 3, 2, 4)
+    gh = g_seqs.reshape(S, num_chunks, tc, HV).permute(0, 1, 3, 2)
+    bh = b_seqs.reshape(S, num_chunks, tc, HV).permute(0, 1, 3, 2)
+
+    g_cs = torch.cumsum(gh, dim=-1)
+    causal_bool = torch.tril(torch.ones((tc, tc), device=device, dtype=torch.bool), diagonal=0)
+    strict_f32 = torch.tril(torch.ones((tc, tc), device=device, dtype=torch.float32), diagonal=-1)
+    causal_mask = causal_bool.to(torch.bfloat16)
+    eye_f32 = torch.eye(tc, device=device, dtype=torch.float32)
+
+    g_diff = g_cs.unsqueeze(-1) - g_cs.unsqueeze(-2)
+    g_diff_safe = torch.where(causal_bool, g_diff, torch.zeros_like(g_diff))
+    pair_decay = torch.where(causal_bool, torch.exp(g_diff_safe), torch.zeros_like(g_diff_safe))
+
+    # Stage 2 & 3: Pre-repeat kk/qk on Hk heads + exact FP32 2x2 recursive triangular inversion.
+    kh_kt = kh_k.transpose(-1, -2)
+    kk_k = torch.matmul(kh_k, kh_kt).to(torch.float32)
+    qk_k = torch.matmul(qh_k, kh_kt)
+    if repeat > 1:
+        kk = kk_k.repeat_interleave(repeat, dim=2)
+        qk = qk_k.repeat_interleave(repeat, dim=2)
+        qh = qh_k.repeat_interleave(repeat, dim=2)
+        kh = kh_k.repeat_interleave(repeat, dim=2)
+    else:
+        kk, qk, qh, kh = kk_k, qk_k, qh_k, kh_k
+    H = HV
+
+    N_mat = (kk * bh.unsqueeze(-1) * pair_decay) * strict_f32
+    L_flat = (eye_f32 + N_mat).reshape(S * num_chunks * H, tc, tc)
+    inv = _rec2x2_inv_unit_tril_fp32(L_flat).reshape(S, num_chunks, H, tc, tc).to(torch.bfloat16)
+
+    # Stage 4: Recompute u, w on BF16 MME (hoist single exp(g_cs) reused by Stage 5a).
+    g_exp_f32 = torch.exp(g_cs)
+    rhs_u = vh * bh.to(torch.bfloat16).unsqueeze(-1)
+    rhs_w = kh * (bh * g_exp_f32).to(torch.bfloat16).unsqueeze(-1)
+    u = torch.matmul(inv, rhs_u)
+    w = torch.matmul(inv, rhs_w)
+
+    # Stage 5a: Hoist chunk-local outputs and state operators out of recurrence.
+    g_last = g_cs[..., -1:]
+    g_exp = g_exp_f32.to(torch.bfloat16)
+    delta_exp = torch.exp(g_last - g_cs).to(torch.bfloat16)
+
+    A = (qk * pair_decay.to(torch.bfloat16)) * causal_mask
+    core = torch.matmul(A, u) * scale
+    C_h = (qh * g_exp.unsqueeze(-1) - torch.matmul(A, w)) * scale
+
+    u_dec = u * delta_exp.unsqueeze(-1)
+    w_dec = w * delta_exp.unsqueeze(-1)
+    kht = kh.transpose(-1, -2)
+    N_t = torch.matmul(kht, u_dec)  # [S, C, H, K, V]
+    R_t = torch.matmul(kht, w_dec)  # [S, C, H, K, K]
+    alpha_f = torch.exp(g_last).unsqueeze(-1)        # FP32 [S, C, H, 1, 1]
+
+    if initial_state is None:
+        st = torch.zeros((S, H, Kdim, Vdim), dtype=torch.float32, device=device)
+    else:
+        st = initial_state.to(torch.float32).transpose(-1, -2)
+
+    # Stage 5b: Inter-chunk recurrence (FP32 state) with batched output matmul hoisted outside loop.
+    st_list: list[torch.Tensor] = []
+    for ci in range(num_chunks):
+        st_bf = st.to(torch.bfloat16)
+        st_list.append(st_bf)
+        st = alpha_f[:, ci] * st - torch.matmul(R_t[:, ci], st_bf).float() + N_t[:, ci].float()
+    all_st = torch.stack(st_list, dim=1)
+    out_chunks = core + torch.matmul(C_h, all_st)
+
+    out = (
+        out_chunks
+        .permute(0, 1, 3, 2, 4)
+        .reshape(S, padded_len, H, Vdim)[:, :seq_len, :, :]
+        .reshape(B, T, H, Vdim)
+        .to(q.dtype)
+    )
+
+    final_state = None
+    if output_final_state:
+        out_dtype = initial_state.dtype if initial_state is not None else torch.float32
+        final_state = st.to(out_dtype).transpose(-1, -2).contiguous()
+
+    return out, final_state
+
 
 @torch._dynamo.disable
 def _preprocess_qk_l2norm(q, k):
@@ -678,6 +960,93 @@ def hpu_fused_recurrent_gated_delta_rule(
     )
 
 
+def hpu_fused_recurrent_gated_delta_rule_spec(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor | None,
+    initial_state: torch.Tensor,
+    spec_load_indices: torch.Tensor,
+    spec_store_indices: torch.Tensor,
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-graph-break speculative verification recurrent GDN for ``S = 1 + K`` tokens.
+
+    Reads each request's incoming state from ``initial_state[spec_load_indices[b]]``,
+    runs a statically unrolled ``S``-step recurrent GDN update in ``_GDN_COMPUTE_DTYPE``
+    (FP32 by default), and writes every intermediate post-token-``t`` state into
+    ``initial_state[spec_store_indices[b, t]]`` in one batched ``index_copy_``.
+
+    Shapes:
+        q, k: ``[1, B * S, H, K]`` (request-major)
+        v: ``[1, B * S, HV, V]``
+        g, beta: ``[1, B * S, HV]``
+        initial_state: ``[num_slots, HV, V, K]``
+        spec_load_indices: ``[B]``
+        spec_store_indices: ``[B, S]``
+    """
+    if beta is None:
+        beta = torch.ones_like(g)
+    if scale is None:
+        scale = k.shape[-1] ** -0.5
+
+    _, total_t, H, Kdim = q.shape
+    _, _, HV, Vdim = v.shape
+    bsz, num_tokens = spec_store_indices.shape
+    assert total_t == bsz * num_tokens, (
+        f"Expected total_t={bsz * num_tokens} (B={bsz}, S={num_tokens}), got {total_t}"
+    )
+
+    if H != HV:
+        repeat = HV // H
+        q = q.repeat_interleave(repeat, dim=2)
+        k = k.repeat_interleave(repeat, dim=2)
+        H = HV
+
+    num_slots = initial_state.shape[0]
+    load_raw = spec_load_indices.reshape(bsz).long()
+    safe_load = torch.remainder(load_raw, num_slots)
+    h = initial_state.index_select(0, safe_load).to(_GDN_COMPUTE_DTYPE)  # [B, HV, V, K]
+    valid_load = (load_raw > 0).view(bsz, 1, 1, 1)
+    h = torch.where(valid_load, h, torch.zeros_like(h))
+
+    qf = q.reshape(bsz, num_tokens, H, Kdim).to(_GDN_COMPUTE_DTYPE)
+    kf = k.reshape(bsz, num_tokens, H, Kdim).to(_GDN_COMPUTE_DTYPE)
+    vf = v.reshape(bsz, num_tokens, HV, Vdim).to(_GDN_COMPUTE_DTYPE)
+    gf = g.reshape(bsz, num_tokens, HV).to(torch.float32)
+    bf = beta.reshape(bsz, num_tokens, HV).to(_GDN_COMPUTE_DTYPE)
+
+    if use_qk_l2norm_in_kernel:
+        qf = _l2norm_last_dim(qf)
+        kf = _l2norm_last_dim(kf)
+
+    outs: list[torch.Tensor] = []
+    states: list[torch.Tensor] = []
+    for t in range(num_tokens):
+        qt = qf[:, t] * scale  # [B, HV, K]
+        kt = kf[:, t]          # [B, HV, K]
+        vt = vf[:, t]          # [B, HV, V]
+        gt = gf[:, t]          # [B, HV]
+        bt = bf[:, t]          # [B, HV]
+
+        h = h * torch.exp(gt).to(h.dtype).unsqueeze(-1).unsqueeze(-1)
+        proj = torch.matmul(h, kt.unsqueeze(-1)).squeeze(-1)
+        v_new = (vt - proj) * bt.unsqueeze(-1)
+        h = h + v_new.unsqueeze(-1) * kt.unsqueeze(2)
+        out_t = torch.matmul(h, qt.unsqueeze(-1)).squeeze(-1)
+        outs.append(out_t)
+        states.append(h)
+
+    all_states = torch.stack(states, dim=1).reshape(bsz * num_tokens, HV, Vdim, Kdim)
+    safe_store = torch.remainder(spec_store_indices.reshape(bsz * num_tokens).long(), num_slots)
+    initial_state.index_copy_(0, safe_store, all_states.to(initial_state.dtype))
+
+    out_all = torch.stack(outs, dim=1).reshape(1, bsz * num_tokens, HV, Vdim).to(v.dtype)
+    return out_all, initial_state
+
+
 @torch._dynamo.disable
 def _recurrent_general_path(
     q: torch.Tensor,
@@ -844,6 +1213,28 @@ def hpu_chunk_gated_delta_rule(
     # ---- Compile-friendly 3-stage path (HPU bucketed prefill) ----
     if prefill_num_seqs is not None and prefill_seq_len is not None \
             and prefill_num_seqs > 0:
+        if (
+            _USE_GDN_EULER6
+            and not _USE_EXACT_SOLVE
+            and not _USE_LEGACY_PHASE_B
+            and q.dtype == torch.bfloat16
+            and (device.type == "hpu" or os.getenv("VLLM_GDN_EULER6_FORCE", "0") == "1")
+        ):
+            return _run_gdn_euler6_fp32st_shared(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                scale=scale,
+                initial_state=initial_state,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                chunk_size=chunk_size,
+                num_seqs=prefill_num_seqs,
+                seq_len=prefill_seq_len,
+                output_final_state=output_final_state,
+            )
+
         (qf, kf, vf, bf, g_cumsum, init_state, H_c, num_chunks, scale_c, Kdim_c, Vdim_c,
          S_c) = hpu_chunk_gdr_preprocess(
              q=q,

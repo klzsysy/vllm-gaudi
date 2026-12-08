@@ -84,6 +84,28 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
     window_block_list: Optional[torch.Tensor] = None
     image_seg_ids: Optional[torch.Tensor] = None
     indexer_block_index: Optional[torch.Tensor] = None
+    # Host-side count of real (non-padded) decode requests, shipped by the
+    # model runner before any H2D copy as a 0-dim CPU int64 tensor so that
+    # consumers can read it with int() without a device sync. It is a
+    # tensor, not a Python int, because the trimmed attention-metadata
+    # tuple is hashed by value for primitives (see trim_attn_metadata in
+    # vllm_gaudi/v1/worker/hpu_model_runner.py), and the real decode count
+    # varies inside a batch bucket -- an int there would multiply graph
+    # captures per batch composition, while tensors hash by metadata.
+    # Optional and None by default: producers that do not ship it keep
+    # counting on their own.
+    num_real_input_reqs: Optional[torch.Tensor] = None
+    # Qwen4 QSA (block-sparse attention) and host-offloaded PLE metadata.
+    # All None for non-Qwen4 models.
+    qsa_block_table: Optional[torch.Tensor] = None
+    qsa_logical_positions: Optional[torch.Tensor] = None
+    qsa_seq_lens: Optional[torch.Tensor] = None
+    qsa_max_vis_grp_cpu: Optional[torch.Tensor] = None
+    ple_token_ids_cpu: Optional[torch.Tensor] = None
+    ple_query_lens_cpu: Optional[torch.Tensor] = None
+    ple_load_slots_cpu: Optional[torch.Tensor] = None
+    ple_store_slots_cpu: Optional[torch.Tensor] = None
+    ple_has_init_cpu: Optional[torch.Tensor] = None
 
     def seq_len(self):
         return self.slot_mapping.size(-1)
@@ -112,7 +134,16 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                               mamba_chunks_to_block_mapping=None,
                               seqlens_offsets_for_blocks=None,
                               window_block_list=None,
-                              image_seg_ids=None):
+                              image_seg_ids=None,
+                              qsa_block_table=None,
+                              qsa_logical_positions=None,
+                              qsa_seq_lens=None,
+                              qsa_max_vis_grp_cpu=None,
+                              ple_token_ids_cpu=None,
+                              ple_query_lens_cpu=None,
+                              ple_load_slots_cpu=None,
+                              ple_store_slots_cpu=None,
+                              ple_has_init_cpu=None):
         return cls(is_prompt=True,
                    block_list=block_list,
                    block_mapping=None,
@@ -137,7 +168,16 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    mamba_chunks_to_block_mapping=mamba_chunks_to_block_mapping,
                    seqlens_offsets_for_blocks=seqlens_offsets_for_blocks,
                    window_block_list=window_block_list,
-                   image_seg_ids=image_seg_ids)
+                   image_seg_ids=image_seg_ids,
+                   qsa_block_table=qsa_block_table,
+                   qsa_logical_positions=qsa_logical_positions,
+                   qsa_seq_lens=qsa_seq_lens,
+                   qsa_max_vis_grp_cpu=qsa_max_vis_grp_cpu,
+                   ple_token_ids_cpu=ple_token_ids_cpu,
+                   ple_query_lens_cpu=ple_query_lens_cpu,
+                   ple_load_slots_cpu=ple_load_slots_cpu,
+                   ple_store_slots_cpu=ple_store_slots_cpu,
+                   ple_has_init_cpu=ple_has_init_cpu)
 
     @classmethod
     def make_decode_metadata(cls,
@@ -160,7 +200,17 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                              indexer_block_index=None,
                              mamba_spec_load_indices=None,
                              mamba_spec_store_indices=None,
-                             mamba_spec_conv_offsets=None):
+                             mamba_spec_conv_offsets=None,
+                             num_real_input_reqs=None,
+                             qsa_block_table=None,
+                             qsa_logical_positions=None,
+                             qsa_seq_lens=None,
+                             qsa_max_vis_grp_cpu=None,
+                             ple_token_ids_cpu=None,
+                             ple_query_lens_cpu=None,
+                             ple_load_slots_cpu=None,
+                             ple_store_slots_cpu=None,
+                             ple_has_init_cpu=None):
         return cls(is_prompt=False,
                    block_mapping=None,
                    alibi_blocks=None,
@@ -187,4 +237,51 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    indexer_block_index=indexer_block_index,
                    mamba_spec_load_indices=mamba_spec_load_indices,
                    mamba_spec_store_indices=mamba_spec_store_indices,
-                   mamba_spec_conv_offsets=mamba_spec_conv_offsets)
+                   mamba_spec_conv_offsets=mamba_spec_conv_offsets,
+                   num_real_input_reqs=num_real_input_reqs,
+                   qsa_block_table=qsa_block_table,
+                   qsa_logical_positions=qsa_logical_positions,
+                   qsa_seq_lens=qsa_seq_lens,
+                   qsa_max_vis_grp_cpu=qsa_max_vis_grp_cpu,
+                   ple_token_ids_cpu=ple_token_ids_cpu,
+                   ple_query_lens_cpu=ple_query_lens_cpu,
+                   ple_load_slots_cpu=ple_load_slots_cpu,
+                   ple_store_slots_cpu=ple_store_slots_cpu,
+                   ple_has_init_cpu=ple_has_init_cpu)
+
+
+def real_decode_request_count(state_indices: Optional[torch.Tensor] = None,
+                              query_start_loc: Optional[torch.Tensor] = None,
+                              num_tokens: int = 0,
+                              shipped_count: Optional[torch.Tensor] = None) -> int:
+    """Count real (non-padded) decode requests in a padded decode batch.
+
+    HPU decode bucketing pads decode batches to fixed bucket sizes: real
+    requests come first, and pad rows are zero-length query segments whose
+    state indices carry a sentinel (-1 for compact-GDN state groups, the
+    pad block id for block-table groups). numel()-based counts therefore
+    return the padded batch size instead of the request count whenever
+    the batch is not full.
+
+    Resolution order:
+
+    1. ``shipped_count``: the model runner's exact host count
+       (:attr:`HPUAttentionMetadataV1.num_real_input_reqs`), shipped as a
+       0-dim CPU int64 tensor so ``int()`` over it is a host read with no
+       device sync.
+    2. ``query_start_loc``: count non-empty query segments (pad rows are
+       zero-length segments). Convention-free, but costs a
+       scalar-reduction device sync.
+    3. ``state_indices``: count non-negative entries (the compact-GDN -1
+       sentinel convention). Also a device sync, and only valid where
+       that convention holds.
+    4. ``num_tokens``: last resort for metadata that carries neither
+       segment nor state information.
+    """
+    if shipped_count is not None:
+        return int(shipped_count)
+    if query_start_loc is not None:
+        return int((query_start_loc[1:] > query_start_loc[:-1]).sum())
+    if state_indices is not None:
+        return int((state_indices >= 0).sum())
+    return num_tokens

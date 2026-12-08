@@ -54,3 +54,5 @@ class SamplingMetadata:
     # When non-None, use ``holder.has_tracked_requests()`` to see if this batch applies
     # thinking-token-budget logits (holder may exist with an empty tracking set).
     thinking_budget_state_holder: ThinkingBudgetStateHolder | None = None
+    # Host-side upper bound on active non-greedy top_k values in this batch (None if unknown/unbounded).
+    max_top_k_cpu: int | None = None
