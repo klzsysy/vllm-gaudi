@@ -192,15 +192,15 @@ def _hpu_chunk_gdr_euler6_fp32st(
     _, _, HV, Vdim = v.shape
     device = q.device
 
-    if H != HV:
-        if HV % H == 0:
-            repeat = HV // H
-            q = q.repeat_interleave(repeat, dim=2)
-            k = k.repeat_interleave(repeat, dim=2)
-            H = HV
-        else:
-            raise ValueError(f"Unsupported head mapping: q/k heads={H}, value heads={HV}.")
+    Hk = H
+    if Hk != HV:
+        if HV % Hk != 0:
+            raise ValueError(f"Unsupported head mapping: q/k heads={Hk}, value heads={HV}.")
+        repeat = HV // Hk
+    else:
+        repeat = 1
 
+    # Compute L2 norm, K@K^T and Q@K^T on unique key/query heads (Hk) before expanding to HV.
     if use_qk_l2norm_in_kernel:
         qf_bf = _l2norm_fp32_rsqrt(q).to(torch.bfloat16)
         kf_bf = _l2norm_fp32_rsqrt(k).to(torch.bfloat16)
@@ -222,26 +222,26 @@ def _hpu_chunk_gdr_euler6_fp32st(
     num_chunks = (seq_len + tc - 1) // tc
     padded_len = num_chunks * tc
 
-    q_seqs = qf_bf.reshape(-1, H, Kdim)[:total_tokens].reshape(S, seq_len, H, Kdim)
-    k_seqs = kf_bf.reshape(-1, H, Kdim)[:total_tokens].reshape(S, seq_len, H, Kdim)
-    v_seqs = v.to(torch.bfloat16).reshape(-1, HV, Vdim)[:total_tokens].reshape(S, seq_len, H, Vdim)
-    g_seqs = g.to(torch.float32).reshape(-1, HV)[:total_tokens].reshape(S, seq_len, H)
-    b_seqs = beta.to(torch.float32).reshape(-1, HV)[:total_tokens].reshape(S, seq_len, H)
+    q_seqs = qf_bf.reshape(-1, Hk, Kdim)[:total_tokens].reshape(S, seq_len, Hk, Kdim)
+    k_seqs = kf_bf.reshape(-1, Hk, Kdim)[:total_tokens].reshape(S, seq_len, Hk, Kdim)
+    v_seqs = v.to(torch.bfloat16).reshape(-1, HV, Vdim)[:total_tokens].reshape(S, seq_len, HV, Vdim)
+    g_seqs = g.to(torch.float32).reshape(-1, HV)[:total_tokens].reshape(S, seq_len, HV)
+    b_seqs = beta.to(torch.float32).reshape(-1, HV)[:total_tokens].reshape(S, seq_len, HV)
 
     if padded_len > seq_len:
         pad_len = padded_len - seq_len
-        q_seqs = torch.cat([q_seqs, torch.zeros(S, pad_len, H, Kdim, dtype=torch.bfloat16, device=device)], dim=1)
-        k_seqs = torch.cat([k_seqs, torch.zeros(S, pad_len, H, Kdim, dtype=torch.bfloat16, device=device)], dim=1)
-        v_seqs = torch.cat([v_seqs, torch.zeros(S, pad_len, H, Vdim, dtype=torch.bfloat16, device=device)], dim=1)
-        g_seqs = torch.cat([g_seqs, torch.zeros(S, pad_len, H, dtype=torch.float32, device=device)], dim=1)
-        b_seqs = torch.cat([b_seqs, torch.zeros(S, pad_len, H, dtype=torch.float32, device=device)], dim=1)
+        q_seqs = torch.cat([q_seqs, torch.zeros(S, pad_len, Hk, Kdim, dtype=torch.bfloat16, device=device)], dim=1)
+        k_seqs = torch.cat([k_seqs, torch.zeros(S, pad_len, Hk, Kdim, dtype=torch.bfloat16, device=device)], dim=1)
+        v_seqs = torch.cat([v_seqs, torch.zeros(S, pad_len, HV, Vdim, dtype=torch.bfloat16, device=device)], dim=1)
+        g_seqs = torch.cat([g_seqs, torch.zeros(S, pad_len, HV, dtype=torch.float32, device=device)], dim=1)
+        b_seqs = torch.cat([b_seqs, torch.zeros(S, pad_len, HV, dtype=torch.float32, device=device)], dim=1)
 
-    # [S, C, H, tc, ...]
-    qh = q_seqs.reshape(S, num_chunks, tc, H, Kdim).permute(0, 1, 3, 2, 4)
-    kh = k_seqs.reshape(S, num_chunks, tc, H, Kdim).permute(0, 1, 3, 2, 4)
-    vh = v_seqs.reshape(S, num_chunks, tc, H, Vdim).permute(0, 1, 3, 2, 4)
-    gh = g_seqs.reshape(S, num_chunks, tc, H).permute(0, 1, 3, 2)
-    bh = b_seqs.reshape(S, num_chunks, tc, H).permute(0, 1, 3, 2)
+    # [S, C, Hk/HV, tc, ...]
+    qh_k = q_seqs.reshape(S, num_chunks, tc, Hk, Kdim).permute(0, 1, 3, 2, 4)
+    kh_k = k_seqs.reshape(S, num_chunks, tc, Hk, Kdim).permute(0, 1, 3, 2, 4)
+    vh = v_seqs.reshape(S, num_chunks, tc, HV, Vdim).permute(0, 1, 3, 2, 4)
+    gh = g_seqs.reshape(S, num_chunks, tc, HV).permute(0, 1, 3, 2)
+    bh = b_seqs.reshape(S, num_chunks, tc, HV).permute(0, 1, 3, 2)
 
     g_cs = torch.cumsum(gh, dim=-1)
     causal_bool = torch.tril(torch.ones((tc, tc), device=device, dtype=torch.bool), diagonal=0)
@@ -253,31 +253,44 @@ def _hpu_chunk_gdr_euler6_fp32st(
     g_diff_safe = torch.where(causal_bool, g_diff, torch.zeros_like(g_diff))
     pair_decay = torch.where(causal_bool, torch.exp(g_diff_safe), torch.zeros_like(g_diff_safe))
 
-    # Stage 2 & 3: Exact unconditionally stable FP32 2x2 recursive triangular inversion.
-    kk = torch.matmul(kh, kh.transpose(-1, -2)).to(torch.float32)
+    # Stage 2 & 3: Pre-repeat kk/qk on Hk heads + exact FP32 2x2 recursive triangular inversion.
+    kh_kt = kh_k.transpose(-1, -2)
+    kk_k = torch.matmul(kh_k, kh_kt).to(torch.float32)
+    qk_k = torch.matmul(qh_k, kh_kt)
+    if repeat > 1:
+        kk = kk_k.repeat_interleave(repeat, dim=2)
+        qk = qk_k.repeat_interleave(repeat, dim=2)
+        qh = qh_k.repeat_interleave(repeat, dim=2)
+        kh = kh_k.repeat_interleave(repeat, dim=2)
+    else:
+        kk, qk, qh, kh = kk_k, qk_k, qh_k, kh_k
+    H = HV
+
     N_mat = (kk * bh.unsqueeze(-1) * pair_decay) * strict_f32
     L_flat = (eye_f32 + N_mat).reshape(S * num_chunks * H, tc, tc)
     inv = _rec2x2_inv_unit_tril_fp32(L_flat).reshape(S, num_chunks, H, tc, tc).to(torch.bfloat16)
 
-    # Stage 4: Recompute u, w on BF16 MME.
+    # Stage 4: Recompute u, w on BF16 MME (hoist single exp(g_cs) reused by Stage 5a).
+    g_exp_f32 = torch.exp(g_cs)
     rhs_u = vh * bh.to(torch.bfloat16).unsqueeze(-1)
-    rhs_w = kh * (bh * torch.exp(g_cs)).to(torch.bfloat16).unsqueeze(-1)
+    rhs_w = kh * (bh * g_exp_f32).to(torch.bfloat16).unsqueeze(-1)
     u = torch.matmul(inv, rhs_u)
     w = torch.matmul(inv, rhs_w)
 
     # Stage 5a: Hoist chunk-local outputs and state operators out of recurrence.
     g_last = g_cs[..., -1:]
-    g_exp = torch.exp(g_cs).to(torch.bfloat16)
+    g_exp = g_exp_f32.to(torch.bfloat16)
     delta_exp = torch.exp(g_last - g_cs).to(torch.bfloat16)
 
-    A = (torch.matmul(qh, kh.transpose(-1, -2)) * pair_decay.to(torch.bfloat16)) * causal_mask
+    A = (qk * pair_decay.to(torch.bfloat16)) * causal_mask
     core = torch.matmul(A, u) * scale
     C_h = (qh * g_exp.unsqueeze(-1) - torch.matmul(A, w)) * scale
 
     u_dec = u * delta_exp.unsqueeze(-1)
     w_dec = w * delta_exp.unsqueeze(-1)
-    N_t = torch.matmul(kh.transpose(-1, -2), u_dec)  # [S, C, H, K, V]
-    R_t = torch.matmul(kh.transpose(-1, -2), w_dec)  # [S, C, H, K, K]
+    kht = kh.transpose(-1, -2)
+    N_t = torch.matmul(kht, u_dec)  # [S, C, H, K, V]
+    R_t = torch.matmul(kht, w_dec)  # [S, C, H, K, K]
     alpha_f = torch.exp(g_last).unsqueeze(-1)        # FP32 [S, C, H, 1, 1]
 
     if initial_state is None:
@@ -285,15 +298,17 @@ def _hpu_chunk_gdr_euler6_fp32st(
     else:
         st = initial_state.to(torch.float32).transpose(-1, -2)
 
-    # Stage 5b: Inter-chunk recurrence with BF16 MME products & FP32 state accumulation.
-    outs: list[torch.Tensor] = []
+    # Stage 5b: Inter-chunk recurrence (FP32 state) with batched output matmul hoisted outside loop.
+    st_list: list[torch.Tensor] = []
     for ci in range(num_chunks):
         st_bf = st.to(torch.bfloat16)
-        outs.append(core[:, ci] + torch.matmul(C_h[:, ci], st_bf))
+        st_list.append(st_bf)
         st = alpha_f[:, ci] * st - torch.matmul(R_t[:, ci], st_bf).float() + N_t[:, ci].float()
+    all_st = torch.stack(st_list, dim=1)
+    out_chunks = core + torch.matmul(C_h, all_st)
 
     out = (
-        torch.stack(outs, dim=1)
+        out_chunks
         .permute(0, 1, 3, 2, 4)
         .reshape(S, padded_len, H, Vdim)[:, :seq_len, :, :]
         .reshape(B, T, H, Vdim)

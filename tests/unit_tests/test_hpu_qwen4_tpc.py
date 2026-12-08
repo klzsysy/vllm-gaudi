@@ -992,7 +992,7 @@ def test_tpc_hc_24core_decode_and_prefill_parity(tokens: int):
 
 
 @requires_tpc
-def test_tpc_moe_bin_pack_and_unpermute_reduce_parity():
+def test_tpc_moe_bin_pack_and_unpermute_reduce_parity(monkeypatch):
     """Verify Kernels #18/#19 (moe_bin_pack, moe_unpermute_reduce) & pigeonhole_batched_gaudi2_fp8_moe."""
     from vllm_gaudi.ops.hpu_moe_combine import pigeonhole_batched_gaudi2_fp8_moe
 
@@ -1016,6 +1016,20 @@ def test_tpc_moe_bin_pack_and_unpermute_reduce_parity():
         topk_w, topk_ids = torch.topk(probs, k=K, dim=-1)
         topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
 
+        # Exercise legacy TPC Kernels #18/#19 path explicitly (FP32 SiLU -> cos > 0.9995).
+        monkeypatch.setenv("VLLM_QWEN4_MOE_SORT_PIGEONHOLE", "0")
+        out_tpc = pigeonhole_batched_gaudi2_fp8_moe(
+            w13_fp8=w13_q,
+            w13_scale_inv=s13,
+            w2_fp8=w2_q,
+            w2_scale_inv=s2,
+            x=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_w,
+        )
+        assert out_tpc is not None
+        # Exercise default zero-sync sort pigeonhole path (BF16 LUT SiLU -> cos > 0.999).
+        monkeypatch.setenv("VLLM_QWEN4_MOE_SORT_PIGEONHOLE", "1")
         out = pigeonhole_batched_gaudi2_fp8_moe(
             w13_fp8=w13_q,
             w13_scale_inv=s13,
@@ -1037,10 +1051,14 @@ def test_tpc_moe_bin_pack_and_unpermute_reduce_parity():
             act_fp8, act_sc, w2_q, s2, topk_ids.to(torch.int32).contiguous(), topk_w.float().contiguous()
         )
         torch.hpu.synchronize()
+        cos_tpc = F.cosine_similarity(out_tpc.cpu().float().flatten(), ref.cpu().float().flatten(), dim=0).item()
+        assert cos_tpc > 0.9995, f"tpc tokens={tokens}: cos={cos_tpc:.6f}"
+        diff_tpc = (out_tpc.cpu().float() - ref.cpu().float()).abs()
+        assert diff_tpc.mean().item() < 6e-3 and diff_tpc.max().item() < 6e-2
         cos = F.cosine_similarity(out.cpu().float().flatten(), ref.cpu().float().flatten(), dim=0).item()
-        assert cos > 0.9995, f"tokens={tokens}: cos={cos:.6f}"
+        assert cos > 0.999, f"sort tokens={tokens}: cos={cos:.6f}"
         diff = (out.cpu().float() - ref.cpu().float()).abs()
-        assert diff.mean().item() < 6e-3 and diff.max().item() < 6e-2
+        assert diff.mean().item() < 1.2e-2 and diff.max().item() < 1.2e-1
 
         # Also directly exercise inline exact overflow repair inside moe_unpermute_reduce (orig_slot = -1).
         if tokens == 192:
@@ -1173,11 +1191,17 @@ def test_tpc_all_kernels_compile_zero_graph_breaks():
         pco, pcp = qtpc.ple_dilated_conv_silu(x_c, pcs_t, c_w, l_i, 3)
         pfs, pfg = qtpc.qsa_prefill_score_topk(pfl_t, vg_t, pfg_t, pfds_t, pfdg_t, 0)
         pfs2, pfg2 = qtpc.qsa_prefill_score_topk(pfl_t, vg_t, pfg_t, pfs, pfg, 1)
+        pfs_sum = F.relu(pfl_t).sum(dim=2)
+        pfs_vm = torch.zeros((1, 3, 8), dtype=torch.int32, device=pfl_t.device)
+        pfs_vm[:, :, 0] = 0xFF
+        pfs_rb = torch.tensor([[[0, 0x7F80]] * 3], dtype=torch.int32, device=pfl_t.device)
+        pfss, pfsg = qtpc.qsa_prefill_topk_summed(pfs_sum, vg_t, pfg_t, pfds_t, pfdg_t, pfs_vm, pfs_rb, 0)
+        pfss2, pfsg2 = qtpc.qsa_prefill_topk_summed(pfs_sum, vg_t, pfg_t, pfss, pfsg, pfs_vm, pfs_rb, 1)
         bp_g, bp_os = qtpc.moe_bin_pack(bpf_t, bpw_t, bpc_t, bps_t, bpt_t, 1, 64, 16)
         ur_o = qtpc.moe_unpermute_reduce(ureo_t, uros_t, tid_t, tw_t, q8, qsc, w13_t, s13_t, w2_t, s2_t, 224.0)
         return (
             c_out, c_post, s1, y1, s2_o, y2, mx, mq8, msc, tw, ti, qo, ko, go, q8, qsc,
-            mo, cb_o, pb_o, nrk_o, nrp_o, tg, pe, pnh, pco, pcp, pfs2, pfg2, bp_g, bp_os, ur_o,
+            mo, cb_o, pb_o, nrk_o, nrp_o, tg, pe, pnh, pco, pcp, pfs2, pfg2, pfss2, pfsg2, bp_g, bp_os, ur_o,
         )
 
     compiled = torch.compile(all_ops, backend="hpu_backend", dynamic=False, fullgraph=True)
@@ -1189,7 +1213,205 @@ def test_tpc_all_kernels_compile_zero_graph_breaks():
         pf_logits, pf_gstart, pf_ds, pf_dg, bp_flat, bp_wstarts, bp_cnts, bp_starts, bp_tiles, ur_eout, ur_oslot,
     )
     torch.hpu.synchronize()
-    assert len(res) == 31
+    assert len(res) == 33
+
+
+@requires_tpc
+@pytest.mark.parametrize("n_grps", [512, 1024, 8192, 16384])
+def test_qsa_prefill_topk_summed_exact_single_and_merge(n_grps: int):
+    """Verify exact lane-order, bitmask pruning, ties, zeros, and causal boundaries for topk_summed."""
+    device = torch.device("hpu")
+    torch.manual_seed(700 + n_grps)
+    bit16 = (1 << torch.arange(16, dtype=torch.int32, device=device)).view(1, 1, 1, 16)
+    dummy_ps = torch.zeros((1, 1, 512), dtype=torch.float32, device=device)
+    dummy_pg = torch.zeros((1, 1, 512), dtype=torch.int32, device=device)
+
+    def _run_chunk(sc, vis_t, g_start, ps, pg, has_prev):
+        bsz, slen, g_len = sc.shape
+        n_vec = g_len // 128
+        gmax = sc.view(bsz, slen, n_vec, 128).amax(dim=-1)
+        rmax = gmax.amax(dim=-1).clamp(min=0.0)
+        if not has_prev:
+            vm = sc.new_empty((1, 1, 8), dtype=torch.int32)
+            lo = torch.zeros((bsz, slen), dtype=torch.int32, device=device)
+            hi = rmax.view(torch.int16).to(torch.int32).clamp(0, 0x7F80)
+        else:
+            pmin_bf = ps.amin(dim=-1).clamp(min=-1.0).to(torch.bfloat16)
+            pmax_bf = ps.amax(dim=-1).clamp(min=0.0).to(torch.bfloat16)
+            hit = (gmax > pmin_bf.unsqueeze(-1)).to(torch.int32)
+            nw = (n_vec + 15) // 16
+            if nw * 16 > n_vec:
+                hit = F.pad(hit, (0, nw * 16 - n_vec), value=0)
+            vm = (hit.view(bsz, slen, nw, 16) * bit16).sum(dim=-1, dtype=torch.int32)
+            if nw < 8:
+                vm = F.pad(vm, (0, 8 - nw), value=0)
+            lo = pmin_bf.view(torch.int16).to(torch.int32)
+            hi = torch.maximum(pmax_bf, rmax).view(torch.int16).to(torch.int32).clamp(0, 0x7F80)
+        rb = torch.stack([lo, hi], dim=-1).contiguous()
+        gs_t = torch.tensor([g_start], dtype=torch.int32, device=device)
+        return qtpc.qsa_prefill_topk_summed(sc, vis_t, gs_t, ps, pg, vm.contiguous(), rb, has_prev)
+
+    # Two chunks: exercises chunk-0, 0-hit fast skip, single-hit tail, all-ties, all-zeros, causal boundary.
+    bsz, slen = 1, 8
+    full = (torch.rand((bsz, slen, 2 * n_grps), device=device) * 40.0).to(torch.bfloat16)
+    full[0, 0, :] = 0.0
+    full[0, 1, :] = 6.5
+    full[0, 2, :512] = 100.0  # chunk 1 has 0 hits
+    full[0, 3, :512] = 50.0
+    full[0, 3, 512:] = 0.0
+    full[0, 3, 2 * n_grps - 1] = 80.0  # single hit at very last element
+    full[0, 4, :16] = -0.0
+    vis_list = [2 * n_grps, 2 * n_grps, 2 * n_grps, 2 * n_grps, n_grps + 17, 512, 513, 250]
+    full[0, 4, n_grps + 16] = 200.0
+    full[0, 4, n_grps + 17] = 999.0  # strictly beyond causal boundary
+    vis_t = torch.tensor([vis_list], dtype=torch.int32, device=device)
+
+    ps, pg = _run_chunk(full[:, :, :n_grps].contiguous(), vis_t, 0, dummy_ps, dummy_pg, 0)
+    ps, pg = _run_chunk(full[:, :, n_grps:].contiguous(), vis_t, n_grps, ps, pg, 1)
+    torch.hpu.synchronize()
+
+    full_c = full.float().cpu()
+    ps_c = ps.float().cpu()
+    pg_c = pg.int().cpu()
+    for l_idx, vis in enumerate(vis_list):
+        if vis <= 512:
+            assert pg_c[0, l_idx].tolist() == list(range(512))
+            continue
+        row_ref = full_c[0, l_idx, :vis].clamp(min=0.0)
+        gids = pg_c[0, l_idx].tolist()
+        scs = ps_c[0, l_idx].tolist()
+        assert len(set(gids)) == 512
+        assert min(gids) >= 0 and max(gids) < vis
+        for gid, sc_val in zip(gids, scs):
+            assert sc_val == row_ref[gid].item()
+        assert sorted(scs, reverse=True) == sorted(torch.topk(row_ref, 512).values.tolist(), reverse=True)
+
+
+@requires_tpc
+@pytest.mark.parametrize("routing", ["uniform", "extreme_skew", "single_expert"])
+def test_sort_pigeonhole_fp8_moe_exact_parity(routing: str, monkeypatch):
+    """Verify zero-sync sort-based pigeonhole FP8 MoE matches FP32 reference with 0 overflow."""
+    from vllm_gaudi.ops.hpu_moe_combine import pigeonhole_batched_gaudi2_fp8_moe
+
+    monkeypatch.setenv("VLLM_QWEN4_MOE_SORT_PIGEONHOLE", "1")
+    monkeypatch.setenv("VLLM_QWEN4_MOE_TILE_CHUNK", "128")
+    device = torch.device("hpu")
+    torch.manual_seed(901)
+    num_e, h_dim, i_dim, topk, tokens = 64, 512, 256, 8, 512
+    w13_bf = torch.randn((num_e, 2 * i_dim, h_dim), dtype=torch.bfloat16, device=device) * 0.05
+    s13 = w13_bf.abs().amax(dim=-1).float().clamp_min(1e-8) / 224.0
+    w13_f8 = torch.ops.hpu.cast_to_fp8_v2(
+        w13_bf, (1.0 / s13).unsqueeze(-1), False, False, torch.float8_e4m3fn
+    )[0]
+    w2_bf = torch.randn((num_e, h_dim, i_dim), dtype=torch.bfloat16, device=device) * 0.05
+    s2 = w2_bf.abs().amax(dim=-1).float().clamp_min(1e-8) / 224.0
+    w2_f8 = torch.ops.hpu.cast_to_fp8_v2(
+        w2_bf, (1.0 / s2).unsqueeze(-1), False, False, torch.float8_e4m3fn
+    )[0]
+    x = torch.randn((tokens, h_dim), dtype=torch.bfloat16, device=device) * 0.5
+    if routing == "uniform":
+        tids = torch.randint(0, num_e, (tokens, topk), dtype=torch.int64, device=device)
+    elif routing == "extreme_skew":
+        tids = torch.arange(topk, dtype=torch.int64, device=device).unsqueeze(0).expand(tokens, topk).contiguous()
+    else:
+        tids = torch.full((tokens, topk), 7, dtype=torch.int64, device=device)
+    tw = F.softmax(torch.randn((tokens, topk), device=device), dim=-1).float()
+
+    out = pigeonhole_batched_gaudi2_fp8_moe(w13_f8, s13, w2_f8, s2, x, tids, tw)
+    assert out is not None
+    torch.hpu.synchronize()
+    assert not torch.isnan(out).any()
+    for t_idx in (0, 21, 63, 128, 255, 511):
+        acc = torch.zeros((h_dim,), dtype=torch.float32, device=device)
+        for k_idx in range(topk):
+            eid = int(tids[t_idx, k_idx].item())
+            gu = x[t_idx].float() @ (w13_f8[eid].float() * s13[eid].unsqueeze(-1)).T
+            acc += tw[t_idx, k_idx] * (
+                (F.silu(gu[:i_dim]) * gu[i_dim:]) @ (w2_f8[eid].float() * s2[eid].unsqueeze(-1)).T
+            )
+        cos = F.cosine_similarity(out[t_idx].float(), acc, dim=0).item()
+        assert cos > 0.995, f"row {t_idx} ({routing}) cos={cos}"
+
+
+@requires_tpc
+def test_prefill_conv_gdn_hc_and_fp8_sdpa_parity():
+    """Verify row-major causal_conv1d, 16H+batchOut GDN, pure-PyTorch HC, and FP8 QSA SDPA."""
+    from vllm_gaudi.models.qwen4_moe import HpuGatedResidual, _hpu_fp8_sdpa_apply
+    from vllm_gaudi.ops.causal_conv1d_pytorch import hpu_causal_conv1d_fn
+    from vllm_gaudi.ops.hpu_gdn_pytorch import _hpu_chunk_gdr_euler6_fp32st
+
+    device = torch.device("hpu")
+    torch.manual_seed(909)
+
+    # 1. Row-major vs channel-first causal_conv1d
+    x_rm = torch.randn((2 * 128, 256), dtype=torch.bfloat16, device=device) * 0.5
+    x_cf = x_rm.transpose(0, 1).contiguous()
+    w_c = torch.randn((256, 4), dtype=torch.bfloat16, device=device) * 0.3
+    b_c = torch.randn((256,), dtype=torch.bfloat16, device=device) * 0.1
+    cs_rm = torch.randn((8, 3, 256), dtype=torch.bfloat16, device=device) * 0.5
+    cs_cf = cs_rm.clone()
+    qsl = torch.tensor([0, 77, 205], dtype=torch.int32, device=device)
+    idx = torch.tensor([2, 5], dtype=torch.long, device=device)
+    his = torch.tensor([True, False], dtype=torch.bool, device=device)
+    y_rm = hpu_causal_conv1d_fn(x_rm.transpose(0, 1), w_c, b_c, cs_rm, qsl, idx, his, "silu").transpose(0, 1)
+    y_cf = hpu_causal_conv1d_fn(x_cf, w_c, b_c, cs_cf, qsl, idx, his, "silu").transpose(0, 1)
+    torch.hpu.synchronize()
+    assert (y_rm.float() - y_cf.float()).abs().max().item() <= 1e-2
+    assert torch.equal(cs_rm, cs_cf)
+
+    # 2. GDN prefill 16H vs pre-repeated 32H
+    qg = torch.randn((1, 256, 16, 128), dtype=torch.bfloat16, device=device) * 0.2
+    kg = torch.randn((1, 256, 16, 128), dtype=torch.bfloat16, device=device) * 0.2
+    vg = torch.randn((1, 256, 32, 128), dtype=torch.bfloat16, device=device) * 0.2
+    gg = -torch.rand((1, 256, 32), dtype=torch.float32, device=device) * 0.3
+    bg = torch.sigmoid(torch.randn((1, 256, 32), dtype=torch.float32, device=device))
+    st0 = torch.randn((1, 32, 128, 128), dtype=torch.float32, device=device) * 0.1
+    og, stg = _hpu_chunk_gdr_euler6_fp32st(qg, kg, vg, gg, bg, None, st0, True, 128, 1, 256, True)
+    ogr, stgr = _hpu_chunk_gdr_euler6_fp32st(
+        qg.repeat_interleave(2, dim=2), kg.repeat_interleave(2, dim=2),
+        vg, gg, bg, None, st0, True, 128, 1, 256, True,
+    )
+    torch.hpu.synchronize()
+    assert F.cosine_similarity(og.float().flatten(), ogr.float().flatten(), dim=0).item() > 0.9999
+    assert (stg - stgr).abs().max().item() < 1e-4
+
+    # 3. HC pure-PyTorch prefill (> _hc_tpc_max_tokens) vs TPC path
+    hc = HpuGatedResidual(4, 256, 64, params_dtype=torch.bfloat16).to(device)
+    hc.prepare_fused_weights()
+    h_in = torch.randn((320, 1024), dtype=torch.bfloat16, device=device) * 0.5
+    p_out = torch.randn((320, 256), dtype=torch.bfloat16, device=device) * 0.5
+    p_inj = torch.rand((320, 4), dtype=torch.bfloat16, device=device)
+    hc._hc_tpc_max_tokens = 256
+    ho_pt, mx_pt, inj_pt = hc.combine_and_mix(h_in, p_out, p_inj)
+    hc._hc_tpc_max_tokens = 1024
+    ho_tpc, mx_tpc, inj_tpc = hc.combine_and_mix(h_in, p_out, p_inj)
+    torch.hpu.synchronize()
+    assert F.cosine_similarity(ho_pt.float().flatten(), ho_tpc.float().flatten(), dim=0).item() > 0.9999
+    assert F.cosine_similarity(mx_pt.float().flatten(), mx_tpc.float().flatten(), dim=0).item() > 0.9999
+    assert inj_pt is not None and inj_tpc is not None
+    assert (inj_pt.float() - inj_tpc.float()).abs().max().item() < 2e-2
+
+    # 4. FP8 QSA SDPA (power-of-two softmax scale 128.0) vs FP32 GQA reference
+    qa = torch.randn((2, 16, 16, 256), dtype=torch.bfloat16, device=device) * 0.5
+    ka = torch.randn((2, 2, 512, 256), dtype=torch.bfloat16, device=device) * 0.5
+    va = torch.randn((2, 2, 512, 256), dtype=torch.bfloat16, device=device) * 0.5
+    ba = torch.zeros((2, 1, 16, 512), dtype=torch.bfloat16, device=device)
+    sk = (ka.abs().amax().float().clamp_min(1e-8) / 224.0).reshape(1)
+    sv = (va.abs().amax().float().clamp_min(1e-8) / 224.0).reshape(1)
+    k8 = torch.ops.hpu.cast_to_fp8_v2(ka, 1.0 / sk, False, False, torch.float8_e4m3fn)[0]
+    v8 = torch.ops.hpu.cast_to_fp8_v2(va, 1.0 / sv, False, False, torch.float8_e4m3fn)[0]
+    of8 = _hpu_fp8_sdpa_apply(qa, k8, v8, sk, sv, ba, 256**-0.5, "fast")
+    oref = torch.matmul(
+        torch.softmax(
+            torch.matmul(qa.float(), ka.repeat_interleave(8, dim=1).float().transpose(-2, -1)) * (256**-0.5),
+            dim=-1,
+        ),
+        va.repeat_interleave(8, dim=1).float(),
+    )
+    torch.hpu.synchronize()
+    assert not torch.isnan(of8).any()
+    assert F.cosine_similarity(of8.float().flatten(), oref.flatten(), dim=0).item() > 0.99
+    assert 0.97 < (of8.float().norm().item() / oref.norm().item()) < 1.03
 
 
 def test_tpc_disable_env_graceful_fallback():

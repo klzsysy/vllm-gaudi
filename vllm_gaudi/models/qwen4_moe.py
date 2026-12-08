@@ -429,7 +429,7 @@ class HpuGaudi2FP8Experts(nn.Module):
             os.environ.get("VLLM_QWEN4_FP8_MOE_GATHER_MAX_TOKENS", "128")
         )
         self.batched_prefill_max_tokens = int(
-            os.environ.get("VLLM_QWEN4_BATCHED_PREFILL_MOE_MAX_TOKENS", "2048")
+            os.environ.get("VLLM_QWEN4_BATCHED_PREFILL_MOE_MAX_TOKENS", "16384")
         )
 
         # Parameter names match checkpoint keys directly (zero copy / zero rename).
@@ -670,11 +670,15 @@ class HpuGaudi2FP8SparseMoeBlock(nn.Module):
             topk_weights, topk_ids = qtpc.moe_router_topk(
                 router_logits.contiguous(), self.top_k, 1 if self.renormalize else 0
             )
+        elif self.renormalize:
+            # Softmax is strictly monotone: topk(logits) + softmax(topk_logits)
+            # is mathematically identical to topk(softmax(logits)) renormalized,
+            # while shrinking the softmax width by E/K (32x for E=256, K=8).
+            topk_logits, topk_ids = torch.topk(router_logits, k=self.top_k, dim=-1)
+            topk_weights = F.softmax(topk_logits.float(), dim=-1).to(x.dtype)
         else:
             routing_weights = F.softmax(router_logits.float(), dim=-1)
             topk_weights, topk_ids = torch.topk(routing_weights, k=self.top_k, dim=-1)
-            if self.renormalize:
-                topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
             topk_weights = topk_weights.to(x.dtype)
 
         routed_out = self.experts(x, topk_ids, topk_weights)
@@ -779,6 +783,9 @@ class HpuGatedResidual(nn.Module):
         self.use_mix = use_mix
         self.use_combine = use_combine
         self.use_gaudi2_fp8 = bool(use_gaudi2_fp8)
+        self._hc_tpc_max_tokens = int(
+            os.environ.get("VLLM_QWEN4_HC_TPC_MAX_TOKENS", "256")
+        )
 
         self.hc_norm = HpuGroupedGemmaRMSNorm(
             self.hyper_hidden_size,
@@ -909,8 +916,10 @@ class HpuGatedResidual(nn.Module):
         prev_block_output: torch.Tensor | None,
         prev_injection: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        num_rows = hyper_input.numel() // self.hyper_hidden_size
         if (
             qtpc.available
+            and num_rows <= self._hc_tpc_max_tokens
             and hyper_input.device.type == "hpu"
             and hyper_input.dtype == torch.bfloat16
             and self.hc_count == 4
@@ -988,10 +997,17 @@ class HpuGatedResidual(nn.Module):
             ).to(orig_dtype)
             xn = xn_grp.reshape(-1, self.hyper_hidden_size)
             inv_hc = 1.0 / self.hc_count
-            if self._w_down_inject is not None:
-                di = F.linear(xn, self._w_down_inject) * inv_hc
+            if self._w_down_inject_scaled is not None:
+                di = F.linear(xn, self._w_down_inject_scaled)
                 down = F.silu(di[:, : self.hc_lowrank])
                 inj_out: torch.Tensor | None = 2.0 * torch.sigmoid(di[:, self.hc_lowrank :])
+            elif self._w_down_scaled is not None:
+                down = F.silu(F.linear(xn, self._w_down_scaled))
+                inj_out = None
+            elif self._w_down_inject is not None:
+                di = F.linear(xn, self._w_down_inject) * inv_hc
+                down = F.silu(di[:, : self.hc_lowrank])
+                inj_out = 2.0 * torch.sigmoid(di[:, self.hc_lowrank :])
             else:
                 down = F.silu(self._apply_mix_down(xn) * inv_hc)
                 inj_out = (
@@ -2356,13 +2372,200 @@ class HpuQwen4MoePLELayer(nn.Module):
 # ---------------------------------------------------------------------------
 # QSA (Qwen Sparse Attention) Indexer + Sparse GQA for HPU
 # ---------------------------------------------------------------------------
-_COMPILED_QSA_PREFILL_TPC_BY_KEY: dict[tuple[int, int, int], tuple[Any, Any]] = {}
-_COMPILED_QSA_REGIME1_BY_KEY: dict[tuple[int, int, int, int], Any] = {}
+_COMPILED_QSA_PREFILL_TPC_BY_KEY: dict[tuple[int, int, int, bool], tuple[Any, Any]] = {}
+_COMPILED_QSA_REGIME1_BY_KEY: dict[tuple[int, int, int, int, bool], Any] = {}
 _COMPILED_QSA_SORT_BY_KEY: dict[tuple[int, int], Any] = {}
 _COMPILED_QSA_SCATTER_BY_KEY: dict[tuple[int, int, int], Any] = {}
-_COMPILED_QSA_FSDPA_BY_KEY: dict[tuple[int, int, int], Any] = {}
-_COMPILED_QSA_SPARSE_TILE_BY_KEY: dict[tuple[int, int, int, bool], Any] = {}
+_COMPILED_QSA_FSDPA_BY_KEY: dict[tuple[int, int, int, bool, int], Any] = {}
+_COMPILED_QSA_SPARSE_TILE_BY_KEY: dict[tuple[int, int, int, bool, bool], Any] = {}
+_COMPILED_QSA_KV_QUANT_BY_KEY: dict[tuple[int, int, int, int, int, int], Any] = {}
 _QSA_DEDUP_SENTINEL: int = 0x3FFFFFFF
+_QSA_FP8_KV_BUCKETS: tuple[int, ...] = (256, 512, 1024, 2048, 4096, 5120, 6144, 8192)
+
+
+def _qsa_prefill_fp8_enabled() -> bool:
+    return os.environ.get("VLLM_QWEN4_PREFILL_FP8_QSA", "1") != "0"
+
+
+def _hpu_fp8_sdpa_apply(
+    q_bf: torch.Tensor,       # [B, Hq, Lq, D] BF16
+    k_f8: torch.Tensor,       # [B, Hkv, Lk, D] float8_e4m3fn
+    v_f8: torch.Tensor,       # [B, Hkv, Lk, D] float8_e4m3fn
+    d_scale_k: torch.Tensor,  # [1] float32
+    d_scale_v: torch.Tensor,  # [1] float32
+    attn_bias: torch.Tensor,  # [B, 1, Lq, Lk] BF16
+    scaling: float,
+    softmax_mode: str,
+) -> torch.Tensor:
+    """Native Gaudi2 FP8 FusedSDPA (BF16 output) with exact power-of-two softmax scale.
+
+    In Gaudi2 ``softmax_mode="fast"``, hardware rounds ``q_scale_s``/``d_scale_s`` to the
+    nearest power-of-two exponent (e.g. 224.0 causes ~14% output norm error), so we use
+    exact ``128.0`` / ``1/128.0`` for ``norm_ratio ~ 0.997, cos ~ 0.9966``.
+    """
+    inv_fp8 = 1.0 / float(GAUDI2_FP8_MAX)
+    d_scale_q = (q_bf.abs().amax().float().clamp_min(1e-8) * inv_fp8).reshape(1)
+    q_f8 = torch.ops.hpu.cast_to_fp8_v2(
+        q_bf, 1.0 / d_scale_q, False, False, torch.float8_e4m3fn
+    )[0]
+    q_scale_s = q_bf.new_full((1,), 128.0, dtype=torch.float32)
+    d_scale_s = q_bf.new_full((1,), 1.0 / 128.0, dtype=torch.float32)
+    is_gqa = q_f8.shape[1] != k_f8.shape[1]
+    if is_gqa:
+        from habana_frameworks.torch.hpex.kernels.Fp8FusedSDPA import (
+            gqa_input_reshape_fwd,
+            gqa_output_reshape,
+        )
+        qr, kr, vr, br = gqa_input_reshape_fwd(q_f8, k_f8, v_f8, attn_bias)
+    else:
+        qr, kr, vr, br = q_f8, k_f8, v_f8, attn_bias
+    out = torch.ops.hpu.fp8_sdpa_recomp_fwd.default(
+        qr,
+        kr,
+        vr,
+        br,
+        0.0,
+        scaling,
+        False,
+        False,
+        softmax_mode,
+        d_scale_q,
+        d_scale_k,
+        d_scale_v,
+        q_scale_s,
+        None,
+        d_scale_s,
+        False,
+        False,
+        None,
+        "none",
+        (-1, -1),
+        None,
+    )[0]
+    return gqa_output_reshape(out) if is_gqa else out
+
+
+def _qsa_quant_single_kv_bucket_kernel(
+    kv_cache: torch.Tensor,
+    blk_ids_pad: torch.Tensor,
+    num_kv_blocks: int,
+    block_size: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize one paged KV cache (K or V) into FP8 using half the BF16 scratch of joint K+V."""
+    blk_ids = blk_ids_pad.clamp(0, num_kv_blocks - 1).long()
+    blks = kv_cache[: num_kv_blocks * block_size].view(
+        num_kv_blocks, block_size, num_kv_heads, head_dim
+    )
+    act = blks.index_select(0, blk_ids)
+    inv_fp8 = 1.0 / float(GAUDI2_FP8_MAX)
+    d_scale = (act.abs().amax().float().clamp_min(1e-8) * inv_fp8).reshape(1)
+    kv_f8 = torch.ops.hpu.cast_to_fp8_v2(
+        act, 1.0 / d_scale, False, False, torch.float8_e4m3fn
+    )[0]
+    return kv_f8, d_scale
+
+
+def _get_compiled_qsa_kv_quant_fn(
+    total_blks_pad: int,
+    total_slots: int,
+    num_kv_blocks: int,
+    block_size: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> Any:
+    """Cache compiled single-tensor FP8 KV bucket quantizer across K, V, and all QSA layers."""
+    key = (total_blks_pad, total_slots, num_kv_blocks, block_size, num_kv_heads, head_dim)
+    fn = _COMPILED_QSA_KV_QUANT_BY_KEY.get(key)
+    if fn is None:
+        def _wrapped(
+            cache: torch.Tensor, bids: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return _qsa_quant_single_kv_bucket_kernel(
+                cache, bids, num_kv_blocks, block_size, num_kv_heads, head_dim
+            )
+
+        fn = torch.compile(_wrapped, backend="hpu_backend", dynamic=False)
+        _COMPILED_QSA_KV_QUANT_BY_KEY[key] = fn
+    return fn
+
+
+def _quant_active_kv_to_fp8_bucket(
+    key_cache: torch.Tensor,        # [total_slots, H_kv, D] BF16
+    value_cache: torch.Tensor,      # [total_slots, H_kv, D] BF16
+    qsa_block_table: torch.Tensor,  # [B, max_blocks] int32
+    active_blks: int,
+    block_size: int,
+    ratio: int,
+    num_kv_heads: int,
+    head_dim: int,
+    allow_compile: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
+    """Quantize only active paged KV blocks into a compact bucketed transient FP8 scratch.
+
+    Tail bucket slots ``[active_blks, kv_blks_bucket)`` duplicate each row's first
+    active block ``qsa_block_table[:, :1]``, leaving ``abs().amax()`` mathematically
+    identical without an extra ``torch.where`` pass or post-quant ``copy_`` while
+    allowing static compiled execution (~5x faster than eager at 256K-512K).
+    K and V are quantized sequentially via one shared compiled graph to halve peak
+    BF16 gather scratch HBM at 512K-1M contexts.
+    """
+    if key_cache.device.type != "hpu" or key_cache.dtype != torch.bfloat16:
+        return None
+    if (block_size % ratio) != 0 or active_blks < 1:
+        return None
+    max_fp8_blks = int(os.environ.get("VLLM_QWEN4_PREFILL_FP8_QSA_MAX_BLOCKS", "6144"))
+    if active_blks > max_fp8_blks:
+        return None
+    kv_blks_bucket = 0
+    for bkt in _QSA_FP8_KV_BUCKETS:
+        if active_blks <= bkt:
+            kv_blks_bucket = bkt
+            break
+    if kv_blks_bucket == 0:
+        return None
+    bsz = qsa_block_table.shape[0]
+    if bsz * kv_blks_bucket > max_fp8_blks:
+        return None
+
+    num_kv_blocks = key_cache.shape[0] // block_size
+    if num_kv_blocks <= 0:
+        return None
+    blk_act = qsa_block_table[:, :active_blks]
+    if active_blks < kv_blks_bucket:
+        pad = blk_act[:, :1].expand(bsz, kv_blks_bucket - active_blks)
+        blk_ids_pad = torch.cat([blk_act, pad], dim=1).reshape(-1).contiguous()
+    else:
+        blk_ids_pad = blk_act.reshape(-1).contiguous()
+
+    if allow_compile:
+        qfn = _get_compiled_qsa_kv_quant_fn(
+            bsz * kv_blks_bucket,
+            key_cache.shape[0],
+            num_kv_blocks,
+            block_size,
+            num_kv_heads,
+            head_dim,
+        )
+        k_f8, d_scale_k = qfn(key_cache, blk_ids_pad)
+        v_f8, d_scale_v = qfn(value_cache, blk_ids_pad)
+    else:
+        k_f8, d_scale_k = _qsa_quant_single_kv_bucket_kernel(
+            key_cache, blk_ids_pad, num_kv_blocks, block_size, num_kv_heads, head_dim
+        )
+        v_f8, d_scale_v = _qsa_quant_single_kv_bucket_kernel(
+            value_cache, blk_ids_pad, num_kv_blocks, block_size, num_kv_heads, head_dim
+        )
+    gpb = block_size // ratio
+    total_bkt_grps = bsz * kv_blks_bucket * gpb
+    return (
+        k_f8.reshape(total_bkt_grps, ratio, num_kv_heads, head_dim),
+        v_f8.reshape(total_bkt_grps, ratio, num_kv_heads, head_dim),
+        d_scale_k,
+        d_scale_v,
+        kv_blks_bucket,
+    )
 
 
 def _qsa_regime1_sparse_fsdpa(
@@ -2380,6 +2583,7 @@ def _qsa_regime1_sparse_fsdpa(
     scaling: float,
     q_tile: int,
     fsdpa_cls: Any,
+    use_fp8: bool = False,
 ) -> torch.Tensor:
     """Exact QSA sparse attention via single-gather sparse-masked FusedSDPA (<=16K ctx).
 
@@ -2410,6 +2614,19 @@ def _qsa_regime1_sparse_fsdpa(
     zero_bf = torch.zeros((), dtype=dtype, device=device)
     neg_inf_bf = torch.full((), -1e9, dtype=dtype, device=device)
     softmax_mode = os.environ.get("VLLM_QWEN4_FSDPA_MODE", "fast")
+    run_fp8 = use_fp8 and device.type == "hpu" and dtype == torch.bfloat16
+    if run_fp8:
+        inv_fp8 = 1.0 / float(GAUDI2_FP8_MAX)
+        d_scale_k = (k_all.abs().amax().float().clamp_min(1e-8) * inv_fp8).reshape(1)
+        d_scale_v = (v_all.abs().amax().float().clamp_min(1e-8) * inv_fp8).reshape(1)
+        k_all_f8 = torch.ops.hpu.cast_to_fp8_v2(
+            k_all, 1.0 / d_scale_k, False, False, torch.float8_e4m3fn
+        )[0]
+        v_all_f8 = torch.ops.hpu.cast_to_fp8_v2(
+            v_all, 1.0 / d_scale_v, False, False, torch.float8_e4m3fn
+        )[0]
+    else:
+        d_scale_k = d_scale_v = k_all_f8 = v_all_f8 = None
 
     outs: list[torch.Tensor] = []
     for qs in range(0, seq_len, q_tile):
@@ -2453,7 +2670,13 @@ def _qsa_regime1_sparse_fsdpa(
         mask_tok = mask_tok | (~any_valid & first_col)
 
         attn_bias = torch.where(mask_tok.unsqueeze(1), zero_bf, neg_inf_bf)
-        if fsdpa_cls is not None and device.type == "hpu":
+        if run_fp8:
+            assert k_all_f8 is not None and v_all_f8 is not None
+            assert d_scale_k is not None and d_scale_v is not None
+            out_t = _hpu_fp8_sdpa_apply(
+                qt, k_all_f8, v_all_f8, d_scale_k, d_scale_v, attn_bias, scaling, softmax_mode
+            )
+        elif fsdpa_cls is not None and device.type == "hpu":
             out_t = fsdpa_cls.apply(
                 qt, k_all, v_all, attn_bias, 0.0, False, scaling, softmax_mode, False
             )
@@ -2471,12 +2694,17 @@ def _qsa_regime1_sparse_fsdpa(
     return torch.cat(outs, dim=1) if len(outs) > 1 else outs[0]
 
 
-def _get_compiled_qsa_regime1_fn(bsz: int, seq_len: int, n_blks_bucket: int, q_tile: int) -> Any:
-    """Cache compiled Regime 1 sparse-masked FusedSDPA per ``(B, L, n_blks, q_tile)``."""
-    key = (bsz, seq_len, n_blks_bucket, q_tile)
+def _get_compiled_qsa_regime1_fn(
+    bsz: int, seq_len: int, n_blks_bucket: int, q_tile: int, use_fp8: bool = False
+) -> Any:
+    """Cache compiled Regime 1 sparse-masked FusedSDPA per ``(B, L, n_blks, q_tile, use_fp8)``."""
+    key = (bsz, seq_len, n_blks_bucket, q_tile, use_fp8)
     fn = _COMPILED_QSA_REGIME1_BY_KEY.get(key)
     if fn is None:
-        fn = torch.compile(_qsa_regime1_sparse_fsdpa, backend="hpu_backend", dynamic=False)
+        def _wrapped(*args: Any, **kwargs: Any) -> torch.Tensor:
+            return _qsa_regime1_sparse_fsdpa(*args, **kwargs)
+
+        fn = torch.compile(_wrapped, backend="hpu_backend", dynamic=False)
         _COMPILED_QSA_REGIME1_BY_KEY[key] = fn
     return fn
 
@@ -2559,8 +2787,10 @@ def _qsa_tile_union_fsdpa_macro(
     head_dim: int,
     scaling: float,
     fsdpa_cls: Any,
+    d_scale_k: torch.Tensor | None = None,
+    d_scale_v: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Gather shared KV pool once per tile and run exact FP32-softmax GQA SDPA."""
+    """Gather shared KV pool once per tile and run exact FP32-softmax or FP8 GQA SDPA."""
     m_tiles, t_q, _, _ = q_m.shape
     u_cap = slots_m.shape[1]
     u_tok = u_cap * ratio
@@ -2587,7 +2817,12 @@ def _qsa_tile_union_fsdpa_macro(
         torch.full((), -1e9, dtype=dtype, device=device),
     )
     q_t = q_m.transpose(1, 2)
-    if fsdpa_cls is not None and device.type == "hpu":
+    if d_scale_k is not None and d_scale_v is not None and device.type == "hpu":
+        softmax_mode = os.environ.get("VLLM_QWEN4_FSDPA_MODE", "fast")
+        out = _hpu_fp8_sdpa_apply(
+            q_t, k_m, v_m, d_scale_k, d_scale_v, attn_bias, scaling, softmax_mode
+        )
+    elif fsdpa_cls is not None and device.type == "hpu":
         softmax_mode = os.environ.get("VLLM_QWEN4_FSDPA_MODE", "fast")
         out = fsdpa_cls.apply(q_t, k_m, v_m, attn_bias, 0.0, False, scaling, softmax_mode, False)
     else:
@@ -2606,7 +2841,10 @@ def _get_compiled_qsa_sort_fn(t_q: int, n_tiles: int) -> Any:
     key = (t_q, n_tiles)
     fn = _COMPILED_QSA_SORT_BY_KEY.get(key)
     if fn is None:
-        fn = torch.compile(_qsa_tile_sort_and_rank, backend="hpu_backend", dynamic=False)
+        def _wrapped(*args: Any, **kwargs: Any):
+            return _qsa_tile_sort_and_rank(*args, **kwargs)
+
+        fn = torch.compile(_wrapped, backend="hpu_backend", dynamic=False)
         _COMPILED_QSA_SORT_BY_KEY[key] = fn
     return fn
 
@@ -2616,17 +2854,25 @@ def _get_compiled_qsa_scatter_fn(t_q: int, u_cap: int, n_tiles: int) -> Any:
     key = (t_q, u_cap, n_tiles)
     fn = _COMPILED_QSA_SCATTER_BY_KEY.get(key)
     if fn is None:
-        fn = torch.compile(_qsa_scatter_tile_union, backend="hpu_backend", dynamic=False)
+        def _wrapped(*args: Any, **kwargs: Any):
+            return _qsa_scatter_tile_union(*args, **kwargs)
+
+        fn = torch.compile(_wrapped, backend="hpu_backend", dynamic=False)
         _COMPILED_QSA_SCATTER_BY_KEY[key] = fn
     return fn
 
 
-def _get_compiled_qsa_fsdpa_fn(t_q: int, u_cap: int, macro_m: int) -> Any:
-    """Cache compiled Tile-Union FusedSDPA per ``(t_q, u_cap, macro_m)`` across all 10 QSA layers."""
-    key = (t_q, u_cap, macro_m)
+def _get_compiled_qsa_fsdpa_fn(
+    t_q: int, u_cap: int, macro_m: int, use_fp8: bool = False, kv_bucket_blks: int = 0
+) -> Any:
+    """Cache compiled Tile-Union FusedSDPA per ``(t_q, u_cap, macro_m, use_fp8, kv_bucket_blks)``."""
+    key = (t_q, u_cap, macro_m, use_fp8, kv_bucket_blks)
     fn = _COMPILED_QSA_FSDPA_BY_KEY.get(key)
     if fn is None:
-        fn = torch.compile(_qsa_tile_union_fsdpa_macro, backend="hpu_backend", dynamic=False)
+        def _wrapped(*args: Any, **kwargs: Any):
+            return _qsa_tile_union_fsdpa_macro(*args, **kwargs)
+
+        fn = torch.compile(_wrapped, backend="hpu_backend", dynamic=False)
         _COMPILED_QSA_FSDPA_BY_KEY[key] = fn
     return fn
 
@@ -2636,8 +2882,8 @@ def _qsa_sparse_tile_static(
     gids_t: torch.Tensor,           # [B, ql, k_blk] int32
     vis_t: torch.Tensor,            # [B, ql] int32
     pos_t: torch.Tensor,            # [B, ql] int32
-    key_cache: torch.Tensor,        # [total_slots, H_kv, D]
-    value_cache: torch.Tensor,      # [total_slots, H_kv, D]
+    key_cache: torch.Tensor,        # [total_slots, H_kv, D] BF16 or [B*bkt*gpb, ratio, H_kv, D] FP8
+    value_cache: torch.Tensor,      # matching key_cache
     qsa_block_table: torch.Tensor,  # [B, max_blocks] int32
     block_size: int,
     ratio: int,
@@ -2646,6 +2892,9 @@ def _qsa_sparse_tile_static(
     fsdpa_cls: Any,
     r_offs: torch.Tensor,
     tail_offs: torch.Tensor,
+    d_scale_k: torch.Tensor | None = None,
+    d_scale_v: torch.Tensor | None = None,
+    kv_blks_bucket: int = 0,
 ) -> torch.Tensor:
     """Shared stateless per-token exact QSA sparse attention tile (compiled ONCE across all layers)."""
     bsz, ql, n_heads, dim = q_t.shape
@@ -2656,11 +2905,9 @@ def _qsa_sparse_tile_static(
     sel_tokens = k_blk * ratio
     tail_width = ratio
     cand_raw = sel_tokens + tail_width
-    total_slots = key_cache.shape[0]
     max_blocks = qsa_block_table.shape[1]
     bt = bsz * ql
 
-    total_groups = total_slots // ratio
     g_valid = (gids_t >= 0) & (gids_t < vis_t.unsqueeze(-1)) & (pos_t.unsqueeze(-1) >= 0)
     safe_gids = torch.where(g_valid, gids_t, torch.zeros_like(gids_t))
     sel_valid = g_valid.unsqueeze(-1).expand(bsz, ql, k_blk, ratio).reshape(bsz, ql, sel_tokens)
@@ -2669,42 +2916,57 @@ def _qsa_sparse_tile_static(
     tail_pos = tail_start.unsqueeze(-1) + tail_offs.view(1, 1, tail_width)
     tail_valid = (tail_pos <= pos_t.unsqueeze(-1)) & (pos_t.unsqueeze(-1) >= 0)
 
-    bt_flat = qsa_block_table.unsqueeze(1).expand(bsz, ql, max_blocks)
-    if (block_size % ratio) == 0 and total_groups > 0:
+    use_fp8_kv = d_scale_k is not None and d_scale_v is not None and kv_blks_bucket > 0
+    if use_fp8_kv:
         has_tail = (tail_start <= pos_t) & (pos_t >= 0)
         safe_tail_gid = torch.where(has_tail, vis_t, torch.zeros_like(vis_t)).unsqueeze(-1)
         all_gids = torch.cat([safe_gids, safe_tail_gid], dim=-1)
-        blk_col = torch.div(all_gids, gpb, rounding_mode="floor").clamp(0, max_blocks - 1).long()
-        phys_blk = bt_flat.gather(2, blk_col).to(torch.int32)
-        grp_slots = (
-            (phys_blk * gpb + torch.remainder(all_gids, gpb))
-            .reshape(-1)
-            .clamp(0, total_groups - 1)
-            .long()
-        )
-        kc_grp = key_cache[: total_groups * ratio].view(total_groups, ratio, num_kv_heads, dim)
-        vc_grp = value_cache[: total_groups * ratio].view(total_groups, ratio, num_kv_heads, dim)
-        k_sel = kc_grp.index_select(0, grp_slots).view(bt, cand_raw, num_kv_heads, dim)
-        v_sel = vc_grp.index_select(0, grp_slots).view(bt, cand_raw, num_kv_heads, dim)
+        g_per_b = kv_blks_bucket * gpb
+        b_offs = (torch.arange(bsz, device=device, dtype=torch.int32) * g_per_b).view(bsz, 1, 1)
+        grp_slots = (b_offs + all_gids.clamp(0, g_per_b - 1)).reshape(-1).long()
+        k_sel = key_cache.index_select(0, grp_slots).view(bt, cand_raw, num_kv_heads, dim)
+        v_sel = value_cache.index_select(0, grp_slots).view(bt, cand_raw, num_kv_heads, dim)
         cand_valid = torch.cat([sel_valid, tail_valid], dim=-1)
         cand_width = cand_raw
     else:
-        blk_col = torch.div(safe_gids, gpb, rounding_mode="floor").clamp(0, max_blocks - 1).long()
-        phys_blk = bt_flat.gather(2, blk_col).to(torch.int32)
-        in_blk_tok = torch.remainder(safe_gids, gpb) * ratio
-        sel_slots = (
-            (phys_blk * block_size + in_blk_tok).unsqueeze(-1) + r_offs.view(1, 1, 1, ratio)
-        ).reshape(bsz, ql, sel_tokens)
-        safe_tail_pos = torch.where(tail_valid, tail_pos, torch.zeros_like(tail_pos))
-        tail_blk_col = torch.div(safe_tail_pos, block_size, rounding_mode="floor").clamp(0, max_blocks - 1).long()
-        tail_phys_blk = bt_flat.gather(2, tail_blk_col).to(torch.int32)
-        tail_slots = tail_phys_blk * block_size + torch.remainder(safe_tail_pos, block_size)
-        cand_slots = torch.cat([sel_slots, tail_slots], dim=-1)
-        cand_valid = torch.cat([sel_valid, tail_valid], dim=-1)
-        cand_width = cand_raw
-        safe_slots = cand_slots.reshape(-1).clamp(0, total_slots - 1).long()
-        k_sel = key_cache.index_select(0, safe_slots).view(bt, cand_width, num_kv_heads, dim)
-        v_sel = value_cache.index_select(0, safe_slots).view(bt, cand_width, num_kv_heads, dim)
+        total_slots = key_cache.shape[0]
+        total_groups = total_slots // ratio
+        bt_flat = qsa_block_table.unsqueeze(1).expand(bsz, ql, max_blocks)
+        if (block_size % ratio) == 0 and total_groups > 0:
+            has_tail = (tail_start <= pos_t) & (pos_t >= 0)
+            safe_tail_gid = torch.where(has_tail, vis_t, torch.zeros_like(vis_t)).unsqueeze(-1)
+            all_gids = torch.cat([safe_gids, safe_tail_gid], dim=-1)
+            blk_col = torch.div(all_gids, gpb, rounding_mode="floor").clamp(0, max_blocks - 1).long()
+            phys_blk = bt_flat.gather(2, blk_col).to(torch.int32)
+            grp_slots = (
+                (phys_blk * gpb + torch.remainder(all_gids, gpb))
+                .reshape(-1)
+                .clamp(0, total_groups - 1)
+                .long()
+            )
+            kc_grp = key_cache[: total_groups * ratio].view(total_groups, ratio, num_kv_heads, dim)
+            vc_grp = value_cache[: total_groups * ratio].view(total_groups, ratio, num_kv_heads, dim)
+            k_sel = kc_grp.index_select(0, grp_slots).view(bt, cand_raw, num_kv_heads, dim)
+            v_sel = vc_grp.index_select(0, grp_slots).view(bt, cand_raw, num_kv_heads, dim)
+            cand_valid = torch.cat([sel_valid, tail_valid], dim=-1)
+            cand_width = cand_raw
+        else:
+            blk_col = torch.div(safe_gids, gpb, rounding_mode="floor").clamp(0, max_blocks - 1).long()
+            phys_blk = bt_flat.gather(2, blk_col).to(torch.int32)
+            in_blk_tok = torch.remainder(safe_gids, gpb) * ratio
+            sel_slots = (
+                (phys_blk * block_size + in_blk_tok).unsqueeze(-1) + r_offs.view(1, 1, 1, ratio)
+            ).reshape(bsz, ql, sel_tokens)
+            safe_tail_pos = torch.where(tail_valid, tail_pos, torch.zeros_like(tail_pos))
+            tail_blk_col = torch.div(safe_tail_pos, block_size, rounding_mode="floor").clamp(0, max_blocks - 1).long()
+            tail_phys_blk = bt_flat.gather(2, tail_blk_col).to(torch.int32)
+            tail_slots = tail_phys_blk * block_size + torch.remainder(safe_tail_pos, block_size)
+            cand_slots = torch.cat([sel_slots, tail_slots], dim=-1)
+            cand_valid = torch.cat([sel_valid, tail_valid], dim=-1)
+            cand_width = cand_raw
+            safe_slots = cand_slots.reshape(-1).clamp(0, total_slots - 1).long()
+            k_sel = key_cache.index_select(0, safe_slots).view(bt, cand_width, num_kv_heads, dim)
+            v_sel = value_cache.index_select(0, safe_slots).view(bt, cand_width, num_kv_heads, dim)
 
     any_valid = cand_valid.any(dim=-1, keepdim=True)
     first_col = torch.arange(cand_width, device=device).view(1, 1, cand_width) == 0
@@ -2716,7 +2978,20 @@ def _qsa_sparse_tile_static(
         torch.full((), -1e9, dtype=dtype, device=device),
     )
     q_bt = q_t.reshape(bt, n_heads, 1, dim)
-    if fsdpa_cls is not None and device.type == "hpu":
+    if use_fp8_kv and device.type == "hpu":
+        assert d_scale_k is not None and d_scale_v is not None
+        softmax_mode = os.environ.get("VLLM_QWEN4_FSDPA_MODE", "fast")
+        out_bt = _hpu_fp8_sdpa_apply(
+            q_bt,
+            k_sel.transpose(1, 2).contiguous(),
+            v_sel.transpose(1, 2).contiguous(),
+            d_scale_k,
+            d_scale_v,
+            attn_bias,
+            scaling,
+            softmax_mode,
+        )
+    elif fsdpa_cls is not None and device.type == "hpu":
         softmax_mode = os.environ.get("VLLM_QWEN4_FSDPA_MODE", "fast")
         out_bt = fsdpa_cls.apply(
             q_bt,
@@ -2743,33 +3018,44 @@ def _qsa_sparse_tile_static(
 
 
 def _get_compiled_qsa_sparse_tile_fn(
-    bsz: int, ql: int, max_blocks: int, is_repair: bool = False
+    bsz: int, ql: int, max_blocks_or_bkt: int, is_repair: bool = False, use_fp8: bool = False
 ) -> Any:
-    """Cache ONE compiled per-token sparse GQA tile per ``(B, ql, max_blocks, is_repair)`` across all layers."""
-    key = (bsz, ql, max_blocks, is_repair)
+    """Cache ONE compiled per-token sparse GQA tile per shape/mode across all layers."""
+    key = (bsz, ql, max_blocks_or_bkt, is_repair, use_fp8)
     fn = _COMPILED_QSA_SPARSE_TILE_BY_KEY.get(key)
     if fn is None:
-        fn = torch.compile(_qsa_sparse_tile_static, backend="hpu_backend", dynamic=False)
+        def _wrapped(*args: Any, **kwargs: Any):
+            return _qsa_sparse_tile_static(*args, **kwargs)
+
+        fn = torch.compile(_wrapped, backend="hpu_backend", dynamic=False)
         _COMPILED_QSA_SPARSE_TILE_BY_KEY[key] = fn
     return fn
 
 
-def _get_compiled_qsa_prefill_tpc_fns(bsz: int, seq_len: int, eff_chunk_blocks: int) -> tuple[Any, Any]:
+def _get_compiled_qsa_prefill_tpc_fns(
+    bsz: int, seq_len: int, eff_chunk_blocks: int, use_summed: bool = False
+) -> tuple[Any, Any]:
     """Share one compiled pair of TPC prefill top-k chunk functions per shape bucket across all QSA layers."""
-    key = (bsz, seq_len, eff_chunk_blocks)
+    key = (bsz, seq_len, eff_chunk_blocks, use_summed)
     pair = _COMPILED_QSA_PREFILL_TPC_BY_KEY.get(key)
     if pair is None:
-        first_fn = torch.compile(
-            HpuQSAIndexer._score_and_topk_chunk_tpc_first,
-            backend="hpu_backend",
-            dynamic=False,
+        if use_summed:
+            def _first(*args: Any, **kwargs: Any):
+                return HpuQSAIndexer._score_and_topk_chunk_tpc_summed_first(*args, **kwargs)
+
+            def _merge(*args: Any, **kwargs: Any):
+                return HpuQSAIndexer._score_and_topk_chunk_tpc_summed_merge(*args, **kwargs)
+        else:
+            def _first(*args: Any, **kwargs: Any):
+                return HpuQSAIndexer._score_and_topk_chunk_tpc_first(*args, **kwargs)
+
+            def _merge(*args: Any, **kwargs: Any):
+                return HpuQSAIndexer._score_and_topk_chunk_tpc_merge(*args, **kwargs)
+
+        pair = (
+            torch.compile(_first, backend="hpu_backend", dynamic=False),
+            torch.compile(_merge, backend="hpu_backend", dynamic=False),
         )
-        merge_fn = torch.compile(
-            HpuQSAIndexer._score_and_topk_chunk_tpc_merge,
-            backend="hpu_backend",
-            dynamic=False,
-        )
-        pair = (first_fn, merge_fn)
         _COMPILED_QSA_PREFILL_TPC_BY_KEY[key] = pair
     return pair
 
@@ -3268,6 +3554,88 @@ class HpuQSAIndexer(nn.Module):
         )
 
     @staticmethod
+    def _score_and_topk_chunk_tpc_summed_first(
+        q_flat: torch.Tensor,          # [B, L*4, D]
+        comp_3d: torch.Tensor,         # [num_blocks+1, gpb, D]
+        blk_slice: torch.Tensor,       # [B, n_blks] int32
+        visible_groups: torch.Tensor,  # [B, L] int32
+        g_start_t: torch.Tensor,       # [1] int32 on device
+        dummy_prev_s: torch.Tensor,    # [1, 1, 512] float32
+        dummy_prev_g: torch.Tensor,    # [1, 1, 512] int32
+        bit16_w: torch.Tensor,         # [1, 1, 1, 16] int32 (unused in first chunk)
+        seq_len: int,
+        n_heads: int,
+        gpb: int,
+        use_packed: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del bit16_w
+        bsz = q_flat.shape[0]
+        dim = q_flat.shape[-1]
+        n_grps = blk_slice.shape[1] * gpb
+        blk_ids = blk_slice.reshape(-1).clamp(0, comp_3d.shape[0] - 1).long()
+        k_blk = comp_3d.index_select(0, blk_ids)
+        if use_packed:
+            k_blk = qtpc.unpack_qsa_comp_cache(k_blk)
+        k_chunk = k_blk.view(bsz, n_grps, dim)
+        # Synapse SRAM-fuses bmm + relu + sum(dim=2) -> 4x smaller HBM traffic than raw logits!
+        summed = F.relu(
+            torch.bmm(q_flat, k_chunk.transpose(1, 2)).view(bsz, seq_len, n_heads, n_grps)
+        ).sum(dim=2)
+        rmax = summed.amax(dim=-1).clamp(min=0.0)
+        dummy_mask = summed.new_empty((1, 1, 8), dtype=torch.int32)
+        lo = torch.zeros((bsz, seq_len), dtype=torch.int32, device=summed.device)
+        hi = rmax.view(torch.int16).to(torch.int32).clamp(0, 0x7F80)
+        row_bounds = torch.stack([lo, hi], dim=-1)
+        return qtpc.qsa_prefill_topk_summed(
+            summed, visible_groups, g_start_t, dummy_prev_s, dummy_prev_g, dummy_mask, row_bounds, 0
+        )
+
+    @staticmethod
+    def _score_and_topk_chunk_tpc_summed_merge(
+        q_flat: torch.Tensor,          # [B, L*4, D]
+        comp_3d: torch.Tensor,         # [num_blocks+1, gpb, D]
+        blk_slice: torch.Tensor,       # [B, n_blks] int32
+        visible_groups: torch.Tensor,  # [B, L] int32
+        g_start_t: torch.Tensor,       # [1] int32 on device
+        prev_scores: torch.Tensor,     # [B, L, 512] float32
+        prev_gids: torch.Tensor,       # [B, L, 512] int32
+        bit16_w: torch.Tensor,         # [1, 1, 1, 16] int32
+        seq_len: int,
+        n_heads: int,
+        gpb: int,
+        use_packed: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz = q_flat.shape[0]
+        dim = q_flat.shape[-1]
+        n_grps = blk_slice.shape[1] * gpb
+        n_vec = n_grps // 128
+        n_words = (n_vec + 15) // 16
+        blk_ids = blk_slice.reshape(-1).clamp(0, comp_3d.shape[0] - 1).long()
+        k_blk = comp_3d.index_select(0, blk_ids)
+        if use_packed:
+            k_blk = qtpc.unpack_qsa_comp_cache(k_blk)
+        k_chunk = k_blk.view(bsz, n_grps, dim)
+        summed = F.relu(
+            torch.bmm(q_flat, k_chunk.transpose(1, 2)).view(bsz, seq_len, n_heads, n_grps)
+        ).sum(dim=2)
+        gmax = summed.view(bsz, seq_len, n_vec, 128).amax(dim=-1)
+        rmax = gmax.amax(dim=-1).clamp(min=0.0)
+        pmin_bf = prev_scores.amin(dim=-1).clamp(min=-1.0).to(torch.bfloat16)
+        pmax_bf = prev_scores.amax(dim=-1).clamp(min=0.0).to(torch.bfloat16)
+        hit = (gmax > pmin_bf.unsqueeze(-1)).to(torch.int32)
+        if n_words * 16 > n_vec:
+            hit = F.pad(hit, (0, n_words * 16 - n_vec), value=0)
+        vec_mask = (hit.view(bsz, seq_len, n_words, 16) * bit16_w).sum(dim=-1, dtype=torch.int32)
+        if n_words < 8:
+            vec_mask = F.pad(vec_mask, (0, 8 - n_words), value=0)
+        lo = pmin_bf.view(torch.int16).to(torch.int32)
+        hi = torch.maximum(pmax_bf, rmax).view(torch.int16).to(torch.int32).clamp(0, 0x7F80)
+        row_bounds = torch.stack([lo, hi], dim=-1)
+        return qtpc.qsa_prefill_topk_summed(
+            summed, visible_groups, g_start_t, prev_scores, prev_gids, vec_mask, row_bounds, 1
+        )
+
+    @staticmethod
     def _score_and_topk_chunk_tpc_first(
         q_flat: torch.Tensor,          # [B, L*4, D]
         comp_3d: torch.Tensor,         # [num_blocks+1, gpb, D]
@@ -3366,17 +3734,35 @@ class HpuQSAIndexer(nn.Module):
             and os.environ.get("VLLM_QWEN4_DISABLE_TPC_QSA", "0") != "1"
         )
         if use_tpc_prefill:
-            # Fixed chunk widths {64, 128, 256} blocks -> {2048, 4096, 8192} groups.
-            # At 262K ctx (2048 blocks), 256-block chunks take only 8 launches (~293 ms x10L).
-            if active_blocks <= 64:
-                eff_chunk_blocks = 64
-            elif active_blocks <= 128 or (bsz * seq_len) > 8192:
-                eff_chunk_blocks = 128
+            use_summed = os.environ.get("VLLM_QWEN4_QSA_SUMMED_TOPK", "1") != "0"
+            if use_summed:
+                # Fixed chunk widths {64, 128, 256, 512} blocks -> {2048, 4096, 8192, 16384} groups.
+                # SRAM-fused ReLU-sum halves HBM footprint vs raw 4-head logits, enabling 512-block
+                # chunks (4 launches @ 256K, 8 launches @ 512K) with exact per-vector hit pruning.
+                if active_blocks <= 64:
+                    eff_chunk_blocks = 64
+                elif active_blocks <= 128 or (bsz * seq_len) > 8192:
+                    eff_chunk_blocks = 128
+                elif active_blocks <= 256:
+                    eff_chunk_blocks = 256
+                else:
+                    eff_chunk_blocks = 512
             else:
-                eff_chunk_blocks = 256
+                # Legacy raw 4-head logits widths {64, 128, 256} blocks -> {2048, 4096, 8192} groups.
+                if active_blocks <= 64:
+                    eff_chunk_blocks = 64
+                elif active_blocks <= 128 or (bsz * seq_len) > 8192:
+                    eff_chunk_blocks = 128
+                else:
+                    eff_chunk_blocks = 256
 
             if self._allow_topk_compile:
-                first_fn, merge_fn = _get_compiled_qsa_prefill_tpc_fns(bsz, seq_len, eff_chunk_blocks)
+                first_fn, merge_fn = _get_compiled_qsa_prefill_tpc_fns(
+                    bsz, seq_len, eff_chunk_blocks, use_summed=use_summed
+                )
+            elif use_summed:
+                first_fn = self._score_and_topk_chunk_tpc_summed_first
+                merge_fn = self._score_and_topk_chunk_tpc_summed_merge
             else:
                 first_fn = self._score_and_topk_chunk_tpc_first
                 merge_fn = self._score_and_topk_chunk_tpc_merge
@@ -3384,6 +3770,11 @@ class HpuQSAIndexer(nn.Module):
             vis_i32 = visible_groups.to(torch.int32).contiguous()
             dummy_s = q_flat.new_empty((1, 1, 512), dtype=torch.float32)
             dummy_g = q_flat.new_empty((1, 1, 512), dtype=torch.int32)
+            bit16_w = (
+                (1 << torch.arange(16, dtype=torch.int32, device=device)).view(1, 1, 1, 16)
+                if use_summed
+                else None
+            )
             best_scores: torch.Tensor | None = None
             best_gids: torch.Tensor | None = None
             for chunk_idx, blk_start in enumerate(range(0, active_blocks, eff_chunk_blocks)):
@@ -3393,36 +3784,37 @@ class HpuQSAIndexer(nn.Module):
                     blk_slice = F.pad(blk_slice, (0, eff_chunk_blocks - blk_slice.shape[1]), value=0)
                 g_start_t = torch.tensor([blk_start * gpb], dtype=torch.int32, device=device)
                 if best_scores is None:
-                    best_scores, best_gids = first_fn(
-                        q_flat,
-                        comp_3d,
-                        blk_slice,
-                        vis_i32,
-                        g_start_t,
-                        dummy_s,
-                        dummy_g,
-                        seq_len,
-                        n_heads,
-                        gpb,
-                        self._use_packed_layout,
-                    )
+                    if use_summed:
+                        assert bit16_w is not None
+                        best_scores, best_gids = first_fn(
+                            q_flat, comp_3d, blk_slice, vis_i32, g_start_t,
+                            dummy_s, dummy_g, bit16_w,
+                            seq_len, n_heads, gpb, self._use_packed_layout,
+                        )
+                    else:
+                        best_scores, best_gids = first_fn(
+                            q_flat, comp_3d, blk_slice, vis_i32, g_start_t,
+                            dummy_s, dummy_g,
+                            seq_len, n_heads, gpb, self._use_packed_layout,
+                        )
                 else:
                     assert best_gids is not None
-                    best_scores, best_gids = merge_fn(
-                        q_flat,
-                        comp_3d,
-                        blk_slice,
-                        vis_i32,
-                        g_start_t,
-                        best_scores,
-                        best_gids,
-                        seq_len,
-                        n_heads,
-                        gpb,
-                        self._use_packed_layout,
-                    )
-                # Drain HPU pipeline every 8 chunks beyond 262K ctx to bound logits scratch < 2 GiB at 1M.
-                if active_blocks > 2048 and (chunk_idx & 7) == 7:
+                    if use_summed:
+                        assert bit16_w is not None
+                        best_scores, best_gids = merge_fn(
+                            q_flat, comp_3d, blk_slice, vis_i32, g_start_t,
+                            best_scores, best_gids, bit16_w,
+                            seq_len, n_heads, gpb, self._use_packed_layout,
+                        )
+                    else:
+                        best_scores, best_gids = merge_fn(
+                            q_flat, comp_3d, blk_slice, vis_i32, g_start_t,
+                            best_scores, best_gids,
+                            seq_len, n_heads, gpb, self._use_packed_layout,
+                        )
+                # Drain HPU pipeline every 8 chunks beyond 262K ctx (512K for 512-blk summed mode).
+                drain_thresh = 4096 if use_summed else 2048
+                if active_blocks > drain_thresh and (chunk_idx & 7) == 7:
                     torch.hpu.synchronize()
             assert best_gids is not None
             return best_gids
@@ -4036,8 +4428,9 @@ class HpuQwen4MoeQSAAttention(nn.Module):
             )
 
         use_compile = self._allow_tile_compile and device.type == "hpu"
+        use_fp8 = _qsa_prefill_fp8_enabled() and device.type == "hpu" and q.dtype == torch.bfloat16
         fn = (
-            _get_compiled_qsa_regime1_fn(bsz, seq_len, n_blks_bucket, q_tile)
+            _get_compiled_qsa_regime1_fn(bsz, seq_len, n_blks_bucket, q_tile, use_fp8=use_fp8)
             if use_compile
             else _qsa_regime1_sparse_fsdpa
         )
@@ -4056,6 +4449,7 @@ class HpuQwen4MoeQSAAttention(nn.Module):
             self.scaling,
             q_tile,
             self._fsdpa,
+            use_fp8,
         )
 
     @torch._dynamo.disable
@@ -4070,6 +4464,7 @@ class HpuQwen4MoeQSAAttention(nn.Module):
         qsa_block_table: torch.Tensor,
         block_size: int,
         max_vis_grp_cpu: torch.Tensor | None = None,
+        fp8_kv_bundle: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None = None,
     ) -> torch.Tensor | None:
         """Two-tier adaptive exact Tile-Union MME sparse GQA for QSA prefill (16K-1M ctx).
 
@@ -4102,19 +4497,21 @@ class HpuQwen4MoeQSAAttention(nn.Module):
             return None
 
         use_compile = self._allow_tile_compile and device.type == "hpu"
+        use_fp8_kv = fp8_kv_bundle is not None and device.type == "hpu" and q.dtype == torch.bfloat16
         raw_tq_env = os.environ.get("VLLM_QWEN4_QSA_DEDUP_TQ", "auto").strip().lower()
         if raw_tq_env not in ("", "auto", "0"):
             cand_tqs = [int(raw_tq_env)]
         elif active_blks <= 512:
             cand_tqs = [32, 16]
         else:
-            cand_tqs = [16]
+            cand_tqs = [16, 8]
 
         chosen_tq = 0
         u_cap = 0
         s_val = s_idx = valid_s = uid_s = None
         n_uniq_list: list[int] = []
         best_ovf_cnt = 0
+        repair_base_ms = 31.5 if use_fp8_kv else 51.0
 
         for cand_tq in cand_tqs:
             if cand_tq < 8 or seq_len < cand_tq or (seq_len % cand_tq) != 0:
@@ -4136,7 +4533,38 @@ class HpuQwen4MoeQSAAttention(nn.Module):
             if not nu_list_c:
                 continue
 
-            if cand_tq >= 32:
+            if use_fp8_kv:
+                if cand_tq >= 32:
+                    cap_costs = (
+                        (1024, 7.5),
+                        (1536, 9.0),
+                        (2048, 10.5),
+                        (3072, 14.5),
+                        (4096, 18.5),
+                        (5120, 24.0),
+                    )
+                    max_est_ms = 22.0 if len(cand_tqs) > 1 else 28.0
+                    max_ovf_num, max_ovf_den = 1, 4
+                elif cand_tq >= 16:
+                    cap_costs = (
+                        (1536, 9.1),
+                        (2048, 11.1),
+                        (2560, 15.0),
+                        (3072, 19.6),
+                        (3584, 23.0),
+                        (4096, 26.5),
+                    )
+                    max_est_ms = 27.5
+                    max_ovf_num, max_ovf_den = 1, 3
+                else:
+                    cap_costs = (
+                        (1536, 15.5),
+                        (2048, 19.5),
+                        (2560, 24.5),
+                    )
+                    max_est_ms = 27.5
+                    max_ovf_num, max_ovf_den = 1, 3
+            elif cand_tq >= 32:
                 cap_costs = (
                     (1024, 15.2),
                     (1536, 18.4),
@@ -4147,7 +4575,7 @@ class HpuQwen4MoeQSAAttention(nn.Module):
                 )
                 max_est_ms = 36.5 if len(cand_tqs) > 1 else 46.5
                 max_ovf_num, max_ovf_den = 1, 4
-            else:
+            elif cand_tq >= 16:
                 cap_costs = (
                     (1536, 18.0),
                     (2048, 26.0),
@@ -4158,13 +4586,21 @@ class HpuQwen4MoeQSAAttention(nn.Module):
                 )
                 max_est_ms = 47.5
                 max_ovf_num, max_ovf_den = 1, 3
+            else:
+                cap_costs = (
+                    (1536, 28.0),
+                    (2048, 36.0),
+                    (2560, 44.0),
+                )
+                max_est_ms = 47.5
+                max_ovf_num, max_ovf_den = 1, 3
 
             best_cap_c = cap_costs[-1][0]
             best_est_c = 1e9
             best_ovf_c = n_tiles_c
             for cand_cap, base_ms in cap_costs:
                 ovf_cnt = sum(1 for c in nu_list_c if c > cand_cap)
-                est_ms = base_ms + 51.0 * (ovf_cnt / n_tiles_c) + (1.6 if ovf_cnt > 0 else 0.0)
+                est_ms = base_ms + repair_base_ms * (ovf_cnt / n_tiles_c) + (1.6 if ovf_cnt > 0 else 0.0)
                 if est_ms < best_est_c:
                     best_est_c = est_ms
                     best_cap_c = cand_cap
@@ -4199,19 +4635,32 @@ class HpuQwen4MoeQSAAttention(nn.Module):
         )
         u_gids, u_mask = scatter_fn(s_val, s_idx, valid_s, uid_s, t_q, k_all, u_cap)
 
-        # Resolve physical KV group slots outside compiled scatter (zero recompiles across ctx widths!).
+        # Resolve KV group slots outside compiled scatter (zero recompiles across ctx widths!).
         u_g_safe = torch.where(u_gids < _QSA_DEDUP_SENTINEL, u_gids, torch.zeros_like(u_gids))
-        bt_t = qsa_block_table.unsqueeze(1).expand(bsz, tiles_per_b, max_blocks).reshape(n_tiles, max_blocks)
-        blk_col = torch.div(u_g_safe, gpb, rounding_mode="floor").clamp(0, max_blocks - 1).long()
-        phys_blk = bt_t.gather(1, blk_col).to(torch.int32)
-        u_slots = (phys_blk * gpb + torch.remainder(u_g_safe, gpb)).clamp(0, total_groups - 1)
-
-        kc_grp = key_cache[: total_groups * ratio].view(total_groups, ratio, self.num_kv_heads, dim)
-        vc_grp = value_cache[: total_groups * ratio].view(total_groups, ratio, self.num_kv_heads, dim)
+        if use_fp8_kv:
+            assert fp8_kv_bundle is not None
+            kc_grp, vc_grp, d_scale_k, d_scale_v, kv_blks_bucket = fp8_kv_bundle
+            g_per_b = kv_blks_bucket * gpb
+            active_grps_cap = max(1, active_blks * gpb)
+            b_tile_offs = (
+                torch.arange(bsz, device=device, dtype=torch.int32) * g_per_b
+            ).unsqueeze(1).expand(bsz, tiles_per_b).reshape(n_tiles, 1)
+            u_slots = b_tile_offs + u_g_safe.clamp(0, active_grps_cap - 1)
+        else:
+            bt_t = qsa_block_table.unsqueeze(1).expand(bsz, tiles_per_b, max_blocks).reshape(n_tiles, max_blocks)
+            blk_col = torch.div(u_g_safe, gpb, rounding_mode="floor").clamp(0, max_blocks - 1).long()
+            phys_blk = bt_t.gather(1, blk_col).to(torch.int32)
+            u_slots = (phys_blk * gpb + torch.remainder(u_g_safe, gpb)).clamp(0, total_groups - 1)
+            kc_grp = key_cache[: total_groups * ratio].view(total_groups, ratio, self.num_kv_heads, dim)
+            vc_grp = value_cache[: total_groups * ratio].view(total_groups, ratio, self.num_kv_heads, dim)
+            d_scale_k = d_scale_v = None
+            kv_blks_bucket = 0
         q_tiled = q.reshape(n_tiles, t_q, n_heads, dim)
 
         # Macro-batch tiles to bound KV + bias scratch while saturating MME.
-        if t_q <= 16:
+        if t_q <= 8:
+            macro_m = min(n_tiles, 128 if u_cap <= 2048 else 64)
+        elif t_q <= 16:
             macro_m = min(n_tiles, 64 if u_cap <= 2560 else 32)
         elif u_cap <= 1536:
             macro_m = min(n_tiles, 64)
@@ -4221,7 +4670,9 @@ class HpuQwen4MoeQSAAttention(nn.Module):
             macro_m = min(n_tiles, 16)
         raw_macro_fn = _qsa_tile_union_fsdpa_macro
         attn_fn = (
-            _get_compiled_qsa_fsdpa_fn(t_q, u_cap, macro_m)
+            _get_compiled_qsa_fsdpa_fn(
+                t_q, u_cap, macro_m, use_fp8=use_fp8_kv, kv_bucket_blks=bsz * kv_blks_bucket
+            )
             if use_compile
             else _qsa_tile_union_fsdpa_macro
         )
@@ -4243,6 +4694,8 @@ class HpuQwen4MoeQSAAttention(nn.Module):
                     dim,
                     self.scaling,
                     self._fsdpa,
+                    d_scale_k,
+                    d_scale_v,
                 )
             )
         out_tiled = torch.cat(out_chunks, dim=0) if len(out_chunks) > 1 else out_chunks[0]
@@ -4255,8 +4708,11 @@ class HpuQwen4MoeQSAAttention(nn.Module):
             r_offs = torch.arange(ratio, device=device, dtype=torch.int32)
             tail_offs = torch.arange(ratio, device=device, dtype=torch.int32)
             rep_q_tile = 256
+            rep_key_blks = kv_blks_bucket if use_fp8_kv else max_blocks
             rep_fn = (
-                _get_compiled_qsa_sparse_tile_fn(1, rep_q_tile, max_blocks, is_repair=True)
+                _get_compiled_qsa_sparse_tile_fn(
+                    1, rep_q_tile, rep_key_blks, is_repair=True, use_fp8=use_fp8_kv
+                )
                 if use_compile
                 else _qsa_sparse_tile_static
             )
@@ -4275,6 +4731,13 @@ class HpuQwen4MoeQSAAttention(nn.Module):
                 v_o = vis_all_t.index_select(0, idx_t).reshape(1, n_toks)
                 p_o = pos_all_t.index_select(0, idx_t).reshape(1, n_toks)
                 bt_b = qsa_block_table[b_i : b_i + 1].contiguous()
+                if use_fp8_kv:
+                    g_per_b = kv_blks_bucket * gpb
+                    kc_rep = kc_grp[b_i * g_per_b : (b_i + 1) * g_per_b]
+                    vc_rep = vc_grp[b_i * g_per_b : (b_i + 1) * g_per_b]
+                else:
+                    kc_rep = key_cache
+                    vc_rep = value_cache
                 pad_n = (rep_q_tile - (n_toks % rep_q_tile)) % rep_q_tile
                 if pad_n > 0:
                     q_o = F.pad(q_o, (0, 0, 0, 0, 0, pad_n))
@@ -4296,8 +4759,8 @@ class HpuQwen4MoeQSAAttention(nn.Module):
                             g_chunks[ci],
                             v_chunks[ci],
                             p_chunks[ci],
-                            key_cache,
-                            value_cache,
+                            kc_rep,
+                            vc_rep,
                             bt_b,
                             block_size,
                             ratio,
@@ -4306,6 +4769,9 @@ class HpuQwen4MoeQSAAttention(nn.Module):
                             self._fsdpa,
                             r_offs,
                             tail_offs,
+                            d_scale_k,
+                            d_scale_v,
+                            kv_blks_bucket,
                         )
                     )
                 rep_full = torch.cat(rep_parts, dim=1) if len(rep_parts) > 1 else rep_parts[0]
@@ -4344,6 +4810,27 @@ class HpuQwen4MoeQSAAttention(nn.Module):
             )
             if r1_out is not None:
                 return r1_out
+        ratio = self.indexer.compress_ratio
+        max_blocks = qsa_block_table.shape[1]
+        fp8_kv_bundle = None
+        if _qsa_prefill_fp8_enabled() and device.type == "hpu" and q.dtype == torch.bfloat16 and seq_len >= 64:
+            gpb = block_size // ratio
+            if max_vis_grp_cpu is not None and max_vis_grp_cpu.device.type == "cpu":
+                active_blks = min(max_blocks, max(1, (int(max_vis_grp_cpu.item()) + gpb - 1) // gpb))
+            else:
+                active_blks = max_blocks
+            fp8_kv_bundle = _quant_active_kv_to_fp8_bucket(
+                key_cache=key_cache,
+                value_cache=value_cache,
+                qsa_block_table=qsa_block_table,
+                active_blks=active_blks,
+                block_size=block_size,
+                ratio=ratio,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=q.shape[-1],
+                allow_compile=bool(getattr(self, "_allow_tile_compile", True)),
+            )
+
         if (
             os.environ.get("VLLM_QWEN4_DISABLE_QSA_DEDUP", "0") != "1"
             and seq_len >= 16
@@ -4358,18 +4845,27 @@ class HpuQwen4MoeQSAAttention(nn.Module):
                 qsa_block_table=qsa_block_table,
                 block_size=block_size,
                 max_vis_grp_cpu=max_vis_grp_cpu,
+                fp8_kv_bundle=fp8_kv_bundle,
             )
             if dedup_out is not None:
                 return dedup_out
 
-        ratio = self.indexer.compress_ratio
         r_offs = torch.arange(ratio, device=device, dtype=torch.int32)
         tail_offs = torch.arange(ratio, device=device, dtype=torch.int32)
         q_tile = min(seq_len, 256 if bsz == 1 else 64)
-        max_blocks = qsa_block_table.shape[1]
+        use_fp8_fb = fp8_kv_bundle is not None
+        if use_fp8_fb:
+            assert fp8_kv_bundle is not None
+            kc_fb, vc_fb, d_scale_k, d_scale_v, kv_blks_bucket = fp8_kv_bundle
+            fb_key_blks = kv_blks_bucket
+        else:
+            kc_fb, vc_fb = key_cache, value_cache
+            d_scale_k = d_scale_v = None
+            kv_blks_bucket = 0
+            fb_key_blks = max_blocks
 
         compiled_tile_fn = (
-            _get_compiled_qsa_sparse_tile_fn(bsz, q_tile, max_blocks)
+            _get_compiled_qsa_sparse_tile_fn(bsz, q_tile, fb_key_blks, use_fp8=use_fp8_fb)
             if (self._allow_tile_compile and device.type == "hpu" and seq_len > q_tile)
             else None
         )
@@ -4385,8 +4881,8 @@ class HpuQwen4MoeQSAAttention(nn.Module):
                     selected_gids[:, q_start:q_end],
                     visible_groups[:, q_start:q_end],
                     logical_pos[:, q_start:q_end],
-                    key_cache,
-                    value_cache,
+                    kc_fb,
+                    vc_fb,
                     qsa_block_table,
                     block_size,
                     ratio,
@@ -4395,6 +4891,9 @@ class HpuQwen4MoeQSAAttention(nn.Module):
                     self._fsdpa,
                     r_offs,
                     tail_offs,
+                    d_scale_k,
+                    d_scale_v,
+                    kv_blks_bucket,
                 )
             )
         return torch.cat(out_chunks, dim=1) if len(out_chunks) > 1 else out_chunks[0]

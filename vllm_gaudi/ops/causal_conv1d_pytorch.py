@@ -283,53 +283,86 @@ def hpu_causal_conv1d_fn(
             keep_initial_state = keep_initial_state & (read_idx_prefill.reshape(-1) != 0)
 
     # Batched path — HPU bucketed prefill pads all sequences to the same
-    # length, so we can reshape to (B, dim, L) and process all sequences in
-    # one shot without any device-to-host syncs.
+    # length, so we can process all sequences in one shot without device-to-host syncs.
+    act_applied = False
     if padded_batch > 0 and cu_seqlen % padded_batch == 0:
         seq_len_each = cu_seqlen // padded_batch
-
-        # (dim, B*L) -> (dim, B, L) -> (B, dim, L)
-        x_batch = x_work.reshape(dim, padded_batch, seq_len_each).permute(1, 0, 2)
-
-        # Gather init states for all sequences at once: (B, state_len, dim) -> (B, dim, state_len)
-        if has_initial_state is not None:
-            raw_states = conv_states.index_select(0, safe_read_idx_prefill)[:, -state_len:, :].transpose(-1, -2)
-            assert keep_initial_state is not None
-            # Select instead of multiply to discard unused NaN/Inf state.
-            init_states = torch.where(keep_initial_state.reshape(-1, 1, 1), raw_states, torch.zeros_like(raw_states))
-        else:
-            init_states = torch.zeros(padded_batch, dim, state_len, device=x_work.device, dtype=work_dtype)
-
-        # Prepend state and convolve: (B, dim, state_len + L)
-        seq_input = torch.cat([init_states, x_batch], dim=2)
-
-        # Gather new states from the ACTUAL end of each sequence, not
-        # the padded end.  Without this, sequences shorter than
-        # seq_len_each get their conv_state overwritten with zeros
-        # (from the padding region), corrupting subsequent decode steps.
         actual_qlens = (qsl[1:padded_batch + 1] - qsl[:padded_batch]).clamp(min=0)
         col_offsets = torch.arange(state_len, device=x_work.device, dtype=torch.int64)
-        col_indices = actual_qlens.unsqueeze(-1).to(torch.int64) + col_offsets.unsqueeze(0)
-        col_indices = col_indices.unsqueeze(1).expand(-1, dim, -1)
-        new_states = torch.gather(seq_input, 2, col_indices)  # [B, dim, state_len]
 
-        # Batched manual depthwise conv1d — loop over kernel width
-        # (statically unrolled by torch.compile since width is a Python int)
-        seq_out_batch = torch.zeros(padded_batch, dim, seq_len_each, device=x_work.device, dtype=work_dtype)
-        for k in range(width):
-            seq_out_batch = seq_out_batch + seq_input[:, :, k:k + seq_len_each] * weight_work[:, k:k + 1].unsqueeze(0)
-        if bias_work is not None:
-            seq_out_batch = seq_out_batch + bias_work.unsqueeze(0).unsqueeze(-1)
+        if width > 0 and state_len > 0 and x_work.stride(0) == 1:
+            # Fast channel-last (row-major [B, L, dim]) path when input came from
+            # [B*L, dim].transpose(0, 1). Eliminates 2x full-tensor transposes and lets
+            # Synapse SRAM-fuse the depthwise taps with SiLU (~3.3x faster on Gaudi2).
+            x_rm = x_work.transpose(0, 1).reshape(padded_batch, seq_len_each, dim)
+            if has_initial_state is not None:
+                raw_states_rm = conv_states.index_select(0, safe_read_idx_prefill)[:, -state_len:, :]
+                assert keep_initial_state is not None
+                init_states_rm = torch.where(
+                    keep_initial_state.reshape(-1, 1, 1),
+                    raw_states_rm,
+                    torch.zeros_like(raw_states_rm),
+                )
+            else:
+                init_states_rm = torch.zeros(
+                    padded_batch, state_len, dim, device=x_work.device, dtype=work_dtype
+                )
 
-        # (B, dim, L) -> (dim, B, L) -> (dim, B*L)
-        seq_out = seq_out_batch.permute(1, 0, 2).reshape(dim, cu_seqlen)
+            seq_input_rm = torch.cat([init_states_rm, x_rm], dim=1)  # [B, state_len + L, dim]
+            row_indices = (
+                actual_qlens.clamp(max=seq_len_each).unsqueeze(-1).to(torch.int64)
+                + col_offsets.unsqueeze(0)
+            ).unsqueeze(-1).expand(-1, -1, dim)
+            new_states_t = torch.gather(seq_input_rm, 1, row_indices)  # [B, state_len, dim]
+
+            w_t = weight_work.transpose(0, 1)  # [width, dim]
+            seq_out_rm = seq_input_rm[:, 0:seq_len_each, :] * w_t[0].view(1, 1, dim)
+            for k in range(1, width):
+                seq_out_rm = seq_out_rm + seq_input_rm[:, k:k + seq_len_each, :] * w_t[k].view(1, 1, dim)
+            if bias_work is not None:
+                seq_out_rm = seq_out_rm + bias_work.view(1, 1, dim)
+
+            seq_out_rm = _apply_activation(seq_out_rm, activation)
+            act_applied = True
+            # Return [dim, B*L] view whose caller .transpose(0, 1) cancels to zero-copy row-major!
+            seq_out = seq_out_rm.reshape(cu_seqlen, dim).transpose(0, 1)
+        else:
+            # (dim, B*L) -> (dim, B, L) -> (B, dim, L)
+            x_batch = x_work.reshape(dim, padded_batch, seq_len_each).permute(1, 0, 2)
+
+            # Gather init states for all sequences at once: (B, state_len, dim) -> (B, dim, state_len)
+            if has_initial_state is not None:
+                raw_states = conv_states.index_select(0, safe_read_idx_prefill)[:, -state_len:, :].transpose(-1, -2)
+                assert keep_initial_state is not None
+                # Select instead of multiply to discard unused NaN/Inf state.
+                init_states = torch.where(keep_initial_state.reshape(-1, 1, 1), raw_states, torch.zeros_like(raw_states))
+            else:
+                init_states = torch.zeros(padded_batch, dim, state_len, device=x_work.device, dtype=work_dtype)
+
+            # Prepend state and convolve: (B, dim, state_len + L)
+            seq_input = torch.cat([init_states, x_batch], dim=2)
+
+            col_indices = actual_qlens.unsqueeze(-1).to(torch.int64) + col_offsets.unsqueeze(0)
+            col_indices = col_indices.unsqueeze(1).expand(-1, dim, -1)
+            new_states = torch.gather(seq_input, 2, col_indices)  # [B, dim, state_len]
+
+            # Batched manual depthwise conv1d — loop over kernel width
+            # (statically unrolled by torch.compile since width is a Python int)
+            seq_out_batch = torch.zeros(padded_batch, dim, seq_len_each, device=x_work.device, dtype=work_dtype)
+            for k in range(width):
+                seq_out_batch = seq_out_batch + seq_input[:, :, k:k + seq_len_each] * weight_work[:, k:k + 1].unsqueeze(0)
+            if bias_work is not None:
+                seq_out_batch = seq_out_batch + bias_work.unsqueeze(0).unsqueeze(-1)
+
+            # (B, dim, L) -> (dim, B, L) -> (dim, B*L)
+            seq_out = seq_out_batch.permute(1, 0, 2).reshape(dim, cu_seqlen)
+            new_states_t = new_states.transpose(-1, -2)  # [B, state_len, dim]
 
         # Write back conv states.  Only update sequences with real
         # tokens (actual_qlen > 0) to preserve existing state for
         # padding slots.  Garbage slot absorbs padding writes harmlessly.
         with torch.no_grad():
             update_mask = (actual_qlens > 0).view(-1, 1, 1)
-            new_states_t = new_states.transpose(-1, -2)  # [B, state_len, dim]
             existing_states = conv_states.index_select(0, safe_cache_idx_prefill)[:, -state_len:, :]
             conv_states[safe_cache_idx_prefill, -state_len:, :] = torch.where(update_mask, new_states_t,
                                                                               existing_states)
@@ -373,7 +406,8 @@ def hpu_causal_conv1d_fn(
             with torch.no_grad():
                 conv_states[cache_idx_b, -state_len:, :] = new_state_b.unsqueeze(0).transpose(-1, -2)
 
-    seq_out = _apply_activation(seq_out, activation)
+    if not act_applied:
+        seq_out = _apply_activation(seq_out, activation)
 
     return seq_out.squeeze(0).to(original_dtype)
 

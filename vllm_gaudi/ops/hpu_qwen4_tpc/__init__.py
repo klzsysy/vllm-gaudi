@@ -256,6 +256,16 @@ if available:
     ):
         return e_out.new_empty((orig_slot.shape[0], e_out.shape[1]), dtype=torch.bfloat16)
 
+    @torch.library.register_fake("custom_op::vllm_qwen4_qsa_prefill_topk_summed")
+    def _fake_qsa_prefill_topk_summed(
+        summed, vis_groups, g_start_t, prev_scores, prev_gids, vec_mask, row_bounds, has_prev
+    ):
+        bsz, seq_len = summed.shape[0], summed.shape[1]
+        return (
+            summed.new_empty((bsz, seq_len, 512), dtype=torch.float32),
+            summed.new_empty((bsz, seq_len, 512), dtype=torch.int32),
+        )
+
 
 def gdn_conv_silu(
     x: torch.Tensor,
@@ -563,4 +573,19 @@ def moe_unpermute_reduce(
         w2_fp8,
         w2_scale,
         float(fp8_max),
+    )
+
+
+def qsa_prefill_topk_summed(
+    summed: torch.Tensor,
+    vis_groups: torch.Tensor,
+    g_start_t: torch.Tensor,
+    prev_scores: torch.Tensor,
+    prev_gids: torch.Tensor,
+    vec_mask: torch.Tensor,
+    row_bounds: torch.Tensor,
+    has_prev: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops.custom_op.vllm_qwen4_qsa_prefill_topk_summed(
+        summed, vis_groups, g_start_t, prev_scores, prev_gids, vec_mask, row_bounds, int(has_prev)
     )

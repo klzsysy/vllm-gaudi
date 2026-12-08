@@ -587,7 +587,23 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         z_shape_og = z.shape
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
         z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
+        norm_act = getattr(self.norm, "activation", "swish")
+        if (
+            core_attn_out.device.type == "hpu"
+            and core_attn_out.dtype == torch.bfloat16
+            and core_attn_out.shape[0] >= 4096
+            and getattr(self.norm, "norm_before_gate", False)
+            and getattr(self.norm, "group_size", None) is None
+            and getattr(self.norm, "bias", None) is None
+            and norm_act in ("swish", "silu", "sigmoid")
+            and os.environ.get("VLLM_QWEN4_FAST_GDN_NORM", "1") != "0"
+        ):
+            nw = self.norm.weight.to(core_attn_out.dtype)
+            yn = torch.ops.hpu.rms_norm_fast(core_attn_out, nw, float(self.norm.eps))[0]
+            gate = torch.sigmoid(z) if norm_act == "sigmoid" else torch.nn.functional.silu(z)
+            core_attn_out = yn * gate
+        else:
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.flatten(-2)
 

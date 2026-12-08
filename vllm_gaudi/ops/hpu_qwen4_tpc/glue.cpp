@@ -29,6 +29,7 @@ extern "C" const unsigned char vllm_ple_dilated_conv_silu_start[], vllm_ple_dila
 extern "C" const unsigned char vllm_qsa_prefill_score_topk_start[], vllm_qsa_prefill_score_topk_end[];
 extern "C" const unsigned char vllm_moe_bin_pack_start[], vllm_moe_bin_pack_end[];
 extern "C" const unsigned char vllm_moe_unpermute_reduce_start[], vllm_moe_unpermute_reduce_end[];
+extern "C" const unsigned char vllm_qsa_prefill_topk_summed_start[], vllm_qsa_prefill_topk_summed_end[];
 
 static const char* const kGuids[] = {
     "vllm_qwen4_gdn_conv_bf16",
@@ -50,6 +51,7 @@ static const char* const kGuids[] = {
     "vllm_qwen4_qsa_prefill_topk_bf16",
     "vllm_qwen4_moe_bin_pack_i32",
     "vllm_qwen4_moe_unpermute_reduce_bf16",
+    "vllm_qwen4_qsa_prefill_topk_summed_bf16",
 };
 static constexpr uint32_t kNumGuids = sizeof(kGuids) / sizeof(kGuids[0]);
 
@@ -139,6 +141,7 @@ static uint64_t custom_kernels_version_hash() {
         {vllm_qsa_prefill_score_topk_start, vllm_qsa_prefill_score_topk_end},
         {vllm_moe_bin_pack_start, vllm_moe_bin_pack_end},
         {vllm_moe_unpermute_reduce_start, vllm_moe_unpermute_reduce_end},
+        {vllm_qsa_prefill_topk_summed_start, vllm_qsa_prefill_topk_summed_end},
     };
     uint64_t h = 14695981039346656037ULL;
     for (const auto& sp : spans) {
@@ -518,6 +521,21 @@ extern "C" GlueCodeReturn GetShapeInference(DeviceId device, const ShapeInferenc
         o0.dataType = DATA_BF16;
         o0.maxSizes[0] = o0.minSizes[0] = eg.maxSizes[0];
         o0.maxSizes[1] = o0.minSizes[1] = sg.maxSizes[1];
+        return GLUE_SUCCESS;
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_qsa_prefill_topk_summed_bf16")) {
+        const auto& sg = p->inputTensors[0]->geometry; // [n_grps, L, B]
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 3;
+        o0.dataType = DATA_F32;
+        o0.maxSizes[0] = o0.minSizes[0] = 512;
+        o0.maxSizes[1] = o0.minSizes[1] = sg.maxSizes[1];
+        o0.maxSizes[2] = o0.minSizes[2] = sg.maxSizes[2];
+        auto& o1 = out->outputTensors[1]->geometry;
+        o1 = o0;
+        o1.dataType = DATA_I32;
         return GLUE_SUCCESS;
     }
 
@@ -979,6 +997,30 @@ extern "C" GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKern
         std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
         out->kernel.paramsNr = 8;
         return copy_elf(out, vllm_moe_unpermute_reduce_start, vllm_moe_unpermute_reduce_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_qsa_prefill_topk_summed_bf16")) {
+        if (p->inputTensorNr != 7 || p->outputTensorNr != 2) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const VllmQsaPrefillTopkParams*>(p->nodeParams.nodeParams);
+        const auto& sg = p->inputTensors[0].geometry;  // [n_grps, L, B]
+        const auto& mg = p->inputTensors[5].geometry;  // [8, L, B] (or [8, 1, 1] dummy)
+        const auto& bg = p->inputTensors[6].geometry;  // [2, L, B]
+        const int n_grps = int(sg.maxSizes[0]);
+        const int seq_len = int(sg.maxSizes[1]);
+        const int bsz = int(sg.maxSizes[2]);
+        if (sg.dims != 3 || n_grps < 512 || n_grps > 16384 || (n_grps % 128) != 0 ||
+            seq_len < 1 || bsz < 1 || int(mg.maxSizes[0]) != 8 || int(bg.maxSizes[0]) != 2)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {
+            uint32_t(bsz), uint32_t(seq_len), uint32_t(n_grps), uint32_t(prm->has_prev),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = static_cast<uint64_t>(bsz * seq_len);
+        out->preferredSplitDim = 0;
+        set_all_required(out, 7, 2);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 4;
+        return copy_elf(out, vllm_qsa_prefill_topk_summed_start, vllm_qsa_prefill_topk_summed_end);
     }
 
     return GLUE_NODE_NOT_FOUND;

@@ -1640,6 +1640,7 @@ def test_qsa_sparse_gqa_tile_union_long_ctx_tq16_parity(device_str: str, monkeyp
     # Tile 2: extreme disjoint random (>4096 unique -> exercises exact per-tile overflow repair!)
     gids[0, 32:48] = torch.randint(0, 19500, (16, 512), dtype=torch.int32, device=device)
 
+    monkeypatch.setenv("VLLM_QWEN4_PREFILL_FP8_QSA", "0")
     monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_DEDUP", "1")
     ref_out = attn._sparse_gqa_prefill_loop(
         q, gids, vis, pos, kc, vc, bt, 128, max_vis_grp_cpu=max_vis_cpu
@@ -1663,6 +1664,23 @@ def test_qsa_sparse_gqa_tile_union_long_ctx_tq16_parity(device_str: str, monkeyp
         ).item()
         > 0.9999
     )
+    if device_str == "hpu":
+        monkeypatch.setenv("VLLM_QWEN4_PREFILL_FP8_QSA", "1")
+        dedup_fp8 = attn._sparse_gqa_prefill_tile_union(
+            q, gids, vis, pos, kc, vc, bt, 128, max_vis_grp_cpu=max_vis_cpu
+        )
+        assert dedup_fp8 is not None
+        torch.hpu.synchronize()
+        assert torch.isfinite(dedup_fp8.cpu().float()).all()
+        assert (dedup_fp8[valid].cpu().float() - ref_out[valid].cpu().float()).abs().max().item() < 1.5e-2
+        assert (
+            F.cosine_similarity(
+                dedup_fp8[valid].cpu().float().flatten(),
+                ref_out[valid].cpu().float().flatten(),
+                dim=0,
+            ).item()
+            > 0.998
+        )
 
 
 def test_hpu_fp8_experts_batched_prefill_and_dual_precision_qkv_parity(monkeypatch):

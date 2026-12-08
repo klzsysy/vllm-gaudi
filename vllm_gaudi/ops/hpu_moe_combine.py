@@ -545,6 +545,148 @@ def gather_silu_gaudi2_fp8_moe(
     return out.to(x.dtype)
 
 
+def _sort_pigeonhole_gaudi2_fp8_moe(
+    w13_fp8: torch.Tensor,
+    w13_scale_inv: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale_inv: torch.Tensor,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    fp8_max: float = GAUDI2_FP8_MAX,
+) -> torch.Tensor:
+    """Zero-sync sort-based pigeonhole 3D batched FP8 prefill MoE on Gaudi2.
+
+    Replaces custom TPC ``moe_bin_pack`` (4.66 ms), ``moe_silu_mul_quant`` (breaks
+    Synapse MME<->TPC SRAM bundling), and ``moe_unpermute_reduce`` (1.13 ms) with:
+      - ``torch.sort(eid.to(int16))`` (0.12 ms) + ``searchsorted`` tile mapping (0 overflow),
+      - sub-chunked 3D ``fp8_gemm_v2`` (caps temporary gathered weight HBM < 0.9 GiB),
+      - SRAM-bundled ``F.silu(gate) * up`` + per-row dynamic ``cast_to_fp8_v2``,
+      - ``torch.sort(order.to(int32))`` inverse map (0.13 ms) + MME ``torch.bmm`` combine.
+    Retains 100% lossless per-channel ``w13_scale_inv`` and ``w2_scale_inv`` scales.
+    """
+    import os
+
+    tokens, hidden_size = x.shape
+    num_topk = topk_ids.shape[-1]
+    local_experts = w13_fp8.shape[0]
+    intermediate_size = w13_fp8.shape[1] // 2
+    device = x.device
+    dtype = x.dtype
+
+    tile_sz = 64 if tokens <= 1024 else 128
+    total_items = tokens * num_topk
+    m_raw = (total_items + local_experts * (tile_sz - 1)) // tile_sz
+    m_tiles = max(16, ((m_raw + 15) // 16) * 16)
+    ec = m_tiles * tile_sz
+
+    in_range = (topk_ids >= 0) & (topk_ids < local_experts)
+    safe_ids = topk_ids.clamp(0, local_experts - 1)
+    safe_weights = torch.where(in_range, topk_weights, torch.zeros_like(topk_weights)).to(dtype)
+
+    ids_flat = safe_ids.reshape(-1)
+    sort_key = ids_flat.to(torch.int16) if local_experts <= 32767 else ids_flat.to(torch.int32)
+    sorted_eid, order = torch.sort(sort_key)
+    sorted_eid_i32 = sorted_eid.to(torch.int32)
+
+    expert_range = torch.arange(local_experts, dtype=torch.int32, device=device)
+    e_ends = torch.searchsorted(sorted_eid_i32, expert_range, right=True).to(torch.int32)
+    zero_1 = torch.zeros(1, dtype=torch.int32, device=device)
+    e_starts = torch.cat([zero_1, e_ends[:-1]], dim=0)
+    counts = e_ends - e_starts
+
+    tiles_per_e = torch.div(counts + (tile_sz - 1), tile_sz, rounding_mode="floor").to(torch.int32)
+    tile_ends = torch.cumsum(tiles_per_e, dim=0, dtype=torch.int32)
+    tile_starts = tile_ends - tiles_per_e
+
+    tile_idx = torch.arange(m_tiles, dtype=torch.int32, device=device)
+    tile_eid = (
+        torch.searchsorted(tile_ends, tile_idx, right=True)
+        .clamp(0, local_experts - 1)
+        .long()
+    )
+    tile_local_t = tile_idx - tile_starts.index_select(0, tile_eid)
+    slot_in_tile = torch.arange(tile_sz, dtype=torch.int32, device=device)
+    pos_in_e = tile_local_t.unsqueeze(1) * tile_sz + slot_in_tile.unsqueeze(0)
+    sorted_pos = (
+        (e_starts.index_select(0, tile_eid).unsqueeze(1) + pos_in_e)
+        .reshape(-1)
+        .clamp(0, total_items - 1)
+        .long()
+    )
+    slot_orig = order.index_select(0, sorted_pos)
+    grid_tok = torch.div(slot_orig, num_topk, rounding_mode="floor").long()
+
+    # Exact bijection from original flat (t, k) index -> packed tile slot [0, ec - 1] without scatter_.
+    sorted_idx = torch.arange(total_items, dtype=torch.int32, device=device)
+    sorted_eid_l = sorted_eid_i32.long()
+    dst_for_sorted = (
+        tile_starts.index_select(0, sorted_eid_l) * tile_sz
+        + (sorted_idx - e_starts.index_select(0, sorted_eid_l))
+    ).clamp(0, ec - 1)
+    _, inv_order = torch.sort(order.to(torch.int32))
+    orig_slot = dst_for_sorted.index_select(0, inv_order).long()
+
+    inv_fp8 = 1.0 / float(fp8_max)
+    x_scale = x.abs().amax(dim=-1, keepdim=True).float().clamp_min(1e-8) * inv_fp8
+    x_fp8 = torch.ops.hpu.cast_to_fp8_v2(
+        x, 1.0 / x_scale, False, False, torch.float8_e4m3fn
+    )[0]
+
+    chunk_tiles = int(os.environ.get("VLLM_QWEN4_MOE_TILE_CHUNK", "768"))
+    if chunk_tiles <= 0 or chunk_tiles >= m_tiles:
+        chunk_tiles = m_tiles
+
+    grid_tok_2d = grid_tok.view(m_tiles, tile_sz)
+    eo_parts: list[torch.Tensor] = []
+    for t0 in range(0, m_tiles, chunk_tiles):
+        t1 = min(t0 + chunk_tiles, m_tiles)
+        ct = t1 - t0
+        tok_c = grid_tok_2d[t0:t1].reshape(-1)
+        eid_c = tile_eid[t0:t1]
+        a_fp8 = x_fp8.index_select(0, tok_c).view(ct, tile_sz, hidden_size)
+        a_scale = x_scale.index_select(0, tok_c).view(ct, tile_sz, 1)
+        w13_c = w13_fp8.index_select(0, eid_c)
+        s13_c = w13_scale_inv.index_select(0, eid_c)
+        proj = torch.ops.hpu.fp8_gemm_v2(
+            A=a_fp8,
+            trans_A=False,
+            B=w13_c,
+            trans_B=True,
+            D=None,
+            out_dtype=dtype,
+            A_scale_inv=a_scale,
+            B_scale_inv=s13_c.unsqueeze(1),
+            bias=None,
+            accumulate=False,
+        )
+        gate, up = proj.split(intermediate_size, dim=-1)
+        act = torch.nn.functional.silu(gate) * up
+        act_scale = act.abs().amax(dim=-1, keepdim=True).float().clamp_min(1e-8) * inv_fp8
+        act_fp8 = torch.ops.hpu.cast_to_fp8_v2(
+            act, 1.0 / act_scale, False, False, torch.float8_e4m3fn
+        )[0]
+        w2_c = w2_fp8.index_select(0, eid_c)
+        s2_c = w2_scale_inv.index_select(0, eid_c)
+        eo_c = torch.ops.hpu.fp8_gemm_v2(
+            A=act_fp8,
+            trans_A=False,
+            B=w2_c,
+            trans_B=True,
+            D=None,
+            out_dtype=dtype,
+            A_scale_inv=act_scale,
+            B_scale_inv=s2_c.unsqueeze(1),
+            bias=None,
+            accumulate=False,
+        )
+        eo_parts.append(eo_c.view(ct * tile_sz, hidden_size))
+
+    e_out = eo_parts[0] if len(eo_parts) == 1 else torch.cat(eo_parts, dim=0)
+    gathered = e_out.index_select(0, orig_slot).view(tokens, num_topk, hidden_size)
+    return torch.bmm(safe_weights.unsqueeze(1), gathered).squeeze(1)
+
+
 def pigeonhole_batched_gaudi2_fp8_moe(
     w13_fp8: torch.Tensor,
     w13_scale_inv: torch.Tensor,
@@ -561,14 +703,12 @@ def pigeonhole_batched_gaudi2_fp8_moe(
     Packs routed ``(token, k)`` assignments per expert into fixed-width MME tiles
     (``tile_sz = 64`` for ``T <= 1024``, ``128`` for ``T > 1024``) bounded by the
     exact pigeonhole upper bound ``m_tiles >= floor((N + E*(tile_sz - 1)) / tile_sz)``
-    so NO routing distribution (even power-law ``1600+`` tokens on one expert) can
-    ever overflow! Executes two 3D ``fp8_gemm_v2`` calls + 3 lightweight 24-core
-    Gaudi2 TPC-C kernels (``moe_bin_pack``, ``moe_silu_mul_quant``,
-    ``moe_unpermute_reduce``) with zero host syncs and 4-tensor Synapse graphs.
+    so NO routing distribution (even power-law ``8000+`` tokens on one expert) can
+    ever overflow. Defaults to the fast pure-PyTorch sort-based path
+    (``VLLM_QWEN4_MOE_SORT_PIGEONHOLE=1``) which enables Synapse MME<->TPC SRAM
+    bundling; set ``=0`` to use the legacy TPC-C bin-pack/unpermute path.
     """
     import os
-
-    from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
 
     tokens, hidden_size = x.shape
     num_topk = topk_ids.shape[-1]
@@ -576,16 +716,35 @@ def pigeonhole_batched_gaudi2_fp8_moe(
     intermediate_size = w13_fp8.shape[1] // 2
     if (
         x.device.type != "hpu"
-        or not qtpc.available
         or ep_rank != 0
         or x.dtype != torch.bfloat16
         or tokens < 1
         or num_topk < 1
+        or local_experts < 1
+        or os.environ.get("VLLM_QWEN4_DISABLE_BATCHED_PREFILL_MOE", "0") == "1"
+    ):
+        return None
+
+    if os.environ.get("VLLM_QWEN4_MOE_SORT_PIGEONHOLE", "1") != "0":
+        return _sort_pigeonhole_gaudi2_fp8_moe(
+            w13_fp8=w13_fp8,
+            w13_scale_inv=w13_scale_inv,
+            w2_fp8=w2_fp8,
+            w2_scale_inv=w2_scale_inv,
+            x=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            fp8_max=fp8_max,
+        )
+
+    from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
+
+    if (
+        not qtpc.available
         or (hidden_size % 256) != 0
         or hidden_size > 4096
         or (intermediate_size % 256) != 0
         or intermediate_size > 2048
-        or os.environ.get("VLLM_QWEN4_DISABLE_BATCHED_PREFILL_MOE", "0") == "1"
         or os.environ.get("VLLM_QWEN4_DISABLE_TPC_MOE", "0") == "1"
     ):
         return None

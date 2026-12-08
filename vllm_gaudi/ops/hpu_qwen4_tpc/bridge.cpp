@@ -437,6 +437,28 @@ static at::Tensor exec_moe_unpermute_reduce(
                        w13_fp8, w13_scale, w2_fp8, w2_scale, fp8_max})[0];
 }
 
+// ---- 20. vllm_qsa_prefill_topk_summed ----
+static habana::PartialOutputMetaDataVector meta_qsa_prefill_topk_summed(const at::Stack& s) {
+    auto summed = s.at(0).toTensor(); // [B, L, n_grps]
+    return {
+        {at::kFloat, {summed.size(0), summed.size(1), 512}},
+        {at::kInt, {summed.size(0), summed.size(1), 512}},
+    };
+}
+static std::shared_ptr<void> fill_qsa_prefill_topk_summed(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(VllmQsaPrefillTopkParams);
+    params->has_prev = static_cast<int32_t>(s.at(7).toInt());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor> exec_qsa_prefill_topk_summed(
+    const at::Tensor& summed, const at::Tensor& vis_groups, const at::Tensor& g_start_t,
+    const at::Tensor& prev_scores, const at::Tensor& prev_gids,
+    const at::Tensor& vec_mask, const at::Tensor& row_bounds, int64_t has_prev) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_qsa_prefill_topk_summed");
+    auto r = op.execute({summed, vis_groups, g_start_t, prev_scores, prev_gids, vec_mask, row_bounds, has_prev});
+    return {r[0], r[1]};
+}
+
 TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
     lib.def("vllm_qwen4_gdn_conv_silu(Tensor x, Tensor conv_state, Tensor conv_w_t, Tensor conv_bias, Tensor load_indices, int seq_len, int has_bias) -> (Tensor, Tensor)");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_gdn_conv_silu", "vllm_qwen4_gdn_conv_bf16", meta_gdn_conv, fill_gdn_conv);
@@ -494,6 +516,9 @@ TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
 
     lib.def("vllm_qwen4_moe_unpermute_reduce(Tensor e_out, Tensor orig_slot, Tensor topk_ids, Tensor topk_weights, Tensor x_fp8, Tensor x_scale, Tensor w13_fp8, Tensor w13_scale, Tensor w2_fp8, Tensor w2_scale, float fp8_max) -> Tensor");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_moe_unpermute_reduce", "vllm_qwen4_moe_unpermute_reduce_bf16", meta_moe_unpermute_reduce, fill_moe_unpermute_reduce);
+
+    lib.def("vllm_qwen4_qsa_prefill_topk_summed(Tensor summed, Tensor vis_groups, Tensor g_start_t, Tensor prev_scores, Tensor prev_gids, Tensor vec_mask, Tensor row_bounds, int has_prev) -> (Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_qsa_prefill_topk_summed", "vllm_qwen4_qsa_prefill_topk_summed_bf16", meta_qsa_prefill_topk_summed, fill_qsa_prefill_topk_summed);
 }
 
 TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
@@ -516,4 +541,5 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
     lib.impl("vllm_qwen4_qsa_prefill_topk", exec_qsa_prefill_topk);
     lib.impl("vllm_qwen4_moe_bin_pack", exec_moe_bin_pack);
     lib.impl("vllm_qwen4_moe_unpermute_reduce", exec_moe_unpermute_reduce);
+    lib.impl("vllm_qwen4_qsa_prefill_topk_summed", exec_qsa_prefill_topk_summed);
 }
