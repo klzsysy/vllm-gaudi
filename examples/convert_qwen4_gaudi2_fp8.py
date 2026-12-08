@@ -17,15 +17,25 @@ Kept in lossless BF16/FP32/I64:
   ``shared_expert_gate``, ``indexer.*``, and ``mtp.fc_{embedding,hidden}``.
 
 Usage:
+    # Recommended for single-card Gaudi2 native 1M context (~55.7 GiB on disk):
     python examples/convert_qwen4_gaudi2_fp8.py \
         --input-dir /path/to/Qwen4-35B-A3B \
-        --output-dir /path/to/Qwen4-35B-A3B-Gaudi2-FP8
+        --output-dir /path/to/Qwen4-35B-A3B-Gaudi2-FP8 \
+        --scheme moe_lmhead \
+        --quantize-ple \
+        --verify
+
+    # Verify an already-converted checkpoint:
+    python examples/convert_qwen4_gaudi2_fp8.py \
+        --output-dir /path/to/Qwen4-35B-A3B-Gaudi2-FP8 \
+        --verify-only
 """
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -264,7 +274,14 @@ def _process_shard(
                 out_tensors[name] = t
                 weight_map_entries[name] = shard_name
 
-    save_file(out_tensors, str(dst_path), metadata=metadata)
+    tmp_path = output_dir / f".{shard_name}.tmp.{os.getpid()}"
+    try:
+        save_file(out_tensors, str(tmp_path), metadata=metadata)
+        os.replace(tmp_path, dst_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
     return {
         "shard": shard_name,
         "mode": "quantized",
@@ -272,6 +289,88 @@ def _process_shard(
         "orig_bytes": orig_bytes,
         "new_bytes": dst_path.stat().st_size,
         "weight_map_entries": weight_map_entries,
+    }
+
+
+def _verify_shard(shard_path: Path, expected_tensors: list[str] | None) -> tuple[int, int]:
+    fp8_count = 0
+    scale_count = 0
+    with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+        keys = set(f.keys())
+        if expected_tensors is not None:
+            missing = [k for k in expected_tensors if k not in keys]
+            if missing:
+                raise RuntimeError(f"{shard_path.name} missing {len(missing)} tensors (e.g. {missing[0]})")
+        for name in keys:
+            t = f.get_tensor(name)
+            if t.dtype == torch.float8_e4m3fn:
+                fp8_count += 1
+                if t.numel() > 0:
+                    max_mag = int((t.view(torch.uint8) & 0x7F).max().item())
+                    if max_mag > _GAUDI2_MAX_SAFE_MAG_BYTE:
+                        raise RuntimeError(
+                            f"{shard_path.name}:{name} has unsafe Gaudi2 FP8 byte 0x{max_mag:02x} "
+                            f"(limit 0x{_GAUDI2_MAX_SAFE_MAG_BYTE:02x})"
+                        )
+            elif name.endswith(("_scale_inv", "_scale")):
+                scale_count += 1
+                if not torch.isfinite(t.float()).all():
+                    raise RuntimeError(f"{shard_path.name}:{name} contains non-finite scale values")
+    return fp8_count, scale_count
+
+
+def verify_checkpoint(output_dir: Path, workers: int = 8) -> dict[str, Any]:
+    """Verify Gaudi2 FP8 byte safety (<=0x76), finite scales, and index integrity."""
+    t0 = time.perf_counter()
+    cfg_path = output_dir / "config.json"
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Missing {cfg_path}")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if "gaudi2_fp8_config" not in cfg:
+        raise RuntimeError(f"{cfg_path} is missing 'gaudi2_fp8_config' metadata")
+    if cfg.get("quantization_config") is not None:
+        raise RuntimeError(
+            f"{cfg_path} sets 'quantization_config', which triggers stock Fp8Config instead of Gaudi2 Safe FP8"
+        )
+
+    index_path = output_dir / "model.safetensors.index.json"
+    single_path = output_dir / "model.safetensors"
+    shard_items: list[tuple[Path, list[str] | None]] = []
+    if index_path.is_file():
+        weight_map: dict[str, str] = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+        shard_to_tensors: dict[str, list[str]] = {}
+        for tname, sname in weight_map.items():
+            shard_to_tensors.setdefault(sname, []).append(tname)
+        for sname, tnames in sorted(shard_to_tensors.items()):
+            sp = output_dir / sname
+            if not sp.is_file():
+                raise FileNotFoundError(f"Indexed shard missing: {sp}")
+            shard_items.append((sp, tnames))
+    elif single_path.is_file():
+        shard_items.append((single_path, None))
+    else:
+        raise FileNotFoundError(f"Neither {index_path} nor {single_path} found in {output_dir}")
+
+    total_fp8 = 0
+    total_scales = 0
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = [ex.submit(_verify_shard, sp, tnames) for sp, tnames in shard_items]
+        for fut in as_completed(futs):
+            fc, sc = fut.result()
+            total_fp8 += fc
+            total_scales += sc
+
+    elapsed = time.perf_counter() - t0
+    print(
+        f"Verified {len(shard_items)} shard(s) in {elapsed:.1f}s: "
+        f"{total_fp8} FP8 tensors (all |byte| <= 0x{_GAUDI2_MAX_SAFE_MAG_BYTE:02x}), "
+        f"{total_scales} finite scale tensors, config OK."
+    )
+    return {
+        "shards": len(shard_items),
+        "fp8_tensors": total_fp8,
+        "scale_tensors": total_scales,
+        "elapsed_sec": elapsed,
     }
 
 
@@ -284,6 +383,9 @@ def convert_checkpoint(
     quantize_ple: bool = False,
     workers: int = 8,
     hardlink_untouched: bool = True,
+    source_repo: str | None = None,
+    source_revision: str | None = None,
+    verify: bool = False,
 ) -> dict[str, Any]:
     if not (0.0 < fp8_max <= GAUDI2_SAFE_FP8_MAX):
         raise ValueError(
@@ -294,16 +396,23 @@ def convert_checkpoint(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     index_path = input_dir / "model.safetensors.index.json"
-    if not index_path.exists():
-        raise FileNotFoundError(f"Expected sharded checkpoint index at {index_path}")
-
-    with index_path.open("r", encoding="utf-8") as f:
-        index_data = json.load(f)
-
-    weight_map: dict[str, str] = index_data["weight_map"]
-    shard_to_tensors: dict[str, list[str]] = {}
-    for tensor_name, shard_name in weight_map.items():
-        shard_to_tensors.setdefault(shard_name, []).append(tensor_name)
+    single_path = input_dir / "model.safetensors"
+    is_sharded = index_path.exists()
+    if is_sharded:
+        with index_path.open("r", encoding="utf-8") as f:
+            index_data = json.load(f)
+        weight_map: dict[str, str] = index_data["weight_map"]
+        shard_to_tensors: dict[str, list[str]] = {}
+        for tensor_name, shard_name in weight_map.items():
+            shard_to_tensors.setdefault(shard_name, []).append(tensor_name)
+    elif single_path.exists():
+        index_data = {"metadata": {}}
+        with safe_open(str(single_path), framework="pt", device="cpu") as f:
+            shard_to_tensors = {"model.safetensors": list(f.keys())}
+    else:
+        raise FileNotFoundError(
+            f"Expected sharded index {index_path} or single file {single_path}"
+        )
 
     # Copy non-safetensors metadata/tokenizer files first.
     for entry in sorted(input_dir.iterdir()):
@@ -368,18 +477,22 @@ def convert_checkpoint(
                     f"{res['shard']} ({res['mode']}, q={res['quantized_count']})"
                 )
 
-    # Write updated model.safetensors.index.json.
-    new_index = {
-        "metadata": {
+    # Write updated model.safetensors.index.json for sharded checkpoints.
+    if is_sharded:
+        index_meta: dict[str, Any] = {
             **(index_data.get("metadata") or {}),
             "total_size": total_new_bytes,
             "gaudi2_fp8_format": "e4m3fnuz_per_channel",
             "gaudi2_fp8_max": fp8_max,
-        },
-        "weight_map": dict(sorted(new_weight_map.items())),
-    }
-    with (output_dir / "model.safetensors.index.json").open("w", encoding="utf-8") as f:
-        json.dump(new_index, f, indent=2)
+        }
+        if source_revision:
+            index_meta["source_revision"] = source_revision
+        new_index = {
+            "metadata": index_meta,
+            "weight_map": dict(sorted(new_weight_map.items())),
+        }
+        with (output_dir / "model.safetensors.index.json").open("w", encoding="utf-8") as f:
+            json.dump(new_index, f, indent=2)
 
     # Update config.json with gaudi2_fp8_config marker (without triggering stock Fp8Config).
     with (input_dir / "config.json").open("r", encoding="utf-8") as f:
@@ -387,7 +500,7 @@ def convert_checkpoint(
 
     is_all_main = scheme == "all_main"
     has_fp8_attn = scheme in ("moe_attn_lmhead", "all_main")
-    fp8_meta = {
+    fp8_meta: dict[str, Any] = {
         "format": "e4m3fnuz_per_channel",
         "fp8_max": float(fp8_max),
         "scheme": f"qwen4_{scheme}",
@@ -400,6 +513,13 @@ def convert_checkpoint(
         "quantize_lm_head": bool(quantize_lm_head),
         "scale_suffix": "_scale_inv",
     }
+    if source_repo or source_revision:
+        src_info: dict[str, Any] = {"converted_at": datetime.now(timezone.utc).strftime("%Y-%m-%d")}
+        if source_repo:
+            src_info["repo_id"] = source_repo
+        if source_revision:
+            src_info["revision"] = source_revision
+        fp8_meta["source_conversion"] = src_info
     cfg["gaudi2_fp8_config"] = fp8_meta
     if isinstance(cfg.get("text_config"), dict):
         cfg["text_config"]["gaudi2_fp8_config"] = fp8_meta
@@ -425,6 +545,8 @@ def convert_checkpoint(
         f"Total size: {summary['orig_gib']:.2f} GiB -> {summary['new_gib']:.2f} GiB "
         f"(saved {summary['saved_gib']:.2f} GiB HBM weights)."
     )
+    if verify:
+        summary["verification"] = verify_checkpoint(output_dir, workers=workers)
     return summary
 
 
@@ -432,8 +554,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Convert Qwen4-35B-A3B BF16 checkpoint to Gaudi2 Safe Per-Channel FP8."
     )
-    parser.add_argument("--input-dir", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--input-dir", type=Path, help="Source BF16 checkpoint directory.")
+    parser.add_argument("--output-dir", type=Path, required=True, help="Target FP8 checkpoint directory.")
     parser.add_argument("--fp8-max", type=float, default=GAUDI2_SAFE_FP8_MAX)
     parser.add_argument(
         "--scheme",
@@ -448,7 +570,8 @@ def main() -> None:
         "--quantize-ple",
         action="store_true",
         help="Quantize the 128 PLE n-gram table shards (38.15 -> 19.07 GiB) to "
-        "Gaudi2 Safe FP8 (per-shard scale, cos=0.99965) for HBM residency.",
+        "Gaudi2 Safe FP8 (per-shard scale, cos=0.99965) for HBM residency "
+        "(recommended for single-card native 1M context).",
     )
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument(
@@ -456,7 +579,28 @@ def main() -> None:
         action="store_true",
         help="Copy untouched shards instead of hardlinking.",
     )
+    parser.add_argument("--source-repo", type=str, default=None, help="Optional source HF repo_id to record.")
+    parser.add_argument("--source-revision", type=str, default=None, help="Optional source commit SHA to record.")
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Run post-conversion safety and integrity verification on --output-dir.",
+    )
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Skip conversion and only verify an existing --output-dir checkpoint.",
+    )
     args = parser.parse_args()
+
+    if args.verify_only:
+        verify_checkpoint(args.output_dir, workers=args.workers)
+        return
+    if args.input_dir is None:
+        parser.error("--input-dir is required unless --verify-only is specified.")
+    if args.input_dir.resolve() == args.output_dir.resolve():
+        parser.error("--input-dir and --output-dir must be different directories.")
+
     convert_checkpoint(
         input_dir=args.input_dir,
         output_dir=args.output_dir,
@@ -466,6 +610,9 @@ def main() -> None:
         quantize_ple=args.quantize_ple,
         workers=args.workers,
         hardlink_untouched=not args.copy_untouched,
+        source_repo=args.source_repo,
+        source_revision=args.source_revision,
+        verify=args.verify,
     )
 
 

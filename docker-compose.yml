@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+# Quick-start Docker Compose for Qwen4-35B-A3B (and general models) on Intel Gaudi2.
+#
+# Quick start (with habana-container-runtime):
+#   MODEL_ROOT=/path/to/models CACHE_DIR=/path/to/cache docker compose up -d
+#
+# Quick start (without habana-container-runtime, direct /dev/accel passthrough):
+#   MODEL_ROOT=/path/to/models CACHE_DIR=/path/to/cache \
+#     docker compose -f docker-compose.yml -f docker-compose.devices.yml up -d
+#
+# Optional pre-warmup after service is healthy:
+#   docker compose --profile warmup run --rm warmup
+#
+# Offline BF16 -> Gaudi2 Safe FP8 conversion (CPU-only, no HPU required):
+#   MODEL_ROOT=/path/to/models docker compose --profile convert run --rm convert
+
+services:
+  vllm-gaudi:
+    image: ${VLLM_GAUDI_IMAGE:-docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2}
+    build:
+      context: .
+      dockerfile: Dockerfile.gaudi2
+    container_name: ${CONTAINER_NAME:-vllm-gaudi}
+    runtime: ${DOCKER_RUNTIME:-habana}
+    ipc: host
+    cap_add:
+      - SYS_NICE
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - "${HOST:-0.0.0.0}:${PORT:-8000}:8000"
+    volumes:
+      - "${MODEL_ROOT:-./models}:/models:ro"
+      - "${CACHE_DIR:-./cache}:/cache"
+    environment:
+      - HABANA_VISIBLE_DEVICES=${HABANA_VISIBLE_DEVICES:-all}
+      # Optional: pin a single card by module_id on multi-card hosts (leave unset otherwise).
+      - HABANA_VISIBLE_MODULES
+      - MODEL_PATH=${MODEL_PATH:-/models/Qwen4-35B-A3B-Gaudi2-FP8}
+      - SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-Qwen4-35B-A3B}
+      - HOST=0.0.0.0
+      - PORT=8000
+      - MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}
+      - MAX_NUM_SEQS=${MAX_NUM_SEQS:-12}
+      - MAX_NUM_BATCHED_TOKENS=${MAX_NUM_BATCHED_TOKENS:-8192}
+      - VLLM_HPU_MIN_PREFILL_CHUNK=${VLLM_HPU_MIN_PREFILL_CHUNK:-2048}
+      - GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.88}
+      - MTP_TOKENS=${MTP_TOKENS:-2}
+      - LANGUAGE_MODEL_ONLY=${LANGUAGE_MODEL_ONLY:-0}
+      - VLLM_QWEN4_PLE_MODE=${VLLM_QWEN4_PLE_MODE:-auto}
+      - VLLM_SKIP_WARMUP=${VLLM_SKIP_WARMUP:-true}
+      - RECIPE_CACHE_MB=${RECIPE_CACHE_MB:-4096}
+      - OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
+      - CACHE_BASE=/cache/vllm-gaudi-qwen4
+      - HF_HOME=/cache/huggingface
+      # Optional pass-through variables (only forwarded when exported on host).
+      - ENABLE_PREFIX_CACHING
+      - VLLM_QWEN4_DISABLE_TPC
+      - HF_TOKEN
+      - HF_ENDPOINT
+      - http_proxy
+      - https_proxy
+      - no_proxy
+    healthcheck:
+      test: ["CMD", "curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
+    restart: unless-stopped
+
+  warmup:
+    profiles: ["warmup"]
+    image: ${VLLM_GAUDI_IMAGE:-docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2}
+    depends_on:
+      vllm-gaudi:
+        condition: service_healthy
+    environment:
+      - NO_PROXY=vllm-gaudi,localhost,127.0.0.1
+      - no_proxy=vllm-gaudi,localhost,127.0.0.1
+    command:
+      - python3
+      - /workspace/vllm-gaudi/examples/warmup_qwen4_server.py
+      - --base-url
+      - http://vllm-gaudi:8000
+
+  convert:
+    profiles: ["convert"]
+    image: ${VLLM_GAUDI_IMAGE:-docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2}
+    volumes:
+      - "${MODEL_ROOT:-./models}:/models"
+    command:
+      - python3
+      - /workspace/vllm-gaudi/examples/convert_qwen4_gaudi2_fp8.py
+      - --input-dir
+      - "/models/${BF16_MODEL_SUBDIR:-Qwen4-35B-A3B}"
+      - --output-dir
+      - "/models/${FP8_MODEL_SUBDIR:-Qwen4-35B-A3B-Gaudi2-FP8}"
+      - --scheme
+      - "${FP8_SCHEME:-moe_lmhead}"
+      - --quantize-ple
+      - --verify
+      - --workers
+      - "${CONVERT_WORKERS:-8}"

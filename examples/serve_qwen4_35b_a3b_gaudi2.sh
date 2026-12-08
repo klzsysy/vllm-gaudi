@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Portable single-card Intel Gaudi2 launcher for Qwen/Qwen4-35B-A3B
-# (Phase 8: 19 Gaudi2 TPC-C Kernels + Zero-Copy Concurrent Decode MoE up to T=128 +
-#  Zero-Sync 3D Batched FP8 Prefill MoE + Adaptive T_q=32/16 Tile-Union Sparse GQA up to 1M +
+# (20 Gaudi2 TPC-C Kernels including summed QSA prefill Top-512 indexer +
+#  Zero-Copy Concurrent Decode MoE up to T=128 +
+#  Zero-Sync Sort-Pigeonhole 3D FP8 Prefill MoE up to T=16384 +
+#  Transient Native FP8 QSA Prefill SDPA (<=768K, lossless BF16 persistent KV) +
+#  Adaptive T_q=32/16 Tile-Union Sparse GQA up to 1M +
 #  Dual-Precision Scalar-FP8 Prefill Projections + Concurrent Smooth Chunked Prefill +
-#  Direct-Slice tc=128 Rec2x2 FP32-State GDN + Fast MTP Prefill + Fused Single-Graph K=2
-#  MTP Draft + Fused Async Spec Decode Prep + Fused Non-Greedy Top-K Rejection Sampler +
-#  On-Device HBM FP8 PLE + Native 1M Context).
+#  16H-Deduped tc=128 Rec2x2 FP32-State GDN + rms_norm_fast + Row-Major Conv1d+SiLU +
+#  Fast MTP Prefill + Fused Single-Graph K=2 MTP Draft + Fused Async Spec Decode Prep +
+#  Fused Non-Greedy Top-K Rejection Sampler + On-Device HBM FP8 PLE + Native 1M Context).
 #
 # Convert checkpoint once before serving with Selective FP8 + HBM FP8 PLE (native 1M context):
 #   python examples/convert_qwen4_gaudi2_fp8.py \

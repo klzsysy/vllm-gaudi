@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+# Intel Gaudi2 (Habana 1.24.2 + PyTorch 2.13.0) image for vllm-gaudi with
+# native Qwen4-35B-A3B VLM + MTP support and 20 precompiled Gaudi2 TPC-C kernels.
+#
+# Build example:
+#   docker build -f Dockerfile.gaudi2 -t docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 .
+#
+# Override upstream vLLM commit if syncing newer bugfixes:
+#   docker build -f Dockerfile.gaudi2 \
+#     --build-arg VLLM_COMMIT=<commit-sha> \
+#     -t docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 .
+
+ARG BASE_IMAGE=intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="vllm-gaudi (Intel Gaudi2)" \
+      org.opencontainers.image.description="vLLM HPU plugin for Intel Gaudi2 (Habana 1.24.2 / PyTorch 2.13) with native Qwen4-35B-A3B support and 20 precompiled TPC-C kernels." \
+      org.opencontainers.image.source="https://github.com/klzsysy/vllm-gaudi" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
+# Verified upstream vLLM commit (0.33.0.dev0, includes Qwen4 MoE #71659 + qwen4 parsers)
+ARG VLLM_COMMIT=937ab3837e9b19af5e79681c800e3c2edd3920e5
+ARG VLLM_VERSION=0.33.0.dev0
+ARG VLLM_GAUDI_VERSION=0.33.0.dev0
+# torchaudio has no release past 2.11.0; installed CPU-only with --no-deps
+ARG TORCHAUDIO_VERSION=2.11.0
+ARG BUILD_QWEN4_TPC=1
+ARG MAX_JOBS=4
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    OMPI_MCA_btl_vader_single_copy_mechanism=none \
+    PATH="/opt/habanalabs/bin:${PATH}"
+
+SHELL ["/bin/bash", "-c"]
+
+WORKDIR /workspace
+
+# Record base Habana PyTorch version so we fail fast if pip accidentally replaces it.
+RUN python3 -c "import torch; print(torch.__version__)" > /tmp/base_torch_version.txt \
+    && ln -sf /usr/bin/python3 /usr/bin/python
+
+# Install upstream vLLM (pure Python +empty build, no fork required).
+RUN set -euo pipefail \
+    && mkdir -p /workspace/vllm \
+    && cd /workspace/vllm \
+    && git init \
+    && git remote add origin "${VLLM_REPO}" \
+    && git fetch --depth 1 origin "${VLLM_COMMIT}" \
+    && git checkout --detach FETCH_HEAD \
+    && bash -c 'pip install -r <(sed "/^torch/d" requirements/build/cuda.txt)' \
+    && SETUPTOOLS_SCM_PRETEND_VERSION="${VLLM_VERSION}" \
+       VLLM_TARGET_DEVICE=empty \
+       pip install --no-build-isolation . \
+    && cd /workspace \
+    && rm -rf /workspace/vllm
+
+# Copy and install vllm-gaudi plugin (editable so scripts & build/hpu stay in /workspace/vllm-gaudi).
+COPY . /workspace/vllm-gaudi
+WORKDIR /workspace/vllm-gaudi
+
+RUN set -euo pipefail \
+    && chmod +x examples/*.sh examples/*.py tools/*.py || true \
+    && SETUPTOOLS_SCM_PRETEND_VERSION="${VLLM_GAUDI_VERSION}" \
+       SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GAUDI="${VLLM_GAUDI_VERSION}" \
+       VLLM_TARGET_DEVICE=hpu \
+       pip install --no-build-isolation -e . \
+    && pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cpu \
+       "torchaudio==${TORCHAUDIO_VERSION}" \
+    && BASE_TORCH="$(cat /tmp/base_torch_version.txt)" \
+    && CUR_TORCH="$(python3 -c 'import torch; print(torch.__version__)')" \
+    && echo "Verified PyTorch unchanged: ${CUR_TORCH}" \
+    && test "${BASE_TORCH}" = "${CUR_TORCH}" \
+    && rm -f /tmp/base_torch_version.txt
+
+# Precompile all 20 Intel Gaudi2 Qwen4 TPC-C kernels + single-file delegating bundle.
+RUN set -euo pipefail \
+    && if [ "${BUILD_QWEN4_TPC}" = "1" ]; then \
+         MAX_JOBS="${MAX_JOBS}" python3 /workspace/vllm-gaudi/tools/build_qwen4_tpc.py --force; \
+         python3 /workspace/vllm-gaudi/tools/build_qwen4_tpc.py --check; \
+         rm -f /workspace/vllm-gaudi/build/hpu/*.o \
+               /workspace/vllm-gaudi/build/hpu/*.d \
+               /workspace/vllm-gaudi/build/hpu/*.S \
+               /workspace/vllm-gaudi/build/hpu/build.ninja; \
+       fi
+
+# Verify plugin entry points and core imports.
+RUN python3 - <<'PY'
+import importlib.metadata as md
+import torch
+import habana_frameworks.torch  # noqa: F401
+import vllm
+import vllm_gaudi
+
+pp = {ep.name: ep.value for ep in md.entry_points(group="vllm.platform_plugins")}
+gp = sorted(ep.name for ep in md.entry_points(group="vllm.general_plugins") if "hpu" in ep.name)
+assert pp.get("hpu") == "vllm_gaudi:register", f"Missing hpu platform plugin: {pp}"
+assert len(gp) == 4, f"Expected 4 HPU general plugins, got: {gp}"
+print(f"OK: torch={torch.__version__} vllm={vllm.__version__} vllm_gaudi={md.version('vllm_gaudi')}")
+print(f"OK: platform_plugins={pp}")
+print(f"OK: hpu general_plugins={gp}")
+PY
+
+# Default Gaudi2 runtime environment (all overridable at docker run / compose time).
+ENV PT_HPU_LAZY_MODE=0 \
+    PT_HPU_ENABLE_SYNAPSE_INPUT_REUSE=0 \
+    VLLM_WORKER_MULTIPROC_METHOD=spawn \
+    VLLM_QWEN4_TPC_BUILD_DIR=/workspace/vllm-gaudi/build/hpu \
+    GC_KERNEL_PATH=/workspace/vllm-gaudi/build/hpu/libvllm_qwen4_tpc_bundle.so \
+    HABANA_VISIBLE_DEVICES=all \
+    CACHE_BASE=/cache/vllm-gaudi-qwen4 \
+    HF_HOME=/cache/huggingface \
+    MODEL_PATH=/models/Qwen4-35B-A3B-Gaudi2-FP8 \
+    SERVED_MODEL_NAME=Qwen4-35B-A3B \
+    HOST=0.0.0.0 \
+    PORT=8000
+
+RUN mkdir -p /models /cache/vllm-gaudi-qwen4/recipes /cache/vllm-gaudi-qwen4/vllm /cache/huggingface
+
+EXPOSE 8000
+
+ENTRYPOINT []
+CMD ["/workspace/vllm-gaudi/examples/serve_qwen4_35b_a3b_gaudi2.sh"]
