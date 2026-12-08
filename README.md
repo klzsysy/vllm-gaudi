@@ -184,12 +184,12 @@ OUTPUT_DIR=/path/to/Qwen4-35B-A3B-Gaudi2-FP8 \
 ```bash
 mkdir -p ~/vllm-hpu && cd ~/vllm-hpu
 
-# 方式 A：基于已有 Habana venv（/opt/gaudi-install/venv-1.24.2-481-ubuntu2204 或 ~/habanalabs-venv）
-#        通过 .pth 复用基础 PyTorch/Habana 包，不污染原目录且无 shebang 失效问题
+# 方式 A：从已有 Habana venv（/opt/gaudi-install/venv-1.24.2-481-ubuntu2204 或 ~/habanalabs-venv）
+#        新建 .venv 并复制 site-packages（彻底隔离，pip 不会误删/改动原目录，且无 shebang 失效问题）
 BASE_VENV=/opt/gaudi-install/venv-1.24.2-481-ubuntu2204   # 若为自建目录可改为 ~/habanalabs-venv
 "${BASE_VENV}/bin/python" -m venv .venv
 PY_VER="$("${BASE_VENV}/bin/python" -c 'import sys; print(f"python{sys.version_info.major}.{sys.version_info.minor}")')"
-echo "${BASE_VENV}/lib/${PY_VER}/site-packages" > ".venv/lib/${PY_VER}/site-packages/00_habana_base.pth"
+cp -a "${BASE_VENV}/lib/${PY_VER}/site-packages/." ".venv/lib/${PY_VER}/site-packages/"
 
 # 方式 B：如果宿主机保留了 /opt/gaudi-install/pt-1.24.2-481-ubuntu2204/*.whl，也可完全独立安装
 # python3 -m venv .venv
@@ -221,22 +221,33 @@ git remote add origin https://github.com/vllm-project/vllm.git
 git fetch --depth 1 origin "${VLLM_COMMIT}"
 git checkout --detach FETCH_HEAD
 
-# 3. 仅 Ubuntu 22.04 + Python 3.10 需要：安装 Python 3.11+ 标准库兼容垫片
-#    （Python >= 3.11 会自动跳过）
+# 3. 安装 Python 3.10 兼容垫片并生成不覆盖 Habana PyTorch 的依赖清单
+#    - Python >= 3.11：垫片自动跳过，仅剔除 torch* 并约束 transformers<5.21
+#    - Python 3.10：同时将 5 个仅支持 Py3.11+ 的上游依赖自动回退至 Py3.10 最高可用版本
+#      (huggingface_hub<2, pillow<13, filelock<4.2, mistral_common<1.13, compressed-tensors<0.20)
 pip install typing-extensions tomli async-timeout
 python ../vllm-gaudi/tools/install_py310_compat.py
+python ../vllm-gaudi/tools/install_py310_compat.py \
+  --rewrite-vllm-reqs requirements/common.txt \
+  -o /tmp/vllm-common-compat.txt
 
-# 4. 以 +empty（纯 Python，不编 CUDA 扩展）editable 安装上游 vLLM
-#    注意剔除 torch 行，保留 Habana PyTorch 2.13.0
+# 4. 安装构建与运行依赖，并以 +empty（纯 Python，不编 CUDA 扩展）editable 安装上游 vLLM
 pip install -r <(sed '/^torch/d' requirements/build/cuda.txt)
+pip install -r /tmp/vllm-common-compat.txt
+rm -f /tmp/vllm-common-compat.txt
 SETUPTOOLS_SCM_PRETEND_VERSION=0.33.0.dev0 \
   VLLM_TARGET_DEVICE=empty \
-  pip install --no-build-isolation -e .
+  pip install --no-build-isolation --no-deps --ignore-requires-python -e .
 
-# 5. editable 安装 vllm-gaudi 插件与 CPU 版 torchaudio
+# 5. editable 安装 vllm-gaudi 插件（若运行音频模型可额外装 CPU 版 torchaudio==2.11.0）
 cd ../vllm-gaudi
-VLLM_TARGET_DEVICE=hpu pip install --no-build-isolation -e .
-pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cpu torchaudio==2.11.0
+pip install -r requirements.txt
+SETUPTOOLS_SCM_PRETEND_VERSION=0.33.0.dev0 \
+  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GAUDI=0.33.0.dev0 \
+  VLLM_TARGET_DEVICE=hpu \
+  pip install --no-build-isolation --no-deps -e .
+# 可选（Qwen4-35B-A3B 无需）：
+# pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cpu torchaudio==2.11.0
 
 # 6. 编译 20 枚 Gaudi 2 Qwen4 TPC-C 算子及单文件代理库
 python tools/build_qwen4_tpc.py --ensure
@@ -293,7 +304,7 @@ python examples/warmup_qwen4_server.py --base-url http://127.0.0.1:8000
 
 镜像基于 `intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04`（Python 3.12，原生支持 `vLLM 0.33.0`），已内置上游 `vllm@937ab3837e`、`vllm-gaudi` 插件以及**预编译完成的 20 枚 Gaudi 2 TPC-C 内核**。
 
-[`docker-compose.yml`](docker-compose.yml) 默认直接透传 `/dev/accel`（**无需安装 `habana-container-runtime`**），并自动挂载：
+[`docker-compose.yml`](docker-compose.yml) 默认直接透传 `/dev/accel` 与 `/dev/infiniband`（Habana `1.24.2` 单卡初始化亦需 `ibv`，**无需安装 `habana-container-runtime`**），并自动挂载：
 - `~/.cache/huggingface` → `/root/.cache/huggingface`（HuggingFace 模型与缓存，可通过 `HF_CACHE_DIR` 覆盖）
 - `~/.cache/vllm-gaudi-qwen4` → `/cache/vllm-gaudi-qwen4`（Synapse 持久化 Recipe 缓存，可通过 `CACHE_DIR` 覆盖）
 
@@ -305,7 +316,7 @@ python examples/warmup_qwen4_server.py --base-url http://127.0.0.1:8000
 MODEL_ROOT=/path/to/Qwen4-35B-A3B-Gaudi2-FP8 docker compose up -d
 ```
 
-> 若使用第 3 节默认路径转换，直接传入 `MODEL_ROOT=~/.cache/huggingface/Qwen4-35B-A3B-Gaudi2-FP8` 即可。多卡宿主机如需绑定单卡，追加 `HABANA_VISIBLE_MODULES=<module_id>`（由 `hl-smi` 查看）；多卡 HCCL 扩展可在 `docker-compose.yml` 中取消 `/dev/infiniband` 注释。
+> 若使用第 3 节默认路径转换，直接传入 `MODEL_ROOT=~/.cache/huggingface/Qwen4-35B-A3B-Gaudi2-FP8` 即可。多卡宿主机如需绑定单卡，追加 `HABANA_VISIBLE_MODULES=<module_id>`（由 `hl-smi` 查看）。
 
 **未指定 `MODEL_ROOT`（自动从 HuggingFace 下载原版 16-bit BF16 模型到 `~/.cache/huggingface/`）**：
 
@@ -347,7 +358,10 @@ docker compose --profile warmup run --rm warmup
 ### 5.3 使用同一镜像运行其他模型
 
 ```bash
-docker run --rm -it --device=/dev/accel:/dev/accel --ipc=host --cap-add=SYS_NICE \
+docker run --rm -it \
+  --device=/dev/accel:/dev/accel \
+  --device=/dev/infiniband:/dev/infiniband \
+  --ipc=host --cap-add=SYS_NICE --ulimit memlock=-1:-1 \
   -p 8000:8000 \
   -v /path/to/Your-Other-Model:/models/local:ro \
   -v ~/.cache/huggingface:/root/.cache/huggingface \

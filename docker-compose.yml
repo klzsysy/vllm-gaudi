@@ -29,8 +29,7 @@ services:
     container_name: ${CONTAINER_NAME:-vllm-gaudi}
     devices:
       - /dev/accel:/dev/accel
-      # Uncomment below for multi-card HCCL communication:
-      # - /dev/infiniband:/dev/infiniband
+      - /dev/infiniband:/dev/infiniband
     ipc: host
     cap_add:
       - SYS_NICE
@@ -98,6 +97,7 @@ services:
       timeout: 5s
       retries: 40
       start_period: 60s
+    stop_grace_period: 30s
     restart: unless-stopped
 
   warmup:

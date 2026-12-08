@@ -529,11 +529,14 @@ def convert_checkpoint(
             f"Expected sharded index {index_path} or single file {single_path}"
         )
 
-    # Copy non-safetensors metadata/tokenizer files first (resolve HF snapshot symlinks).
+    # Copy non-safetensors metadata/tokenizer files first (resolve HF snapshot symlinks,
+    # skip transient download/VCS directories like .cache and .git).
     for entry in sorted(input_dir.iterdir()):
         if entry.name.endswith(".safetensors") or entry.name in (
             "model.safetensors.index.json",
             "config.json",
+            ".cache",
+            ".git",
         ):
             continue
         dst = output_dir / entry.name

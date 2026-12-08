@@ -107,6 +107,15 @@ if [[ -n "${DISABLE_ACCESS_LOG_FOR_ENDPOINTS}" ]]; then
   EXTRA_ARGS+=(--disable-access-log-for-endpoints "${DISABLE_ACCESS_LOG_FOR_ENDPOINTS}")
 fi
 
+# Avoid Python treating a bare `vllm/` repo checkout in $PWD as an implicit
+# namespace package shadowing an editable `vllm` install in spawned subprocesses.
+if [[ -d "${PWD}/vllm" && ! -f "${PWD}/vllm/__init__.py" ]]; then
+  if [[ -e "${MODEL_PATH}" && "${MODEL_PATH}" != /* ]]; then
+    MODEL_PATH="$(cd "${MODEL_PATH}" 2>/dev/null && pwd -P || printf '%s' "${MODEL_PATH}")"
+  fi
+  cd "${SCRIPT_DIR}/.."
+fi
+
 # Ignore SIGPIPE so disconnected SSE clients never terminate the server process.
 trap '' PIPE
 
