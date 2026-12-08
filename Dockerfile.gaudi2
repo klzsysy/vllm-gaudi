@@ -112,13 +112,13 @@ ENV PT_HPU_LAZY_MODE=0 \
     GC_KERNEL_PATH=/workspace/vllm-gaudi/build/hpu/libvllm_qwen4_tpc_bundle.so \
     HABANA_VISIBLE_DEVICES=all \
     CACHE_BASE=/cache/vllm-gaudi-qwen4 \
-    HF_HOME=/cache/huggingface \
-    MODEL_PATH=/models/Qwen4-35B-A3B-Gaudi2-FP8 \
+    HF_HOME=/root/.cache/huggingface \
+    MODEL_PATH=Qwen/Qwen4-35B-A3B \
     SERVED_MODEL_NAME=Qwen4-35B-A3B \
     HOST=0.0.0.0 \
     PORT=8000
 
-RUN mkdir -p /models /cache/vllm-gaudi-qwen4/recipes /cache/vllm-gaudi-qwen4/vllm /cache/huggingface
+RUN mkdir -p /models /cache/vllm-gaudi-qwen4/recipes /cache/vllm-gaudi-qwen4/vllm /root/.cache/huggingface
 
 EXPOSE 8000
 

@@ -80,7 +80,7 @@
 - `examples/qwen4_service.sh`：后台服务控制器（`start / stop / restart / status / logs / warmup`，支持 `.qwen4.env`）。
 - `examples/warmup_qwen4_server.py`：面向持久化 Recipe 缓存的轻量预热脚本（prompt 桶、贪心/非贪心并发 Decode、交错 Prefill、Vision）。
 - `tools/install_py310_compat.py`：Python 3.10 裸机环境兼容垫片安装器。
-- `Dockerfile.gaudi2` / `docker-compose.yml` / `docker-compose.devices.yml`：开箱即用的容器构建与部署编排（预编译全部 20 枚 TPC-C 内核）。
+- `Dockerfile.gaudi2` / `docker-compose.yml`：开箱即用的容器构建与部署编排（预编译全部 20 枚 TPC-C 内核，默认 `/dev/accel` 直通，免装 `habana-container-runtime`）。
 
 ### 2.6 单卡 HL-225 参考表现（`Qwen4-35B-A3B-Gaudi2-FP8`，MTP `K=2`，1M 上下文）
 - **显存 / 内存**：HBM 权重 `56.16 GiB`（含 `19.07 GiB` FP8 PLE + `0.85 GiB` MTP），KV 缓存容量 `1,364,288 tokens`（`1.30× @ 1M`），Host RAM `~7.4–7.6 GiB`。
@@ -98,7 +98,17 @@
 
 ### 推荐转换命令（单卡 1M 上下文）
 
+`--input-dir` 与 `--output-dir` **均可省略**：
+- `--input-dir` 为空时，自动在 `$HF_HOME`（默认 `~/.cache/huggingface/`）中查找 `Qwen/Qwen4-35B-A3B`（兼容标准 Hub 缓存 `hub/models--Qwen--Qwen4-35B-A3B/snapshots/<rev>` 的符号链接与 `hfd.sh --local-dir` 直接下载目录）；找不到时会报错并提示使用 `hfd.sh` 下载。
+- `--output-dir` 为空时，默认输出到 `~/.cache/huggingface/Qwen4-35B-A3B-Gaudi2-FP8`。
+
 ```bash
+# 方式 1：省略路径，自动从 ~/.cache/huggingface/ 查找并输出到 ~/.cache/huggingface/Qwen4-35B-A3B-Gaudi2-FP8
+python3 examples/convert_qwen4_gaudi2_fp8.py \
+  --quantize-ple \
+  --verify
+
+# 方式 2：显式指定输入与输出目录
 python3 examples/convert_qwen4_gaudi2_fp8.py \
   --input-dir /path/to/Qwen4-35B-A3B \
   --output-dir /path/to/Qwen4-35B-A3B-Gaudi2-FP8 \
@@ -106,6 +116,13 @@ python3 examples/convert_qwen4_gaudi2_fp8.py \
   --quantize-ple \
   --workers 8 \
   --verify
+```
+
+如果本地尚未下载 BF16 权重，可使用 `hfd.sh` 下载到默认缓存目录：
+
+```bash
+wget https://hf-mirror.com/hfd/hfd.sh && chmod +x hfd.sh
+./hfd.sh Qwen/Qwen4-35B-A3B --local-dir ~/.cache/huggingface/Qwen4-35B-A3B
 ```
 
 ### 仅校验已转换的模型权重
@@ -118,10 +135,15 @@ python3 examples/convert_qwen4_gaudi2_fp8.py \
 
 ### 使用 Docker 一键转换（宿主机无需配 Python 环境）
 
+`MODEL_ROOT` 与 `OUTPUT_DIR` **均可留空**：留空时自动从 `~/.cache/huggingface/` 查找 BF16 权重（找不到报错并提示 `hfd.sh` 下载命令），输出到 `~/.cache/huggingface/Qwen4-35B-A3B-Gaudi2-FP8`。
+
 ```bash
-MODEL_ROOT=/path/to/models \
-BF16_MODEL_SUBDIR=Qwen4-35B-A3B \
-FP8_MODEL_SUBDIR=Qwen4-35B-A3B-Gaudi2-FP8 \
+# 留空自动使用 ~/.cache/huggingface/
+docker compose --profile convert run --rm convert
+
+# 或显式指定 BF16 输入目录与 FP8 输出目录
+MODEL_ROOT=/path/to/Qwen4-35B-A3B \
+OUTPUT_DIR=/path/to/Qwen4-35B-A3B-Gaudi2-FP8 \
   docker compose --profile convert run --rm convert
 ```
 
@@ -129,8 +151,8 @@ FP8_MODEL_SUBDIR=Qwen4-35B-A3B-Gaudi2-FP8 \
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--input-dir` | 必填（`--verify-only` 时省略） | 源 BF16 模型目录（支持分片 `model.safetensors.index.json` 与单文件 `model.safetensors`） |
-| `--output-dir` | 必填 | 输出 FP8 模型目录（不能与 `--input-dir` 相同） |
+| `--input-dir` | 空（自动检索 `~/.cache/huggingface/`） | 源 BF16 模型目录（支持分片 `model.safetensors.index.json`、单文件 `model.safetensors` 与 HF Hub 符号链接快照）；找不到时提示 `hfd.sh` 下载 |
+| `--output-dir` | `~/.cache/huggingface/Qwen4-35B-A3B-Gaudi2-FP8` | 输出 FP8 模型目录（不能与 `--input-dir` 相同） |
 | `--scheme` | `moe_lmhead` | `moe_lmhead`（推荐，最快）：量化 256E MoE + `lm_head`，保留小投影层 BF16；`moe_attn_lmhead`：额外量化 GDN/QSA 投影；`all_main`：额外量化 HC 与 shared expert |
 | `--quantize-ple` | 关闭 | 量化 128 个 PLE N-gram 分片（`38.15 → 19.07 GiB`）以便驻留 HBM；**单卡 1M 强烈建议开启** |
 | `--fp8-max` | `224.0` | FP8 裁剪上限，必须 `<= 224.0`（保证字节幅值 `<= 0x76` 零 NaN） |
@@ -155,12 +177,37 @@ FP8_MODEL_SUBDIR=Qwen4-35B-A3B-Gaudi2-FP8 \
   - `vllm.general_plugins` → `01.hpu_custom_utils`、`02.hpu_custom_ops`、`03.hpu_custom_models`（覆写 `ModelRegistry` 指向 `qwen4_moe.py`）、`04.hpu_tool_parsers`
 - 启动 `vllm serve` 时自动加载全部已发现插件；如需手动控制白名单或禁用，可设置环境变量 `VLLM_PLUGINS`（例如 `VLLM_PLUGINS=""`）。
 
-### 4.2 源码安装步骤
+### 4.2 创建 `.venv` 与源码安装步骤
 
-假设宿主机已安装 **Intel Gaudi Software `1.24.2-481`**（含 `tpc-clang`、`habanalabs-graph`），且已准备好带有 Habana `torch 2.13.0` 与 `habana-torch-plugin 1.24.2.481` 的虚拟环境 `.venv`：
+假设宿主机已安装 **Intel Gaudi Software `1.24.2-481`**（含 `tpc-clang`、`habanalabs-graph`）。先创建独立的 `~/vllm-hpu/.venv`（避免污染系统自带的 Habana 基础环境），下面二选一：
 
 ```bash
 mkdir -p ~/vllm-hpu && cd ~/vllm-hpu
+
+# 方式 A：基于已有 Habana venv（/opt/gaudi-install/venv-1.24.2-481-ubuntu2204 或 ~/habanalabs-venv）
+#        通过 .pth 复用基础 PyTorch/Habana 包，不污染原目录且无 shebang 失效问题
+BASE_VENV=/opt/gaudi-install/venv-1.24.2-481-ubuntu2204   # 若为自建目录可改为 ~/habanalabs-venv
+"${BASE_VENV}/bin/python" -m venv .venv
+PY_VER="$("${BASE_VENV}/bin/python" -c 'import sys; print(f"python{sys.version_info.major}.{sys.version_info.minor}")')"
+echo "${BASE_VENV}/lib/${PY_VER}/site-packages" > ".venv/lib/${PY_VER}/site-packages/00_habana_base.pth"
+
+# 方式 B：如果宿主机保留了 /opt/gaudi-install/pt-1.24.2-481-ubuntu2204/*.whl，也可完全独立安装
+# python3 -m venv .venv
+# .venv/bin/pip install --upgrade pip
+# .venv/bin/pip install \
+#   /opt/gaudi-install/pt-1.24.2-481-ubuntu2204/torch-*.whl \
+#   /opt/gaudi-install/pt-1.24.2-481-ubuntu2204/habana_torch_plugin-*.whl \
+#   /opt/gaudi-install/pt-1.24.2-481-ubuntu2204/habana_torch_dataloader-*.whl \
+#   /opt/gaudi-install/pt-1.24.2-481-ubuntu2204/habana_gpu_migration-*.whl
+
+source .venv/bin/activate
+python -c "import torch, habana_frameworks.torch; print(torch.__version__)"
+```
+
+随后安装 `vllm` 与 `vllm-gaudi` 并编译 TPC-C 算子：
+
+```bash
+cd ~/vllm-hpu
 source .venv/bin/activate
 
 # 1. 拉取本仓库（vllm-gaudi）
@@ -218,7 +265,7 @@ MTP_TOKENS=2 \
 ln -sf vllm-gaudi/examples/qwen4_service.sh ~/vllm-hpu/qwen4.sh
 
 cat > ~/vllm-hpu/.qwen4.env <<'EOF'
-MODEL_PATH="${MODEL_PATH:-${HOME}/models/Qwen4-35B-A3B-Gaudi2-FP8}"
+MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-Gaudi2-FP8}"
 PORT="${PORT:-8000}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-12}"
@@ -246,44 +293,46 @@ python examples/warmup_qwen4_server.py --base-url http://127.0.0.1:8000
 
 镜像基于 `intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04`（Python 3.12，原生支持 `vLLM 0.33.0`），已内置上游 `vllm@937ab3837e`、`vllm-gaudi` 插件以及**预编译完成的 20 枚 Gaudi 2 TPC-C 内核**。
 
-### 5.1 准备目录与启动
+[`docker-compose.yml`](docker-compose.yml) 默认直接透传 `/dev/accel`（**无需安装 `habana-container-runtime`**），并自动挂载：
+- `~/.cache/huggingface` → `/root/.cache/huggingface`（HuggingFace 模型与缓存，可通过 `HF_CACHE_DIR` 覆盖）
+- `~/.cache/vllm-gaudi-qwen4` → `/cache/vllm-gaudi-qwen4`（Synapse 持久化 Recipe 缓存，可通过 `CACHE_DIR` 覆盖）
 
-假设模型位于 `/data/models/Qwen4-35B-A3B-Gaudi2-FP8`，缓存目录为 `/data/cache`（用于持久化 Synapse Recipe 缓存与 HuggingFace 缓存）：
+### 5.1 启动服务
 
-**方式 A：宿主机已安装 `habana-container-runtime`（推荐）**
-
-```bash
-MODEL_ROOT=/data/models \
-CACHE_DIR=/data/cache \
-PORT=8000 \
-  docker compose up -d
-```
-
-**方式 B：宿主机未安装 `habana-container-runtime`（直接透传 `/dev/accel`）**
+**使用已转换的本地 FP8 模型（推荐，单卡支持原生 1M 上下文）**：`MODEL_ROOT` 直接指向模型目录本身：
 
 ```bash
-MODEL_ROOT=/data/models \
-CACHE_DIR=/data/cache \
-PORT=8000 \
-  docker compose -f docker-compose.yml -f docker-compose.devices.yml up -d
+MODEL_ROOT=/path/to/Qwen4-35B-A3B-Gaudi2-FP8 docker compose up -d
 ```
 
-> 多卡宿主机如需绑定单卡，可传入 `HABANA_VISIBLE_MODULES=<module_id>`（或 `habana` runtime 下使用 `HABANA_VISIBLE_DEVICES=0`）。多卡 HCCL 扩展可在 `docker-compose.devices.yml` 中取消 `/dev/infiniband` 注释。
+> 若使用第 3 节默认路径转换，直接传入 `MODEL_ROOT=~/.cache/huggingface/Qwen4-35B-A3B-Gaudi2-FP8` 即可。多卡宿主机如需绑定单卡，追加 `HABANA_VISIBLE_MODULES=<module_id>`（由 `hl-smi` 查看）；多卡 HCCL 扩展可在 `docker-compose.yml` 中取消 `/dev/infiniband` 注释。
 
-也可在仓库根目录创建 `.env`（已被 `.gitignore` 忽略）保存常用配置：
+**未指定 `MODEL_ROOT`（自动从 HuggingFace 下载原版 16-bit BF16 模型到 `~/.cache/huggingface/`）**：
+
+```bash
+# 注：原版 Qwen/Qwen4-35B-A3B 为 BF16（权重 ~66.6 GiB HBM + 38.15 GiB CPU PLE），
+# 单卡 96 GiB 直跑 BF16 建议限制 MAX_MODEL_LEN=65536、MTP_TOKENS=0；1M 上下文请先转 FP8。
+MAX_MODEL_LEN=65536 MTP_TOKENS=0 docker compose up -d
+```
+
+**使用 `.env` 保存常用配置**：Docker Compose v2 会**自动读取**与 `docker-compose.yml` 同目录的 `.env` 文件（已被 `.gitignore` 忽略；也可通过 `docker compose --env-file <file>` 指定），优先级为 **Shell 环境变量 > `.env` > `docker-compose.yml` 默认值**：
 
 ```dotenv
 VLLM_GAUDI_IMAGE=docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2
-MODEL_ROOT=/data/models
-CACHE_DIR=/data/cache
-MODEL_PATH=/models/Qwen4-35B-A3B-Gaudi2-FP8
+MODEL_ROOT=/path/to/Qwen4-35B-A3B-Gaudi2-FP8
+# HF_CACHE_DIR=~/.cache/huggingface
+# CACHE_DIR=~/.cache/vllm-gaudi-qwen4
 SERVED_MODEL_NAME=Qwen4-35B-A3B
 PORT=8000
 MAX_MODEL_LEN=1048576
 MAX_NUM_SEQS=12
 MTP_TOKENS=2
 # HABANA_VISIBLE_MODULES=6
+# HF_ENDPOINT=https://hf-mirror.com
+# HF_TOKEN=hf_xxx
 ```
+
+> **说明**：`.env` 仅用于替换 `docker-compose.yml` 中声明的 `${VAR}` 与 `environment:` 列表项（上面示例中的变量均已声明，可直接生效）；若需向容器追加未在 `docker-compose.yml` 中列出的自定义变量，请同时加到 `environment:` 下。此外 `~` 仅在 `volumes` 路径（如 `MODEL_ROOT`、`HF_CACHE_DIR`、`CACHE_DIR`）中会自动展开。
 
 ### 5.2 容器内预热与查看状态
 
@@ -291,19 +340,20 @@ MTP_TOKENS=2
 docker compose ps
 docker compose logs -f vllm-gaudi
 
-# 等待 healthcheck 变为 healthy 后执行一次预热（缓存写入 $CACHE_DIR）
+# 等待 healthcheck 变为 healthy 后执行一次预热（Recipe 缓存写入 ~/.cache/vllm-gaudi-qwen4）
 docker compose --profile warmup run --rm warmup
 ```
 
 ### 5.3 使用同一镜像运行其他模型
 
 ```bash
-docker run --rm -it --runtime=habana --ipc=host --cap-add=SYS_NICE \
+docker run --rm -it --device=/dev/accel:/dev/accel --ipc=host --cap-add=SYS_NICE \
   -p 8000:8000 \
-  -v /data/models:/models:ro \
-  -v /data/cache:/cache \
+  -v /path/to/Your-Other-Model:/models/local:ro \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -v ~/.cache/vllm-gaudi-qwen4:/cache/vllm-gaudi-qwen4 \
   docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 \
-  vllm serve /models/Your-Other-Model --host 0.0.0.0 --port 8000
+  vllm serve /models/local --host 0.0.0.0 --port 8000
 ```
 
 ### 5.4 从源码自行构建镜像

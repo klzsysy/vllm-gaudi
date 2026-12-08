@@ -1,18 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-# Quick-start Docker Compose for Qwen4-35B-A3B (and general models) on Intel Gaudi2.
+# Quick-start Docker Compose for Qwen4-35B-A3B on Intel Gaudi2.
 #
-# Quick start (with habana-container-runtime):
-#   MODEL_ROOT=/path/to/models CACHE_DIR=/path/to/cache docker compose up -d
+# Uses direct /dev/accel device passthrough (no habana-container-runtime required)
+# and mounts ~/.cache/huggingface automatically.
 #
-# Quick start (without habana-container-runtime, direct /dev/accel passthrough):
-#   MODEL_ROOT=/path/to/models CACHE_DIR=/path/to/cache \
-#     docker compose -f docker-compose.yml -f docker-compose.devices.yml up -d
+# Start with converted FP8 model (recommended, supports native 1M context):
+#   MODEL_ROOT=/path/to/Qwen4-35B-A3B-Gaudi2-FP8 docker compose up -d
 #
-# Optional pre-warmup after service is healthy:
+# Start without MODEL_ROOT (auto-downloads Qwen/Qwen4-35B-A3B BF16 into ~/.cache/huggingface):
+#   MAX_MODEL_LEN=65536 MTP_TOKENS=0 docker compose up -d
+#
+# Optional pre-warmup after service becomes healthy:
 #   docker compose --profile warmup run --rm warmup
 #
 # Offline BF16 -> Gaudi2 Safe FP8 conversion (CPU-only, no HPU required):
-#   MODEL_ROOT=/path/to/models docker compose --profile convert run --rm convert
+#   # Searches ~/.cache/huggingface automatically when MODEL_ROOT is omitted:
+#   docker compose --profile convert run --rm convert
+#   # Or specify explicit BF16 input & FP8 output directories:
+#   MODEL_ROOT=/path/to/Qwen4-35B-A3B OUTPUT_DIR=/path/to/Qwen4-35B-A3B-Gaudi2-FP8 \
+#     docker compose --profile convert run --rm convert
 
 services:
   vllm-gaudi:
@@ -21,7 +27,10 @@ services:
       context: .
       dockerfile: Dockerfile.gaudi2
     container_name: ${CONTAINER_NAME:-vllm-gaudi}
-    runtime: ${DOCKER_RUNTIME:-habana}
+    devices:
+      - /dev/accel:/dev/accel
+      # Uncomment below for multi-card HCCL communication:
+      # - /dev/infiniband:/dev/infiniband
     ipc: host
     cap_add:
       - SYS_NICE
@@ -32,13 +41,17 @@ services:
     ports:
       - "${HOST:-0.0.0.0}:${PORT:-8000}:8000"
     volumes:
-      - "${MODEL_ROOT:-./models}:/models:ro"
-      - "${CACHE_DIR:-./cache}:/cache"
+      - "${HF_CACHE_DIR:-~/.cache/huggingface}:/root/.cache/huggingface"
+      - "${CACHE_DIR:-~/.cache/vllm-gaudi-qwen4}:/cache/vllm-gaudi-qwen4"
+      # When MODEL_ROOT is set (e.g. /path/to/Qwen4-35B-A3B-Gaudi2-FP8), mount it at /models/local.
+      # Fallback to HF cache keeps Compose bind-mount syntax valid when MODEL_ROOT is empty.
+      - "${MODEL_ROOT:-~/.cache/huggingface}:/models/local:ro"
     environment:
       - HABANA_VISIBLE_DEVICES=${HABANA_VISIBLE_DEVICES:-all}
       # Optional: pin a single card by module_id on multi-card hosts (leave unset otherwise).
       - HABANA_VISIBLE_MODULES
-      - MODEL_PATH=${MODEL_PATH:-/models/Qwen4-35B-A3B-Gaudi2-FP8}
+      - HOST_MODEL_ROOT=${MODEL_ROOT:-}
+      - MODEL_PATH=${MODEL_PATH:-}
       - SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-Qwen4-35B-A3B}
       - HOST=0.0.0.0
       - PORT=8000
@@ -54,8 +67,8 @@ services:
       - RECIPE_CACHE_MB=${RECIPE_CACHE_MB:-4096}
       - OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
       - CACHE_BASE=/cache/vllm-gaudi-qwen4
-      - HF_HOME=/cache/huggingface
-      # Optional pass-through variables (only forwarded when exported on host).
+      - HF_HOME=/root/.cache/huggingface
+      # Optional pass-through variables (read from shell env or local .env when set).
       - ENABLE_PREFIX_CACHING
       - VLLM_QWEN4_DISABLE_TPC
       - HF_TOKEN
@@ -63,6 +76,22 @@ services:
       - http_proxy
       - https_proxy
       - no_proxy
+    command:
+      - bash
+      - -c
+      - |
+        if [ -n "$${HOST_MODEL_ROOT:-}" ]; then
+          if [ ! -f /models/local/config.json ]; then
+            echo "[ERROR] MODEL_ROOT ($${HOST_MODEL_ROOT}) does not contain config.json." >&2
+            echo "        Please point MODEL_ROOT directly to the model directory, e.g.:" >&2
+            echo "        MODEL_ROOT=/path/to/Qwen4-35B-A3B-Gaudi2-FP8 docker compose up -d" >&2
+            exit 1
+          fi
+          export MODEL_PATH=/models/local
+        else
+          export MODEL_PATH="$${MODEL_PATH:-Qwen/Qwen4-35B-A3B}"
+        fi
+        exec /workspace/vllm-gaudi/examples/serve_qwen4_35b_a3b_gaudi2.sh
     healthcheck:
       test: ["CMD", "curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:8000/health"]
       interval: 15s
@@ -90,17 +119,31 @@ services:
     profiles: ["convert"]
     image: ${VLLM_GAUDI_IMAGE:-docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2}
     volumes:
-      - "${MODEL_ROOT:-./models}:/models"
+      - "${HF_CACHE_DIR:-~/.cache/huggingface}:/root/.cache/huggingface"
+      - "${MODEL_ROOT:-~/.cache/huggingface}:/models/input:ro"
+      - "${OUTPUT_DIR:-~/.cache/huggingface}:/models/output"
+    environment:
+      - HF_HOME=/root/.cache/huggingface
+      - HOST_MODEL_ROOT=${MODEL_ROOT:-}
+      - HOST_OUTPUT_DIR=${OUTPUT_DIR:-}
+      - FP8_SCHEME=${FP8_SCHEME:-moe_lmhead}
+      - CONVERT_WORKERS=${CONVERT_WORKERS:-8}
     command:
-      - python3
-      - /workspace/vllm-gaudi/examples/convert_qwen4_gaudi2_fp8.py
-      - --input-dir
-      - "/models/${BF16_MODEL_SUBDIR:-Qwen4-35B-A3B}"
-      - --output-dir
-      - "/models/${FP8_MODEL_SUBDIR:-Qwen4-35B-A3B-Gaudi2-FP8}"
-      - --scheme
-      - "${FP8_SCHEME:-moe_lmhead}"
-      - --quantize-ple
-      - --verify
-      - --workers
-      - "${CONVERT_WORKERS:-8}"
+      - bash
+      - -c
+      - |
+        ARGS=(
+          --scheme "$${FP8_SCHEME:-moe_lmhead}"
+          --quantize-ple
+          --verify
+          --workers "$${CONVERT_WORKERS:-8}"
+        )
+        if [ -n "$${HOST_MODEL_ROOT:-}" ]; then
+          ARGS+=(--input-dir /models/input)
+        fi
+        if [ -n "$${HOST_OUTPUT_DIR:-}" ]; then
+          ARGS+=(--output-dir /models/output)
+        else
+          ARGS+=(--output-dir /root/.cache/huggingface/Qwen4-35B-A3B-Gaudi2-FP8)
+        fi
+        exec python3 /workspace/vllm-gaudi/examples/convert_qwen4_gaudi2_fp8.py "$${ARGS[@]}"

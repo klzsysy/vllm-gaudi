@@ -17,7 +17,10 @@ Kept in lossless BF16/FP32/I64:
   ``shared_expert_gate``, ``indexer.*``, and ``mtp.fc_{embedding,hidden}``.
 
 Usage:
-    # Recommended for single-card Gaudi2 native 1M context (~55.7 GiB on disk):
+    # Auto-detect BF16 model under ~/.cache/huggingface/ and convert to FP8:
+    python examples/convert_qwen4_gaudi2_fp8.py --quantize-ple --verify
+
+    # Explicit source and target paths (recommended for single-card 1M context, ~55.7 GiB):
     python examples/convert_qwen4_gaudi2_fp8.py \
         --input-dir /path/to/Qwen4-35B-A3B \
         --output-dir /path/to/Qwen4-35B-A3B-Gaudi2-FP8 \
@@ -40,6 +43,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import time
 from typing import Any
 
@@ -47,6 +51,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 import torch
 
+DEFAULT_SOURCE_REPO = "Qwen/Qwen4-35B-A3B"
 GAUDI2_SAFE_FP8_MAX = 224.0
 # IEEE E4M3FN byte encoding for 224.0 is 0x76 (118); 240.0 is 0x77 (119);
 # 0x78..0x7F (and 0xF8..0xFF with sign bit) are NaN on Gaudi2 fp8_143 hardware.
@@ -205,16 +210,126 @@ def quantize_per_channel_gaudi2_fp8(
     return q.contiguous(), scale_inv.contiguous()
 
 
+def _default_hf_home() -> Path:
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        return Path(hf_home).expanduser()
+    return Path.home() / ".cache" / "huggingface"
+
+
+def _is_valid_bf16_checkpoint_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    cfg_path = path / "config.json"
+    if not cfg_path.is_file():
+        return False
+    has_weights = (path / "model.safetensors.index.json").is_file() or (path / "model.safetensors").is_file()
+    if not has_weights:
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if cfg.get("gaudi2_fp8_config") is not None:
+            return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def discover_hf_cache_model(repo_id: str = DEFAULT_SOURCE_REPO) -> tuple[Path | None, list[str]]:
+    """Locate a cached BF16 model snapshot under ``$HF_HOME`` / ``~/.cache/huggingface/``."""
+    repo_clean = repo_id.strip().strip("/")
+    parts = repo_clean.split("/", 1)
+    model_name = parts[-1]
+    hub_folder = f"models--{repo_clean.replace('/', '--')}"
+
+    hf_roots: list[Path] = []
+    for raw in (os.environ.get("HF_HOME", "").strip(), str(Path.home() / ".cache" / "huggingface")):
+        if raw:
+            p = Path(raw).expanduser()
+            if p not in hf_roots:
+                hf_roots.append(p)
+
+    hub_roots: list[Path] = []
+    for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            if p not in hub_roots:
+                hub_roots.append(p)
+    for root in hf_roots:
+        hub = root / "hub"
+        if hub not in hub_roots:
+            hub_roots.append(hub)
+
+    checked: list[str] = []
+
+    # 1. Standard HuggingFace Hub cache: <hub>/models--org--name/snapshots/<rev>
+    for hub in hub_roots:
+        repo_dir = hub / hub_folder
+        snap_root = repo_dir / "snapshots"
+        checked.append(str(snap_root / "*"))
+        if snap_root.is_dir():
+            candidates: list[Path] = []
+            ref_main = repo_dir / "refs" / "main"
+            if ref_main.is_file():
+                rev = ref_main.read_text(encoding="utf-8").strip()
+                if rev:
+                    candidates.append(snap_root / rev)
+            other_snaps = sorted(
+                (p for p in snap_root.iterdir() if p.is_dir() and p not in candidates),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            candidates.extend(other_snaps)
+            for cand in candidates:
+                if _is_valid_bf16_checkpoint_dir(cand):
+                    return cand, checked
+
+    # 2. Direct local directories (e.g. hfd.sh --local-dir ~/.cache/huggingface/Qwen4-35B-A3B)
+    for root in hf_roots:
+        direct_cands = [root / model_name]
+        if len(parts) == 2:
+            direct_cands.append(root / parts[0] / parts[1])
+        for cand in direct_cands:
+            checked.append(str(cand))
+            if _is_valid_bf16_checkpoint_dir(cand):
+                return cand, checked
+
+    return None, checked
+
+
+def _format_missing_model_message(repo_id: str, checked: list[str], explicit_dir: Path | None = None) -> str:
+    model_name = repo_id.strip().strip("/").split("/")[-1]
+    lines: list[str] = []
+    if explicit_dir is not None:
+        lines.append(f"[ERROR] No valid safetensors checkpoint found in --input-dir: {explicit_dir}")
+    else:
+        lines.append(f"[ERROR] Could not find BF16 model '{repo_id}' in default HuggingFace cache.")
+        lines.append("Checked locations:")
+        for loc in checked:
+            lines.append(f"  - {loc}")
+    lines.extend([
+        "",
+        f"Please pass --input-dir /path/to/{model_name}, or download it first with hfd.sh:",
+        "  wget https://hf-mirror.com/hfd/hfd.sh && chmod +x hfd.sh",
+        f"  ./hfd.sh {repo_id} --local-dir ~/.cache/huggingface/{model_name}",
+    ])
+    return "\n".join(lines)
+
+
 def _link_or_copy(src: Path, dst: Path, hardlink: bool) -> str:
     if dst.exists() or dst.is_symlink():
         dst.unlink()
+    # Resolve symlinks (HuggingFace Hub snapshot files are relative symlinks to ../../blobs/*)
+    # so output hardlinks/copies always refer to the real blob and remain valid standalone.
+    src_real = src.resolve()
     if hardlink:
         try:
-            os.link(src, dst)
+            os.link(src_real, dst)
             return "hardlink"
         except OSError:
             pass
-    shutil.copy2(src, dst)
+    shutil.copy2(src_real, dst)
     return "copy"
 
 
@@ -414,7 +529,7 @@ def convert_checkpoint(
             f"Expected sharded index {index_path} or single file {single_path}"
         )
 
-    # Copy non-safetensors metadata/tokenizer files first.
+    # Copy non-safetensors metadata/tokenizer files first (resolve HF snapshot symlinks).
     for entry in sorted(input_dir.iterdir()):
         if entry.name.endswith(".safetensors") or entry.name in (
             "model.safetensors.index.json",
@@ -422,12 +537,13 @@ def convert_checkpoint(
         ):
             continue
         dst = output_dir / entry.name
-        if entry.is_dir():
+        src_entry = entry.resolve()
+        if src_entry.is_dir():
             if dst.exists():
                 shutil.rmtree(dst)
-            shutil.copytree(entry, dst)
+            shutil.copytree(src_entry, dst)
         else:
-            shutil.copy2(entry, dst)
+            shutil.copy2(src_entry, dst)
 
     new_weight_map: dict[str, str] = {}
     total_quantized = 0
@@ -554,8 +670,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Convert Qwen4-35B-A3B BF16 checkpoint to Gaudi2 Safe Per-Channel FP8."
     )
-    parser.add_argument("--input-dir", type=Path, help="Source BF16 checkpoint directory.")
-    parser.add_argument("--output-dir", type=Path, required=True, help="Target FP8 checkpoint directory.")
+    parser.add_argument(
+        "--input-dir",
+        type=str,
+        default="",
+        help="Source BF16 checkpoint directory. If omitted or empty, searches "
+        "$HF_HOME / ~/.cache/huggingface/ automatically.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default="",
+        help="Target FP8 checkpoint directory (default: $HF_HOME/<model>-Gaudi2-FP8, "
+        "i.e. ~/.cache/huggingface/Qwen4-35B-A3B-Gaudi2-FP8).",
+    )
     parser.add_argument("--fp8-max", type=float, default=GAUDI2_SAFE_FP8_MAX)
     parser.add_argument(
         "--scheme",
@@ -579,7 +707,12 @@ def main() -> None:
         action="store_true",
         help="Copy untouched shards instead of hardlinking.",
     )
-    parser.add_argument("--source-repo", type=str, default=None, help="Optional source HF repo_id to record.")
+    parser.add_argument(
+        "--source-repo",
+        type=str,
+        default=None,
+        help=f"Optional source HF repo_id to search/record (default lookup: {DEFAULT_SOURCE_REPO}).",
+    )
     parser.add_argument("--source-revision", type=str, default=None, help="Optional source commit SHA to record.")
     parser.add_argument(
         "--verify",
@@ -593,17 +726,40 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    lookup_repo = (args.source_repo or DEFAULT_SOURCE_REPO).strip()
+    model_name = lookup_repo.strip("/").split("/")[-1]
+    raw_out = (args.output_dir or "").strip()
+    output_dir = Path(raw_out).expanduser() if raw_out else (_default_hf_home() / f"{model_name}-Gaudi2-FP8")
+
     if args.verify_only:
-        verify_checkpoint(args.output_dir, workers=args.workers)
+        verify_checkpoint(output_dir, workers=args.workers)
         return
-    if args.input_dir is None:
-        parser.error("--input-dir is required unless --verify-only is specified.")
-    if args.input_dir.resolve() == args.output_dir.resolve():
+
+    raw_in = (args.input_dir or "").strip()
+    if raw_in:
+        input_dir = Path(raw_in).expanduser()
+        has_weights = (
+            input_dir.is_dir()
+            and ((input_dir / "model.safetensors.index.json").is_file() or (input_dir / "model.safetensors").is_file())
+            and (input_dir / "config.json").is_file()
+        )
+        if not has_weights:
+            print(_format_missing_model_message(lookup_repo, [], explicit_dir=input_dir), file=sys.stderr)
+            raise SystemExit(2)
+    else:
+        found, checked = discover_hf_cache_model(lookup_repo)
+        if found is None:
+            print(_format_missing_model_message(lookup_repo, checked), file=sys.stderr)
+            raise SystemExit(2)
+        input_dir = found
+        print(f"Auto-detected BF16 model in HuggingFace cache: {input_dir}")
+
+    if input_dir.resolve() == output_dir.resolve():
         parser.error("--input-dir and --output-dir must be different directories.")
 
     convert_checkpoint(
-        input_dir=args.input_dir,
-        output_dir=args.output_dir,
+        input_dir=input_dir,
+        output_dir=output_dir,
         fp8_max=args.fp8_max,
         quantize_lm_head=not args.no_quantize_lm_head,
         scheme=args.scheme,
