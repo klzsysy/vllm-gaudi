@@ -6286,7 +6286,16 @@ class HpuQwen4MoeMultiTokenPredictor(nn.Module):
 
         spec_cfg = vllm_config.speculative_config
         if spec_cfg is not None and spec_cfg.draft_model_config is not None:
-            draft_vllm_config = replace(vllm_config, model_config=spec_cfg.draft_model_config)
+            import copy
+
+            # Isolate scheduler_config so constructing the draft VllmConfig does not
+            # mutate the target engine's shared scheduler_config (which would silently
+            # disable async_scheduling and bypass HPUAsyncScheduler).
+            draft_vllm_config = replace(
+                vllm_config,
+                model_config=spec_cfg.draft_model_config,
+                scheduler_config=copy.copy(vllm_config.scheduler_config),
+            )
             draft_vllm_config.quant_config = None
         else:
             draft_vllm_config = vllm_config

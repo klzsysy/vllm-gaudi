@@ -1,17 +1,215 @@
 # SPDX-License-Identifier: Apache-2.0
 from functools import cached_property
 
+from vllm.logger import init_logger
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
+
+import vllm_gaudi.envs as gaudi_envs
+
+logger = init_logger(__name__)
 
 
 class HPUScheduler(Scheduler):
-    """Synchronous scheduling with the chunked-prefill splits of mamba hybrids on HPU.
+    """HPU scheduler base with hybrid chunk splits and concurrent decode-priority controls.
 
-    HPUAsyncScheduler derives from it for the splits. HpuPlatform selects it for
-    speculative decoding with synchronous scheduling on a hybrid model with
-    prefix caching, so that prefill chunks keep the alignment of the async path.
+    ``HPUAsyncScheduler`` derives from this class so both synchronous and async
+    scheduling share identical Mamba/GDN chunk alignment, single-prefill-per-step
+    capping (``VLLM_HPU_MAX_PREFILLS_PER_STEP``), decode-burst prefill cadence
+    (``VLLM_HPU_PREFILL_SCHEDULE_INTERVAL``), partial-chunk alignment
+    (``VLLM_HPU_PREFILL_CHUNK_ALIGN``), and sliver filtering
+    (``VLLM_HPU_MIN_PREFILL_CHUNK``).
     """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        logger.info(
+            "[HPU] Scheduler %s initialized (async=%s, max_prefills_per_step=%d, "
+            "prefill_schedule_interval=%d, prefill_chunk_align=%d, min_prefill_chunk=%d)",
+            type(self).__name__,
+            bool(getattr(self.scheduler_config, "async_scheduling", False)),
+            self._max_prefills_per_step,
+            self._prefill_schedule_interval,
+            self._prefill_chunk_align,
+            self._min_prefill_chunk,
+        )
+
+    @staticmethod
+    def _parse_int_env(raw: str, *, allow_negative: bool = False) -> int:
+        value = raw.strip()
+        if not value:
+            return 0
+        try:
+            parsed = int(value)
+        except ValueError:
+            return 0
+        return parsed if allow_negative else max(parsed, 0)
+
+    @cached_property
+    def _min_prefill_chunk(self) -> int:
+        """``VLLM_HPU_MIN_PREFILL_CHUNK``: smallest first chunk of a new prefill
+        that may join a step already carrying another prefill (0 = off)."""
+        return self._parse_int_env(gaudi_envs.VLLM_HPU_MIN_PREFILL_CHUNK)
+
+    @cached_property
+    def _max_prefills_per_step(self) -> int:
+        """``VLLM_HPU_MAX_PREFILLS_PER_STEP``: max distinct prefill requests per
+        step (0 = unlimited)."""
+        return self._parse_int_env(gaudi_envs.VLLM_HPU_MAX_PREFILLS_PER_STEP)
+
+    @cached_property
+    def _prefill_schedule_interval(self) -> int:
+        """``VLLM_HPU_PREFILL_SCHEDULE_INTERVAL``: decode-burst cadence when
+        active decodes coexist with pending prefills (0/1 = off, >=2 = run up to
+        N-1 decode-only steps per prefill step, -1 = strict decode-first)."""
+        return self._parse_int_env(
+            gaudi_envs.VLLM_HPU_PREFILL_SCHEDULE_INTERVAL, allow_negative=True
+        )
+
+    @cached_property
+    def _prefill_chunk_align(self) -> int:
+        """``VLLM_HPU_PREFILL_CHUNK_ALIGN``: granularity to align partial prefill
+        chunks down to (0/1 = off, e.g. 128 for hybrid GDN/QSA models)."""
+        return self._parse_int_env(gaudi_envs.VLLM_HPU_PREFILL_CHUNK_ALIGN)
+
+    def _required_decode_steps_for_pending_prefill(self, interval: int) -> int:
+        """Compute decode-burst steps required before admitting the next pending prefill.
+
+        Full chunked prefills (or continuation chunks already in ``self.running``)
+        require the full ``interval - 1`` decode steps, whereas short new prompts
+        (e.g., 100-token interactive chats) scale proportionally with
+        ``prompt_tokens / max_num_scheduled_tokens`` so concurrent short chat
+        batches still ramp to ``BS=4..12`` rapidly without serializing at ``BS=1``.
+        """
+        if interval < 0:
+            return 1 << 30
+        full_wait = interval - 1
+        if any(r.is_prefill_chunk for r in self.running):
+            return full_wait
+        if not self.waiting:
+            return full_wait
+        max_batched = max(int(getattr(self, "max_num_scheduled_tokens", 0) or 0), 1)
+        next_req = self.waiting.peek_request()
+        next_rem = max(int(next_req.num_tokens - next_req.num_computed_tokens), 0)
+        return (full_wait * min(next_rem, max_batched)) // max_batched
+
+    def schedule(self, throttle_prefills: bool = False):
+        self._step_prefill_req_ids: set[str] = set()
+        interval = self._prefill_schedule_interval
+        decode_steps = getattr(self, "_hpu_decode_only_steps", 0)
+        force_release = getattr(self, "_hpu_force_release_prefill", False)
+        self._hpu_force_release_prefill = False
+        hpu_defer = False
+        prev_cap_bound = None
+        was_chunked_ids = (
+            {r.request_id for r in self.running if r.is_prefill_chunk}
+            if interval != 0 and interval != 1
+            else ()
+        )
+        if interval != 0 and interval != 1 and not force_release:
+            has_active_decode = any(
+                (not r.is_prefill_chunk) and (not self._needs_no_more_steps(r))
+                for r in self.running
+            )
+            has_pending_prefill = bool(self.waiting) or bool(was_chunked_ids)
+            if has_active_decode and has_pending_prefill:
+                req_wait = self._required_decode_steps_for_pending_prefill(interval)
+                if interval < 0 or decode_steps < req_wait:
+                    hpu_defer = True
+                    throttle_prefills = True
+                    if hasattr(self, "prefill_capacity_bound"):
+                        prev_cap_bound = self.prefill_capacity_bound
+                        self.prefill_capacity_bound = False
+
+        try:
+            output = super().schedule(throttle_prefills)
+        finally:
+            if hpu_defer and prev_cap_bound is not None:
+                self.prefill_capacity_bound = prev_cap_bound
+
+        if interval != 0 and interval != 1:
+            prefill_toks = 0
+            did_chunked = False
+            if self._step_prefill_req_ids:
+                for r in self.running:
+                    rid = r.request_id
+                    if rid in self._step_prefill_req_ids and rid in output.num_scheduled_tokens:
+                        prefill_toks += int(output.num_scheduled_tokens[rid])
+                        if r.is_prefill_chunk or rid in was_chunked_ids:
+                            did_chunked = True
+            if prefill_toks > 0:
+                if interval > 1:
+                    if did_chunked:
+                        cost = interval - 1
+                    else:
+                        max_batched = max(int(getattr(self, "max_num_scheduled_tokens", 0) or 0), 1)
+                        cost = ((interval - 1) * min(prefill_toks, max_batched)) // max_batched
+                    self._hpu_decode_only_steps = max(decode_steps - cost, 0)
+                else:
+                    self._hpu_decode_only_steps = 0
+            elif output.total_num_scheduled_tokens > 0:
+                if interval > 1:
+                    self._hpu_decode_only_steps = min(decode_steps + 1, interval - 1)
+                else:
+                    self._hpu_decode_only_steps = decode_steps + 1
+            elif hpu_defer:
+                # Guard against edge cases where no decode tokens could be scheduled
+                # despite active decodes: release prefill immediately next step.
+                self._hpu_force_release_prefill = True
+                self._hpu_decode_only_steps = max(interval - 1, 0)
+            else:
+                self._hpu_decode_only_steps = 0
+
+        return output
+
+    def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
+        """HPU override: enforce prefill concurrency, chunk alignment, and minimum
+        chunk rules on HPU hybrid models.
+
+        The HPU runner executes each prefill of a hybrid model as a separate
+        pass, so scheduling a second prefill (or a small head sliver) in leftover
+        budget burns a full extra pass and doubles decode stall latency.
+        Returning 0 makes the base scheduler defer/requeue the request cleanly.
+        """
+        num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+        if num_new_tokens == 0:
+            return 0
+
+        remaining = request.num_tokens - num_computed_tokens
+        is_prefill = (num_computed_tokens < request.num_prompt_tokens) or (remaining > 1)
+        if not is_prefill:
+            return num_new_tokens
+
+        # Count prefills actually committed to this step so far (only requests
+        # still in self.running — failed/preempted allocations are excluded).
+        scheduled_prefills = sum(
+            1 for r in self.running if r.request_id in self._step_prefill_req_ids
+        )
+
+        # 1. Cap distinct prefill requests per step (e.g. 1 for hybrid models).
+        max_prefills = self._max_prefills_per_step
+        if max_prefills > 0 and scheduled_prefills >= max_prefills:
+            return 0
+
+        # 2. Align strictly partial prefill chunks (e.g. 8189 -> 8064 on mixed
+        #    decode+prefill steps) without ever truncating final chunks or short prompts.
+        chunk_align = self._prefill_chunk_align
+        if chunk_align > 1 and num_new_tokens < remaining:
+            aligned = (num_new_tokens // chunk_align) * chunk_align
+            if aligned == 0:
+                return 0
+            num_new_tokens = aligned
+
+        # 3. Defer waiting head slivers smaller than VLLM_HPU_MIN_PREFILL_CHUNK
+        #    when another prefill is already in the step.
+        min_chunk = self._min_prefill_chunk
+        if (min_chunk > 0 and request.status != RequestStatus.RUNNING
+                and num_new_tokens < min(min_chunk, remaining)
+                and scheduled_prefills > 0):
+            return 0
+
+        self._step_prefill_req_ids.add(request.request_id)
+        return num_new_tokens
 
     @cached_property
     def _num_mamba_like_layers(self) -> int:

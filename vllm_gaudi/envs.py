@@ -28,6 +28,9 @@ if TYPE_CHECKING:
     HPU_KIMI_KDA_INTRA_SUB_CHUNK: str = "0"
     VLLM_HPU_TWO_STAGE_TOPK: bool = True
     VLLM_HPU_MIN_PREFILL_CHUNK: str = ""
+    VLLM_HPU_MAX_PREFILLS_PER_STEP: str = ""
+    VLLM_HPU_PREFILL_SCHEDULE_INTERVAL: str = ""
+    VLLM_HPU_PREFILL_CHUNK_ALIGN: str = ""
 
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
@@ -152,6 +155,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (integer, empty or 0 = off)
     "VLLM_HPU_MIN_PREFILL_CHUNK":
     lambda: os.environ.get("VLLM_HPU_MIN_PREFILL_CHUNK", ""),
+
+    # Async scheduler: maximum number of distinct prefill requests scheduled in a single step
+    # (integer, empty or 0 = unlimited; 1 avoids serializing multiple hybrid prefill passes in one step)
+    "VLLM_HPU_MAX_PREFILLS_PER_STEP":
+    lambda: os.environ.get("VLLM_HPU_MAX_PREFILLS_PER_STEP", ""),
+
+    # Async scheduler: when active decodes exist alongside pending prefills, run up to (N - 1)
+    # decode-only steps per prefill chunk step (integer; empty/0/1 = off; -1 = strict decode-first).
+    # Unlike upstream --prefill-schedule-interval, stays active even when the waiting queue is
+    # non-empty (C >= 3), preventing concurrent long-context prefill chunks from collapsing decode TPOT.
+    "VLLM_HPU_PREFILL_SCHEDULE_INTERVAL":
+    lambda: os.environ.get("VLLM_HPU_PREFILL_SCHEDULE_INTERVAL", ""),
+
+    # Async scheduler: align partial prefill chunks (strictly smaller than remaining prompt tokens)
+    # down to a multiple of this token granularity (integer, empty or 0/1 = off; e.g. 128 for GDN/QSA).
+    "VLLM_HPU_PREFILL_CHUNK_ALIGN":
+    lambda: os.environ.get("VLLM_HPU_PREFILL_CHUNK_ALIGN", ""),
 }
 
 # end-env-vars-definition

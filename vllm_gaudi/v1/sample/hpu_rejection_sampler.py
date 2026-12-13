@@ -2,6 +2,7 @@
 
 from vllm_gaudi.v1._vendored.sample import rejection_sampler
 import torch
+import types
 from typing import Callable, Optional
 from vllm.v1.outputs import LogprobsTensors, SamplerOutput
 from vllm_gaudi.v1._vendored.sample.logits_processor.builtin import MinTokensLogitsProcessor
@@ -347,25 +348,38 @@ def _random_rejection_sample_topk_fused(
     top_p: torch.Tensor,
     k_cap: int,
     has_top_p: bool,
+    use_tpc_topk: bool = False,
 ) -> torch.Tensor:
     """Single-graph non-greedy rejection sampling when all random rows have top_k <= k_cap.
 
     Replaces TWO full-vocabulary (248K) sorts + eager full-vocab softmax + eager
-    248K RNG + eager 248K recovery argmax with ONE fused ``topk(k=k_cap)`` over
-    raw model logits followed by exact temperature / top-k / top-p / rejection
-    sampling purely in the ``k_cap``-element subspace (64 or 256).
+    248K RNG + eager 248K recovery argmax with ONE fused ``topk(k=k_cap)`` (or
+    24-core Gaudi2 TPC-C ``vocab_topk_bf16`` directly on raw logits without
+    ``index_select`` copy) followed by exact temperature / top-k / top-p /
+    rejection sampling purely in the ``k_cap``-element subspace (64 or 256).
     """
     device = logits.device
     num_seqs = bonus_logits_indices.shape[0]
     k_drafts = target_logits_indices.shape[0] // num_seqs
-    all_row_indices = torch.cat(
-        [bonus_logits_indices.long(), target_logits_indices.clamp_min(0).long()],
-        dim=0,
-    )
-    rows = logits.index_select(0, all_row_indices)  # [BS * (1 + K), V]
-    top_vals, top_idx = torch.topk(rows, k=k_cap, dim=-1, largest=True, sorted=True)
-    top_vals = top_vals.to(torch.float32)
-    top_idx_i32 = top_idx.to(torch.int32)
+    if use_tpc_topk:
+        from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
+
+        all_row_indices_i32 = torch.cat(
+            [bonus_logits_indices.to(torch.int32), target_logits_indices.clamp_min(0).to(torch.int32)],
+            dim=0,
+        )
+        unsorted_vals, unsorted_idx = qtpc.vocab_topk_bf16(logits, all_row_indices_i32, k_cap)
+        top_vals, sort_ord = torch.sort(unsorted_vals, dim=-1, descending=True)
+        top_idx_i32 = unsorted_idx.gather(-1, sort_ord)
+    else:
+        all_row_indices = torch.cat(
+            [bonus_logits_indices.long(), target_logits_indices.clamp_min(0).long()],
+            dim=0,
+        )
+        rows = logits.index_select(0, all_row_indices)  # [BS * (1 + K), V]
+        top_vals, top_idx = torch.topk(rows, k=k_cap, dim=-1, largest=True, sorted=True)
+        top_vals = top_vals.to(torch.float32)
+        top_idx_i32 = top_idx.to(torch.int32)
 
     is_greedy_seq = temperature < _SAMPLING_EPS
     safe_temp = torch.where(is_greedy_seq, torch.ones_like(temperature), temperature).to(torch.float32)
@@ -428,9 +442,79 @@ def _random_rejection_sample_topk_fused(
     return _assemble_output(draft_ids, kept, replacement_ids, bonus_token_ids, num_drafts)
 
 
-_compiled_greedy_rejection_sample: Callable = _greedy_rejection_sample_fused
-_compiled_random_rejection_sample_topk: Callable = _random_rejection_sample_topk_fused
+_compile_fn_ref: Optional[Callable[[Callable], Callable]] = None
+_compiled_greedy_cache: dict[tuple, Callable] = {}
+_compiled_random_topk_cache: dict[tuple, Callable] = {}
 _num_drafts_tensor_cache: dict[tuple[str, tuple[int, ...]], torch.Tensor] = {}
+
+
+def _clone_fn_with_unique_code(fn: Callable, unique_name: str) -> Callable:
+    """Clone ``fn`` with a distinct ``PyCodeObject`` so TorchDynamo tracks its
+    ``recompile_limit`` independently per bucket key instead of sharing the
+    same bytecode ``co_extra`` slot across closures."""
+    new_code = fn.__code__.replace(co_name=unique_name)
+    return types.FunctionType(
+        new_code,
+        fn.__globals__,
+        name=unique_name,
+        argdefs=fn.__defaults__,
+        closure=fn.__closure__,
+    )
+
+
+def _get_compiled_greedy_fn(logits: torch.Tensor, num_seqs: int, target_len: int) -> Callable:
+    """Return a per-shape compiled greedy rejection sampler (avoids Dynamo recompile_limit=8)."""
+    if _compile_fn_ref is None:
+        return _greedy_rejection_sample_fused
+    key = (int(logits.shape[0]), int(logits.shape[1]), str(logits.dtype), num_seqs, target_len)
+    fn = _compiled_greedy_cache.get(key)
+    if fn is None:
+        def _impl(l, bi, ti, di, nd):
+            return _greedy_rejection_sample_fused(l, bi, ti, di, nd)
+        unique_impl = _clone_fn_with_unique_code(
+            _impl, f"_hpu_greedy_rej_b{num_seqs}_r{int(logits.shape[0])}_t{target_len}"
+        )
+        fn = _compile_fn_ref(unique_impl)
+        _compiled_greedy_cache[key] = fn
+    return fn
+
+
+def _get_compiled_random_topk_fn(
+    logits: torch.Tensor,
+    num_seqs: int,
+    target_len: int,
+    k_cap: int,
+    has_top_p: bool,
+    use_tpc_topk: bool,
+) -> Callable:
+    """Return a per-shape compiled non-greedy Top-K rejection sampler (avoids Dynamo recompile_limit=8)."""
+    if _compile_fn_ref is None:
+        return lambda l, bi, ti, di, nd, t, tk, tp: _random_rejection_sample_topk_fused(
+            l, bi, ti, di, nd, t, tk, tp, k_cap, has_top_p, use_tpc_topk
+        )
+    key = (
+        int(logits.shape[0]),
+        int(logits.shape[1]),
+        str(logits.dtype),
+        num_seqs,
+        target_len,
+        k_cap,
+        has_top_p,
+        use_tpc_topk,
+    )
+    fn = _compiled_random_topk_cache.get(key)
+    if fn is None:
+        def _impl(l, bi, ti, di, nd, t, tk, tp):
+            return _random_rejection_sample_topk_fused(
+                l, bi, ti, di, nd, t, tk, tp, k_cap, has_top_p, use_tpc_topk
+            )
+        unique_impl = _clone_fn_with_unique_code(
+            _impl,
+            f"_hpu_rand_rej_b{num_seqs}_r{int(logits.shape[0])}_k{k_cap}_p{int(has_top_p)}_t{int(use_tpc_topk)}",
+        )
+        fn = _compile_fn_ref(unique_impl)
+        _compiled_random_topk_cache[key] = fn
+    return fn
 
 
 def _get_num_drafts_tensor(num_draft_tokens: list[int], device: torch.device) -> torch.Tensor:
@@ -470,7 +554,10 @@ def _hpu_rejection_sampler_forward(
     )
     if common_fast and sampling_metadata.all_greedy:
         num_drafts = _get_num_drafts_tensor(metadata.num_draft_tokens, logits.device)
-        output_token_ids = _compiled_greedy_rejection_sample(
+        greedy_fn = _get_compiled_greedy_fn(
+            logits, int(metadata.bonus_logits_indices.shape[0]), int(metadata.target_logits_indices.shape[0])
+        )
+        output_token_ids = greedy_fn(
             logits,
             metadata.bonus_logits_indices,
             metadata.target_logits_indices,
@@ -492,11 +579,32 @@ def _hpu_rejection_sampler_forward(
         and sampling_metadata.temperature.shape[0] == metadata.bonus_logits_indices.shape[0]
         and (metadata.target_logits_indices.shape[0] % metadata.bonus_logits_indices.shape[0]) == 0
     ):
+        import os
+
+        from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
+
         k_cap = 64 if max_top_k_cpu <= 64 else 256
         num_drafts = _get_num_drafts_tensor(metadata.num_draft_tokens, logits.device)
         has_top_p = sampling_metadata.top_p is not None
         top_p_t = sampling_metadata.top_p if has_top_p else sampling_metadata.temperature
-        output_token_ids = _compiled_random_rejection_sample_topk(
+        use_tpc_topk = (
+            logits.device.type == "hpu"
+            and logits.dtype == torch.bfloat16
+            and logits.ndim == 2
+            and (logits.shape[-1] % 128) == 0
+            and logits.shape[-1] <= 524288
+            and qtpc.available
+            and os.environ.get("VLLM_QWEN4_DISABLE_TPC_SAMPLER", "0") != "1"
+        )
+        rand_fn = _get_compiled_random_topk_fn(
+            logits,
+            int(metadata.bonus_logits_indices.shape[0]),
+            int(metadata.target_logits_indices.shape[0]),
+            k_cap,
+            has_top_p,
+            use_tpc_topk,
+        )
+        output_token_ids = rand_fn(
             logits,
             metadata.bonus_logits_indices,
             metadata.target_logits_indices,
@@ -505,8 +613,6 @@ def _hpu_rejection_sampler_forward(
             sampling_metadata.temperature,
             sampling_metadata.top_k,
             top_p_t,
-            k_cap,
-            has_top_p,
         )
         return SamplerOutput(sampled_token_ids=output_token_ids, logprobs_tensors=None)
     return _orig_rejection_sampler_forward(self, metadata, draft_probs, logits, sampling_metadata)
@@ -519,10 +625,11 @@ def compile_sampling_constraints(compile_fn: Callable[[Callable], Callable]) -> 
     compiled one replaces it there. Eager, its full-vocabulary top-p sort
     costs about as much as the sampler's own one, again for every step.
     """
-    global _compiled_greedy_rejection_sample, _compiled_random_rejection_sample_topk
+    global _compile_fn_ref
     rejection_sampler.apply_sampling_constraints = compile_fn(apply_sampling_constraints)
-    _compiled_greedy_rejection_sample = compile_fn(_greedy_rejection_sample_fused)
-    _compiled_random_rejection_sample_topk = compile_fn(_random_rejection_sample_topk_fused)
+    _compile_fn_ref = compile_fn
+    _compiled_greedy_cache.clear()
+    _compiled_random_topk_cache.clear()
 
 
 def warmup_sampling_constraints(logits: torch.Tensor, sampling_metadata: SamplingMetadata) -> None:

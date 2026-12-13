@@ -2472,18 +2472,55 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         variant[real_tokens] = (blocks * block_size + shifted % block_size)[real_tokens].to(variant.dtype)
         return variant
 
-    def _get_compiled_qwen4_decode_prep_fn(self, num_groups: int, bsz: int, seq_len: int, num_spec: int,
-                                           prev_bsz: int, drafts_bsz: int):
+    @staticmethod
+    def _pad_qwen4_decode_prep_tensor(
+        tensor: torch.Tensor, target_rows: int, target_cols: int | None = None
+    ) -> torch.Tensor:
+        """Normalize an async spec-decode prep input to fixed [target_rows, (target_cols)] int32.
+
+        Padding prev_sampled / prev_num_valid / prev_resume_valid / drafts to a fixed
+        runner capacity keeps ``_get_compiled_qwen4_decode_prep_fn`` at one compiled
+        graph per decode batch bucket, eliminating 218-274 ms mid-decode recompiles
+        whenever concurrency transitions (e.g. BS=1->2->3->4->3->2->1) or prefill->decode.
+        """
+        t = tensor if tensor.dtype == torch.int32 else tensor.to(torch.int32)
+        pad_rows = target_rows - int(t.shape[0])
+        if target_cols is not None:
+            if t.ndim == 1:
+                t = t.unsqueeze(1)
+            pad_cols = target_cols - int(t.shape[1])
+            if pad_rows > 0 or pad_cols > 0:
+                t = torch.nn.functional.pad(t, (0, max(pad_cols, 0), 0, max(pad_rows, 0)))
+        elif pad_rows > 0:
+            t = torch.nn.functional.pad(t, (0, pad_rows))
+        return t
+
+    def _get_compiled_qwen4_decode_prep_fn(
+        self,
+        num_groups: int,
+        bsz: int,
+        seq_len: int,
+        num_spec: int,
+        prev_cap: int | None = None,
+        prev_cols: int | None = None,
+        *,
+        prev_bsz: int | None = None,
+        drafts_bsz: int | None = None,
+    ):
         """Return a compiled single-graph HPU decode prep function for Qwen4 async spec decode.
 
         Replaces ~22 separate async_h2d_copy calls and ~35 eager HPU ops per decode step with
         ONE packed H2D DMA + ONE compiled HPU graph launch (~3.7 ms/step saved on BS=1..4).
+        Inputs are normalized to a fixed capacity ``prev_cap`` so concurrency changes never
+        trigger mid-decode recompilations.
         """
         cache = getattr(self, "_compiled_qwen4_decode_prep_cache", None)
         if cache is None:
             cache = {}
             self._compiled_qwen4_decode_prep_cache = cache
-        key = (num_groups, bsz, seq_len, num_spec, prev_bsz, drafts_bsz)
+        prev_cap = max(prev_cap or 0, prev_bsz or 0, drafts_bsz or 0, bsz, 1)
+        cols = (num_spec + 1) if prev_cols is None else prev_cols
+        key = (num_groups, bsz, seq_len, num_spec, prev_cap, cols)
         fn = cache.get(key)
         if fn is not None:
             return fn
@@ -2545,8 +2582,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             log_idx = packed[o_log_idx[0]:o_log_idx[1]]
 
             in_prev = prev_rows >= 0
-            safe_prev = prev_rows.clamp(0, prev_bsz - 1).long()
-            safe_prev_d = prev_rows.clamp(0, drafts_bsz - 1).long()
+            safe_prev = prev_rows.clamp(0, prev_cap - 1).long()
             p_nv = prev_num_valid_all.index_select(0, safe_prev)
             delta = torch.where(in_prev, prev_nd + 1 - p_nv, torch.zeros_like(p_nv))
             p_rv = prev_resume_valid_all.index_select(0, safe_prev)
@@ -2572,7 +2608,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             ).view(-1)
             prev_last_tok = last_valid.index_select(0, safe_prev).to(torch.int32)
             col0 = torch.where(in_prev, prev_last_tok, tok_raw[:, 0])
-            prev_d = prev_drafts_all.index_select(0, safe_prev_d).to(torch.int32)
+            prev_d = prev_drafts_all.index_select(0, safe_prev).to(torch.int32)
             cols_d = torch.where(draft_mask, prev_d, tok_raw[:, 1:])
             token_ids_dev = torch.cat([col0.unsqueeze(1), cols_d], dim=1).reshape(BS, 1)
             draft_tok_ids = token_ids_dev.index_select(
@@ -2600,7 +2636,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             )
 
         if torch.device(self.device).type == "hpu" and not getattr(self.vllm_config.model_config, "enforce_eager", False):
-            compiled_fn = torch.compile(_prep_hpu_impl, backend="hpu_backend", dynamic=False)
+            import types
+
+            unique_name = f"_qwen4_decode_prep_g{G}_b{B}_s{S}_k{K}_p{prev_cap}_c{cols}"
+            unique_impl = types.FunctionType(
+                _prep_hpu_impl.__code__.replace(co_name=unique_name),
+                _prep_hpu_impl.__globals__,
+                name=unique_name,
+                argdefs=_prep_hpu_impl.__defaults__,
+                closure=_prep_hpu_impl.__closure__,
+            )
+            compiled_fn = torch.compile(unique_impl, backend="hpu_backend", dynamic=False)
         else:
             compiled_fn = _prep_hpu_impl
         cache[key] = compiled_fn
@@ -4983,12 +5029,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 else prev_nv_hpu
             )
             prev_B = int(prev_sampled.shape[0])
-            if not has_drafts_hpu or drafts_hpu.shape[0] == 0:
-                drafts_in = torch.zeros((max(prev_B, 1), K), dtype=torch.int64, device=self.device)
+            drafts_rows = int(drafts_hpu.shape[0]) if has_drafts_hpu else 0
+            prev_cap = max(int(self.max_num_seqs), B, prev_B, drafts_rows, 1)
+            prev_cols = max(NS, int(prev_sampled.shape[1]) if prev_sampled.ndim >= 2 else 1)
+            prev_sampled_pad = self._pad_qwen4_decode_prep_tensor(prev_sampled, prev_cap, prev_cols)
+            prev_nv_pad = self._pad_qwen4_decode_prep_tensor(prev_nv_hpu, prev_cap)
+            prev_rv_pad = self._pad_qwen4_decode_prep_tensor(prev_rv_hpu, prev_cap)
+            if not has_drafts_hpu or drafts_rows == 0:
+                drafts_pad = torch.zeros((prev_cap, K), dtype=torch.int32, device=self.device)
             else:
-                drafts_in = drafts_hpu
+                drafts_pad = self._pad_qwen4_decode_prep_tensor(drafts_hpu, prev_cap, K)
 
-            prep_fn = self._get_compiled_qwen4_decode_prep_fn(G, B, S, K, prev_B, int(drafts_in.shape[0]))
+            prep_fn = self._get_compiled_qwen4_decode_prep_fn(G, B, S, K, prev_cap, prev_cols)
             (
                 delta,
                 positions_device,
@@ -5008,7 +5060,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 target_logits_indices_device,
                 bonus_logits_indices_device,
                 logits_indices_device,
-            ) = prep_fn(packed_hpu, prev_sampled, prev_nv_hpu, prev_rv_hpu, drafts_in)
+            ) = prep_fn(packed_hpu, prev_sampled_pad, prev_nv_pad, prev_rv_pad, drafts_pad)
             self._async_spec_delta = delta
 
             spec_decode_metadata = SpecDecodeMetadata(

@@ -266,6 +266,14 @@ if available:
             summed.new_empty((bsz, seq_len, 512), dtype=torch.int32),
         )
 
+    @torch.library.register_fake("custom_op::vllm_qwen4_vocab_topk_bf16")
+    def _fake_vocab_topk_bf16(logits, row_indices, k_cap):
+        r = row_indices.shape[0]
+        return (
+            logits.new_empty((r, int(k_cap)), dtype=torch.float32),
+            row_indices.new_empty((r, int(k_cap)), dtype=torch.int32),
+        )
+
 
 def gdn_conv_silu(
     x: torch.Tensor,
@@ -589,3 +597,11 @@ def qsa_prefill_topk_summed(
     return torch.ops.custom_op.vllm_qwen4_qsa_prefill_topk_summed(
         summed, vis_groups, g_start_t, prev_scores, prev_gids, vec_mask, row_bounds, int(has_prev)
     )
+
+
+def vocab_topk_bf16(
+    logits: torch.Tensor,
+    row_indices: torch.Tensor,
+    k_cap: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops.custom_op.vllm_qwen4_vocab_topk_bf16(logits, row_indices, int(k_cap))

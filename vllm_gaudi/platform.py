@@ -391,6 +391,14 @@ class HpuPlatform(Platform):
                 cls._async_spec_decode_enabled(vllm_config) and uses_eagle_proposer(spec_config)
                 and (spec_config.num_speculative_tokens == 1
                      or (is_qwen4_model(vllm_config.model_config) and spec_config.num_speculative_tokens >= 1))):
+            logger.info(
+                "[HPU] Disabling async scheduling for speculative decoding "
+                "(async_spec=%s, eagle=%s, qwen4=%s, k=%s).",
+                cls._async_spec_decode_enabled(vllm_config),
+                uses_eagle_proposer(spec_config),
+                is_qwen4_model(vllm_config.model_config),
+                spec_config.num_speculative_tokens,
+            )
             vllm_config.scheduler_config.async_scheduling = False
         # Since the Model Runner V1 removal (vLLM aac1b2a4f3) vLLM enables async scheduling for pipeline
         # parallelism too; the HPU runner does not support that combination.
@@ -409,17 +417,35 @@ class HpuPlatform(Platform):
 
     @classmethod
     def _maybe_use_hpu_scheduler(cls, vllm_config: VllmConfig) -> None:
-        """Keep HPUAsyncScheduler's prefill chunks for synchronous speculative decoding on hybrids.
+        """Select ``HPUScheduler`` for synchronous runs that need HPU prefill controls.
 
         With prefix caching, upstream's synchronous scheduler ends the prefill
-        chunks of a hybrid model on KV cache block boundaries. HPUScheduler
-        splits them as HPUAsyncScheduler does, on the mamba chunk grid that the
-        HPU prefill path and its buckets expect.
+        chunks of a hybrid model on KV cache block boundaries; ``HPUScheduler``
+        keeps the mamba chunk grid alignment. It also hosts the opt-in HPU
+        concurrent prefill controls (``VLLM_HPU_MAX_PREFILLS_PER_STEP``,
+        ``VLLM_HPU_PREFILL_SCHEDULE_INTERVAL``, ``VLLM_HPU_PREFILL_CHUNK_ALIGN``,
+        ``VLLM_HPU_MIN_PREFILL_CHUNK``) so synchronous runs obey them too.
         """
+        import vllm_gaudi.envs as gaudi_envs
+
         scheduler_config = vllm_config.scheduler_config
-        if (vllm_config.speculative_config is not None and not scheduler_config.async_scheduling
-                and scheduler_config.scheduler_cls is None and vllm_config.cache_config.enable_prefix_caching
-                and getattr(vllm_config.model_config, 'is_hybrid', False)):
+        if scheduler_config.async_scheduling or scheduler_config.scheduler_cls is not None:
+            return
+        needs_hybrid_split = (
+            vllm_config.speculative_config is not None
+            and vllm_config.cache_config.enable_prefix_caching
+            and getattr(vllm_config.model_config, 'is_hybrid', False)
+        )
+        has_hpu_prefill_policy = any(
+            str(v).strip() not in ("", "0")
+            for v in (
+                gaudi_envs.VLLM_HPU_MIN_PREFILL_CHUNK,
+                gaudi_envs.VLLM_HPU_MAX_PREFILLS_PER_STEP,
+                gaudi_envs.VLLM_HPU_PREFILL_SCHEDULE_INTERVAL,
+                gaudi_envs.VLLM_HPU_PREFILL_CHUNK_ALIGN,
+            )
+        )
+        if needs_hybrid_split or has_hpu_prefill_policy:
             scheduler_config.scheduler_cls = "vllm_gaudi.v1.core.sched.hpu_scheduler.HPUScheduler"
 
     @classmethod

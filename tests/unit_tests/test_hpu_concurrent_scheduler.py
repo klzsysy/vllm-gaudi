@@ -1,0 +1,368 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for HPUAsyncScheduler concurrent decode-priority and prefill controls.
+
+Uses a local temporary HuggingFace config.json so all tests run 100% offline.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+from vllm.v1.request import Request
+from vllm.v1.structured_output import StructuredOutputManager
+
+from vllm_gaudi.v1.core.sched.hpu_async_scheduler import HPUAsyncScheduler
+
+BLOCK_SIZE = 16
+MNBT = 1024
+
+
+@pytest.fixture(scope="module")
+def offline_model_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Create a tiny local OPT config so ModelConfig works completely offline."""
+    model_dir = tmp_path_factory.mktemp("offline_opt")
+    cfg = {
+        "architectures": ["OPTForCausalLM"],
+        "model_type": "opt",
+        "vocab_size": 1024,
+        "hidden_size": 64,
+        "num_attention_heads": 2,
+        "num_hidden_layers": 2,
+        "ffn_dim": 128,
+        "max_position_embeddings": 4096,
+        "word_embed_proj_dim": 64,
+        "do_layer_norm_before": True,
+        "eos_token_id": 2,
+        "bos_token_id": 2,
+        "pad_token_id": 1,
+    }
+    (model_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    return model_dir
+
+
+def _make_scheduler(
+    cls,
+    model_dir: Path,
+    *,
+    max_num_batched_tokens: int = MNBT,
+    max_model_len: int = 4096,
+    max_num_seqs: int = 16,
+):
+    model_config = ModelConfig(
+        model=str(model_dir),
+        dtype="float16",
+        seed=42,
+        skip_tokenizer_init=True,
+        max_model_len=max_model_len,
+    )
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_model_len=max_model_len,
+        enable_chunked_prefill=True,
+        async_scheduling=True,
+        is_encoder_decoder=False,
+        watermark=0.0,
+    )
+    cache_config = CacheConfig(
+        block_size=BLOCK_SIZE,
+        cache_dtype="auto",
+        enable_prefix_caching=False,
+    )
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=model_config,
+        cache_config=cache_config,
+        device_config=DeviceConfig("cpu"),
+        parallel_config=ParallelConfig(),
+    )
+    num_blocks = 2048
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({
+                "layer": FullAttentionManager.layer_config(
+                    AttentionSpec(
+                        block_size=BLOCK_SIZE,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    )
+                )
+            })
+        ],
+    )
+    cache_config.num_gpu_blocks = num_blocks
+    return cls(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=BLOCK_SIZE,
+        collect_stats=True,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+
+
+def _make_requests(*prompt_lens: int, max_tokens: int = 16, prefix: str = "r") -> list[Request]:
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
+    reqs: list[Request] = []
+    for i, length in enumerate(prompt_lens):
+        params = SamplingParams(ignore_eos=True, max_tokens=max_tokens)
+        params.update_from_generation_config({}, 2)
+        reqs.append(
+            Request(
+                request_id=f"{prefix}{i}",
+                prompt_token_ids=[(i + 3) % 100 + 3] * length,
+                sampling_params=params,
+                pooling_params=None,
+                block_hasher=hasher,
+            )
+        )
+    return reqs
+
+
+@pytest.fixture(autouse=True)
+def _clear_hpu_sched_envs(monkeypatch):
+    for name in (
+        "VLLM_HPU_MIN_PREFILL_CHUNK",
+        "VLLM_HPU_MAX_PREFILLS_PER_STEP",
+        "VLLM_HPU_PREFILL_SCHEDULE_INTERVAL",
+        "VLLM_HPU_PREFILL_CHUNK_ALIGN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_defaults_match_upstream_async_scheduler(offline_model_dir: Path):
+    hpu = _make_scheduler(HPUAsyncScheduler, offline_model_dir)
+    base = _make_scheduler(AsyncScheduler, offline_model_dir)
+    for req in _make_requests(600, 600, 1500):
+        hpu.add_request(req)
+    for req in _make_requests(600, 600, 1500):
+        base.add_request(req)
+    hpu_steps = [dict(hpu.schedule().num_scheduled_tokens) for _ in range(6)]
+    base_steps = [dict(base.schedule().num_scheduled_tokens) for _ in range(6)]
+    assert hpu_steps == base_steps
+
+
+def test_max_prefills_per_step_prevents_double_prefill(
+    monkeypatch: pytest.MonkeyPatch, offline_model_dir: Path
+):
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    sched = _make_scheduler(HPUAsyncScheduler, offline_model_dir)
+    for req in _make_requests(600, 600):
+        sched.add_request(req)
+
+    # Without the cap, r0 (600) + r1 (424) would share step 0 and run two hybrid passes.
+    s0 = dict(sched.schedule().num_scheduled_tokens)
+    s1 = dict(sched.schedule().num_scheduled_tokens)
+    s2 = dict(sched.schedule().num_scheduled_tokens)
+    assert s0 == {"r0": 600}
+    assert s1 == {"r0": 1, "r1": 600}
+    assert s2 == {"r0": 1, "r1": 1}
+
+
+def test_prefill_chunk_align_rounds_partial_chunks_only(
+    monkeypatch: pytest.MonkeyPatch, offline_model_dir: Path
+):
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_ALIGN", "128")
+    sched = _make_scheduler(HPUAsyncScheduler, offline_model_dir)
+    for req in _make_requests(600, 2000):
+        sched.add_request(req)
+
+    # Step 0: r0 finishes whole 600-token prompt (final chunk is NOT truncated to 512).
+    s0 = dict(sched.schedule().num_scheduled_tokens)
+    assert s0 == {"r0": 600}
+
+    # Step 1: r0 decodes (1) + r1 gets partial chunk from leftover 1023 -> aligned down to 896 (7*128).
+    s1 = dict(sched.schedule().num_scheduled_tokens)
+    assert s1 == {"r0": 1, "r1": 896}
+
+    # Step 2: r1 still has 1104 remaining > 1023 -> aligned down to 896 again.
+    s2 = dict(sched.schedule().num_scheduled_tokens)
+    assert s2 == {"r0": 1, "r1": 896}
+
+    # Step 3: r1 final remainder = 2000 - 1792 = 208 (NOT truncated).
+    s3 = dict(sched.schedule().num_scheduled_tokens)
+    assert s3 == {"r0": 1, "r1": 208}
+
+
+def test_prefill_schedule_interval_c2_and_c4_bypass_capacity_bound(
+    monkeypatch: pytest.MonkeyPatch, offline_model_dir: Path
+):
+    """At C=4 (num_waiting > 0 -> prefill_capacity_bound=True), HPU cadence must still hold."""
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_SCHEDULE_INTERVAL", "4")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_ALIGN", "128")
+
+    sched = _make_scheduler(HPUAsyncScheduler, offline_model_dir)
+    # r0 pure prefill: 1024 + 1024 (no active decode yet -> zero deferral).
+    # Using exact 2048-token prompt leaves token_budget=0 on both steps so upstream
+    # leaves r1/r2/r3 unvisited in waiting and marks prefill_capacity_bound=True.
+    for req in _make_requests(2048, 1500, 1500, 1500, max_tokens=20):
+        sched.add_request(req)
+
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1024}
+    assert getattr(sched, "prefill_capacity_bound", False) is True
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1024}
+    # Verify upstream marked capacity_bound=True because r1/r2/r3 are waiting with 0 budget left.
+    assert getattr(sched, "prefill_capacity_bound", False) is True
+
+    # Next 3 steps (interval - 1 = 3): pure decode bursts for r0 even though
+    # prefill_capacity_bound=True and 3 requests are waiting!
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1}
+
+    # Step 4 of cycle: release ONE 128-aligned prefill chunk for r1 alongside r0 decode.
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 896}
+
+    # Force prefill_capacity_bound=True again (as occurs when chunk exhausts budget) and
+    # verify r0 still gets its full decode burst while r1's remainder waits.
+    sched.prefill_capacity_bound = True
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1}
+
+    # Step 4 of next cycle: r1 finishes its remaining 604 tokens (r2 still blocked by MAX_PREFILLS=1).
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 604}
+
+    # Next 3 steps: BOTH r0 and r1 decode together at BS=2 while r2/r3 wait!
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1}
+
+    # Release r2 chunk 1 alongside BS=2 decode (1024 - 2 = 1022 -> 896 aligned).
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1, "r2": 896}
+
+
+def test_short_prompts_ramp_concurrency_without_serializing(
+    monkeypatch: pytest.MonkeyPatch, offline_model_dir: Path
+):
+    """Short prompts (< max_batched / interval) scale wait proportionally so BS=4 chat
+    ramps in 4 steps (1 prefill/step) instead of serializing one request at a time."""
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_SCHEDULE_INTERVAL", "64")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_ALIGN", "128")
+
+    sched = _make_scheduler(
+        HPUAsyncScheduler, offline_model_dir, max_num_batched_tokens=8192, max_num_seqs=12
+    )
+    for req in _make_requests(100, 100, 100, 100, max_tokens=20):
+        sched.add_request(req)
+
+    # 63 * 100 // 8192 == 0 -> admits 1 short prompt per step alongside active decodes.
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 100}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 100}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1, "r2": 100}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1, "r2": 1, "r3": 100}
+    # Step 4: all 4 decode together at BS=4.
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1, "r2": 1, "r3": 1}
+
+
+def test_prefill_schedule_interval_credit_immediate_admission_for_late_arrival(
+    monkeypatch: pytest.MonkeyPatch, offline_model_dir: Path
+):
+    """If an existing request has already decoded >= interval-1 idle steps, a new prompt prefills immediately."""
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_SCHEDULE_INTERVAL", "4")
+
+    sched = _make_scheduler(HPUAsyncScheduler, offline_model_dir)
+    r0 = _make_requests(500, max_tokens=20, prefix="a")[0]
+    sched.add_request(r0)
+
+    # r0 prefills, then decodes alone for 3 steps (accrues full credit = interval - 1).
+    assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 500}
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 1}
+
+    # Late-arriving interactive prompt b0 arrives: admitted IMMEDIATELY with 0-step wait!
+    b0 = _make_requests(1500, max_tokens=20, prefix="b")[0]
+    sched.add_request(b0)
+    s_admit = dict(sched.schedule().num_scheduled_tokens)
+    assert "a0" in s_admit and "b0" in s_admit and s_admit["b0"] > 1
+
+    # Credit reset to 0 after b0's first chunk -> a0 gets 3 uninterrupted decode steps before b0's 2nd chunk.
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 1}
+
+
+def test_strict_decode_first_mode_negative_one(
+    monkeypatch: pytest.MonkeyPatch, offline_model_dir: Path
+):
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_SCHEDULE_INTERVAL", "-1")
+
+    sched = _make_scheduler(HPUAsyncScheduler, offline_model_dir)
+    for req in _make_requests(500, 500, max_tokens=4):
+        sched.add_request(req)
+
+    # r0 prefills whole 500 tokens.
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 500}
+    # r0 has max_tokens=4: prefill produced placeholder 1, so 3 more decode steps before _needs_no_more_steps.
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1}
+    # Once r0 needs no more decode steps, r1 immediately prefills with zero stall!
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r1": 500}
+
+
+def test_sync_hpu_scheduler_enforces_p0_controls_and_platform_selection(
+    monkeypatch: pytest.MonkeyPatch, offline_model_dir: Path
+):
+    """Synchronous HPUScheduler shares P0 controls and HpuPlatform selects it when env vars are set."""
+    from types import SimpleNamespace
+    from vllm_gaudi.platform import HpuPlatform
+    from vllm_gaudi.v1.core.sched.hpu_scheduler import HPUScheduler
+
+    # Default env (all unset) must NOT alter scheduler_cls for non-hybrid sync configs.
+    for var in (
+        "VLLM_HPU_MIN_PREFILL_CHUNK",
+        "VLLM_HPU_MAX_PREFILLS_PER_STEP",
+        "VLLM_HPU_PREFILL_SCHEDULE_INTERVAL",
+        "VLLM_HPU_PREFILL_CHUNK_ALIGN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    cfg = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=False, scheduler_cls=None),
+        speculative_config=None,
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        model_config=SimpleNamespace(is_hybrid=False),
+    )
+    HpuPlatform._maybe_use_hpu_scheduler(cfg)
+    assert cfg.scheduler_config.scheduler_cls is None
+
+    # Setting VLLM_HPU_PREFILL_SCHEDULE_INTERVAL selects HPUScheduler for sync configs.
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_SCHEDULE_INTERVAL", "4")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_ALIGN", "128")
+    HpuPlatform._maybe_use_hpu_scheduler(cfg)
+    assert cfg.scheduler_config.scheduler_cls == "vllm_gaudi.v1.core.sched.hpu_scheduler.HPUScheduler"
+
+    # Synchronous HPUScheduler enforces MAX_PREFILLS=1, INTERVAL=4, and CHUNK_ALIGN=128.
+    # Synchronous Scheduler (unlike AsyncScheduler) advances output tokens on update_from_output.
+    sched = _make_scheduler(HPUScheduler, offline_model_dir)
+    r0, r1 = _make_requests(1024, 1500, max_tokens=20)
+    sched.add_request(r0)
+    sched.add_request(r1)
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1024}
+    for tok in (10, 11, 12):
+        r0.append_output_token_ids(tok)
+        assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1}
+    r0.append_output_token_ids(13)
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 896}

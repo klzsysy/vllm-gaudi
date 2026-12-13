@@ -1414,6 +1414,109 @@ def test_prefill_conv_gdn_hc_and_fp8_sdpa_parity():
     assert 0.97 < (of8.float().norm().item() / oref.norm().item()) < 1.03
 
 
+@requires_tpc
+@pytest.mark.parametrize("k_cap", [64, 256])
+def test_tpc_vocab_topk_bf16_exact_parity_and_fullgraph(k_cap: int):
+    """Verify 24-core vocab_topk_bf16 exact Top-K parity and 0-break torch.compile."""
+    device = torch.device("hpu")
+    torch.manual_seed(1213 + k_cap)
+    vocab = 32768
+
+    cases = [
+        ("gaussian", torch.randn((18, vocab), dtype=torch.bfloat16) * 5.0, torch.tensor([17, 0, 5, 5, 11, 2], dtype=torch.int32)),
+        ("all_neg", -torch.rand((6, vocab), dtype=torch.bfloat16) * 40.0 - 0.5, torch.arange(6, dtype=torch.int32)),
+        ("neg_zero_ties", torch.full((4, vocab), -0.0, dtype=torch.bfloat16), torch.arange(4, dtype=torch.int32)),
+        ("all_tie_pos", torch.full((4, vocab), 2.5, dtype=torch.bfloat16), torch.arange(4, dtype=torch.int32)),
+        ("with_neg_inf", torch.full((4, vocab), float("-inf"), dtype=torch.bfloat16), torch.arange(4, dtype=torch.int32)),
+    ]
+    cases[2][1][:, 10:20] = 0.0
+    cases[2][1][:, 100:104] = 0.0625
+    cases[4][1][:, : k_cap + 16] = torch.randn((4, k_cap + 16), dtype=torch.bfloat16) * 4.0
+
+    for name, logits_cpu, row_idx_cpu in cases:
+        vals_h, idx_h = qtpc.vocab_topk_bf16(logits_cpu.to(device), row_idx_cpu.to(device), k_cap)
+        torch.hpu.synchronize()
+        vals = vals_h.cpu()
+        idx = idx_h.cpu()
+        sel = logits_cpu.index_select(0, row_idx_cpu.long()).float()
+        ref_vals, _ = torch.topk(sel, k=k_cap, dim=-1, largest=True, sorted=True)
+        got_sorted, _ = torch.sort(vals.float(), dim=-1, descending=True)
+
+        assert (idx >= 0).all() and (idx < vocab).all(), f"{name}: out of range"
+        for r in range(idx.shape[0]):
+            assert len(torch.unique(idx[r])) == k_cap, f"{name} row {r}: duplicate indices"
+        assert torch.equal(sel.gather(1, idx.long()), vals.float()), f"{name}: value mismatch"
+        assert torch.equal(got_sorted, ref_vals), f"{name}: top-k value multiset mismatch"
+
+    # Full-graph compile (0 graph breaks)
+    compiled = torch.compile(
+        lambda l, ri: qtpc.vocab_topk_bf16(l, ri, k_cap),
+        backend="hpu_backend",
+        dynamic=False,
+        fullgraph=True,
+    )
+    l_h = torch.randn((6, vocab), dtype=torch.bfloat16, device=device)
+    ri_h = torch.arange(6, dtype=torch.int32, device=device)
+    cv, ci = compiled(l_h, ri_h)
+    ev, ei = qtpc.vocab_topk_bf16(l_h, ri_h, k_cap)
+    torch.hpu.synchronize()
+    assert torch.equal(torch.sort(cv.cpu(), dim=-1, descending=True).values,
+                       torch.sort(ev.cpu(), dim=-1, descending=True).values)
+    assert ci.shape == (6, k_cap)
+
+
+@requires_tpc
+def test_hpu_rejection_sampler_per_shape_cache_no_recompile_limit():
+    """Verify per-shape compiled rejection samplers use unique PyCodeObjects across >8 shapes
+    and match PyTorch topk parity on greedy/deterministic rows."""
+    from vllm_gaudi.v1.sample import hpu_rejection_sampler as hrs
+
+    device = torch.device("hpu")
+    vocab = 16384
+    k_spec = 2
+    ns = k_spec + 1
+
+    prev_compile_ref = hrs._compile_fn_ref
+    prev_rand_cache = dict(hrs._compiled_random_topk_cache)
+    prev_greedy_cache = dict(hrs._compiled_greedy_cache)
+    try:
+        hrs.compile_sampling_constraints(lambda fn: torch.compile(fn, backend="hpu_backend", dynamic=False))
+        code_ids = set()
+        for k_cap in (64, 256):
+            for bs in (1, 2, 4, 6, 8, 12):
+                logits = torch.randn((bs * ns, vocab), dtype=torch.bfloat16, device=device) * 4.0
+                bonus_idx = torch.arange(k_spec, bs * ns, ns, dtype=torch.int32, device=device)
+                target_idx = torch.cat(
+                    [torch.arange(i * ns, i * ns + k_spec, dtype=torch.int32) for i in range(bs)]
+                ).to(device)
+                draft_ids = torch.randint(0, vocab, (bs * k_spec,), dtype=torch.int32, device=device)
+                num_drafts = torch.full((bs, 1), k_spec, dtype=torch.int32, device=device)
+                # temperature=0 exercises exact greedy branch inside _random_rejection_sample_topk_fused
+                temp = torch.zeros((bs,), dtype=torch.float32, device=device)
+                top_k = torch.full((bs,), 20 if k_cap == 64 else 128, dtype=torch.int32, device=device)
+                top_p = torch.full((bs,), 0.95, dtype=torch.float32, device=device)
+
+                fn_tpc = hrs._get_compiled_random_topk_fn(logits, bs, bs * k_spec, k_cap, True, True)
+                fn_pt = hrs._get_compiled_random_topk_fn(logits, bs, bs * k_spec, k_cap, True, False)
+                out_tpc = fn_tpc(logits, bonus_idx, target_idx, draft_ids, num_drafts, temp, top_k, top_p)
+                out_pt = fn_pt(logits, bonus_idx, target_idx, draft_ids, num_drafts, temp, top_k, top_p)
+                torch.hpu.synchronize()
+                assert torch.equal(out_tpc.cpu(), out_pt.cpu()), f"Mismatch at bs={bs}, k_cap={k_cap}"
+
+                # Verify distinct PyCodeObject per bucket key (defeats Dynamo recompile_limit=8)
+                orig_fn = getattr(fn_tpc, "_torchdynamo_orig_callable", fn_tpc)
+                code_ids.add(id(orig_fn.__code__))
+
+        assert len(hrs._compiled_random_topk_cache) == 24
+        assert len(code_ids) == 12
+    finally:
+        hrs._compile_fn_ref = prev_compile_ref
+        hrs._compiled_random_topk_cache.clear()
+        hrs._compiled_random_topk_cache.update(prev_rand_cache)
+        hrs._compiled_greedy_cache.clear()
+        hrs._compiled_greedy_cache.update(prev_greedy_cache)
+
+
 def test_tpc_disable_env_graceful_fallback():
     """Verify VLLM_QWEN4_DISABLE_TPC=1 cleanly disables TPC loading without error."""
     env = os.environ.copy()

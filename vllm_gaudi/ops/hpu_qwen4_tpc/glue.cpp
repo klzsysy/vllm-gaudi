@@ -30,6 +30,7 @@ extern "C" const unsigned char vllm_qsa_prefill_score_topk_start[], vllm_qsa_pre
 extern "C" const unsigned char vllm_moe_bin_pack_start[], vllm_moe_bin_pack_end[];
 extern "C" const unsigned char vllm_moe_unpermute_reduce_start[], vllm_moe_unpermute_reduce_end[];
 extern "C" const unsigned char vllm_qsa_prefill_topk_summed_start[], vllm_qsa_prefill_topk_summed_end[];
+extern "C" const unsigned char vllm_vocab_topk_bf16_start[], vllm_vocab_topk_bf16_end[];
 
 static const char* const kGuids[] = {
     "vllm_qwen4_gdn_conv_bf16",
@@ -52,6 +53,7 @@ static const char* const kGuids[] = {
     "vllm_qwen4_moe_bin_pack_i32",
     "vllm_qwen4_moe_unpermute_reduce_bf16",
     "vllm_qwen4_qsa_prefill_topk_summed_bf16",
+    "vllm_qwen4_vocab_topk_bf16",
 };
 static constexpr uint32_t kNumGuids = sizeof(kGuids) / sizeof(kGuids[0]);
 
@@ -142,6 +144,7 @@ static uint64_t custom_kernels_version_hash() {
         {vllm_moe_bin_pack_start, vllm_moe_bin_pack_end},
         {vllm_moe_unpermute_reduce_start, vllm_moe_unpermute_reduce_end},
         {vllm_qsa_prefill_topk_summed_start, vllm_qsa_prefill_topk_summed_end},
+        {vllm_vocab_topk_bf16_start, vllm_vocab_topk_bf16_end},
     };
     uint64_t h = 14695981039346656037ULL;
     for (const auto& sp : spans) {
@@ -539,6 +542,21 @@ extern "C" GlueCodeReturn GetShapeInference(DeviceId device, const ShapeInferenc
         return GLUE_SUCCESS;
     }
 
+    if (!std::strcmp(name, "vllm_qwen4_vocab_topk_bf16")) {
+        const auto* prm = static_cast<const VllmVocabTopkParams*>(p->nodeParams.nodeParams);
+        const auto& rg = p->inputTensors[1]->geometry; // [R]
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 2;
+        o0.dataType = DATA_F32;
+        o0.maxSizes[0] = o0.minSizes[0] = static_cast<uint64_t>(prm->k_cap);
+        o0.maxSizes[1] = o0.minSizes[1] = rg.maxSizes[0];
+        auto& o1 = out->outputTensors[1]->geometry;
+        o1 = o0;
+        o1.dataType = DATA_I32;
+        return GLUE_SUCCESS;
+    }
+
     return GLUE_NODE_NOT_FOUND;
 }
 
@@ -832,10 +850,9 @@ extern "C" GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKern
             uint32_t(bsz), uint32_t(seq_len), uint32_t(max_blks),
             uint32_t(num_blks_p1), uint32_t(num_chunks),
         };
-        out->indexSpaceRank = 3;
+        out->indexSpaceRank = 2;
         out->indexSpaceGeometry[0] = static_cast<uint64_t>(num_chunks);
-        out->indexSpaceGeometry[1] = static_cast<uint64_t>(seq_len);
-        out->indexSpaceGeometry[2] = static_cast<uint64_t>(bsz);
+        out->indexSpaceGeometry[1] = static_cast<uint64_t>(bsz);
         out->preferredSplitDim = 0;
         set_all_required(out, 4, 3);
         std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
@@ -1021,6 +1038,32 @@ extern "C" GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKern
         std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
         out->kernel.paramsNr = 4;
         return copy_elf(out, vllm_qsa_prefill_topk_summed_start, vllm_qsa_prefill_topk_summed_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_vocab_topk_bf16")) {
+        if (p->inputTensorNr != 2 || p->outputTensorNr != 2) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const VllmVocabTopkParams*>(p->nodeParams.nodeParams);
+        const auto& lg = p->inputTensors[0].geometry; // [V, num_rows_in]
+        const auto& rg = p->inputTensors[1].geometry; // [R]
+        const int vocab_size = int(lg.maxSizes[0]);
+        const int num_rows_in = int(lg.maxSizes[1]);
+        const int num_rows_out = int(rg.maxSizes[0]);
+        const int k_cap = prm->k_cap;
+        if (lg.dims != 2 || rg.dims != 1 || lg.dataType != DATA_BF16 ||
+            vocab_size < 128 || (vocab_size % 128) != 0 || vocab_size > 524288 ||
+            num_rows_in < 1 || num_rows_out < 1 ||
+            k_cap < 1 || k_cap > 256 || k_cap > vocab_size)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {
+            uint32_t(num_rows_out), uint32_t(num_rows_in), uint32_t(vocab_size), uint32_t(k_cap),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = static_cast<uint64_t>(num_rows_out);
+        out->preferredSplitDim = 0;
+        set_all_required(out, 2, 2);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 4;
+        return copy_elf(out, vllm_vocab_topk_bf16_start, vllm_vocab_topk_bf16_end);
     }
 
     return GLUE_NODE_NOT_FOUND;

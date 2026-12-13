@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Portable single-card Intel Gaudi2 launcher for Qwen/Qwen4-35B-A3B
-# (20 Gaudi2 TPC-C Kernels including summed QSA prefill Top-512 indexer +
+# (21 Gaudi2 TPC-C Kernels including fused 3-query QSA decode indexer,
+#  4-way VPU-pipelined FP8 decode MoE, 24-core vocab Top-K sampler, and summed QSA prefill Top-512 +
 #  Zero-Copy Concurrent Decode MoE up to T=128 +
 #  Zero-Sync Sort-Pigeonhole 3D FP8 Prefill MoE up to T=16384 +
 #  Transient Native FP8 QSA Prefill SDPA (<=768K, lossless BF16 persistent KV) +
 #  Adaptive T_q=32/16 Tile-Union Sparse GQA up to 1M +
-#  Dual-Precision Scalar-FP8 Prefill Projections + Concurrent Smooth Chunked Prefill +
+#  Dual-Precision Scalar-FP8 Prefill Projections + Decode-Priority Concurrent Chunked Prefill +
 #  16H-Deduped tc=128 Rec2x2 FP32-State GDN + rms_norm_fast + Row-Major Conv1d+SiLU +
-#  Fast MTP Prefill + Fused Single-Graph K=2 MTP Draft + Fused Async Spec Decode Prep +
-#  Fused Non-Greedy Top-K Rejection Sampler + On-Device HBM FP8 PLE + Native 1M Context).
+#  Fast MTP Prefill + Fused Single-Graph K=2 MTP Draft + Fixed-Capacity Async Spec Decode Prep +
+#  Per-Shape Compiled Non-Greedy Top-K Rejection Sampler + On-Device HBM FP8 PLE + Native 1M Context).
 #
 # Convert checkpoint once before serving with Selective FP8 + HBM FP8 PLE (native 1M context):
 #   python examples/convert_qwen4_gaudi2_fp8.py \
@@ -38,6 +39,14 @@ MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
 # Prevent tiny leftover-budget head slivers (e.g. 15 tokens after an 8177-token prompt) from
 # burning a full extra 40-layer hybrid prefill pass under high concurrency (Conc=2..8).
 VLLM_HPU_MIN_PREFILL_CHUNK="${VLLM_HPU_MIN_PREFILL_CHUNK:-2048}"
+# Hybrid models run each prefill as a separate pass; cap at 1 prefill per step to eliminate
+# double-prefill stalls and 2x TTFT spikes when two prompts share a token budget.
+VLLM_HPU_MAX_PREFILLS_PER_STEP="${VLLM_HPU_MAX_PREFILLS_PER_STEP:-1}"
+# Amortize ~800ms hybrid prefill chunks over 63 consecutive decode steps (~0.95s, ~145 tokens)
+# whenever active decodes coexist with pending prefills (stays active at C>=3; 0=off, -1=strict decode-first).
+VLLM_HPU_PREFILL_SCHEDULE_INTERVAL="${VLLM_HPU_PREFILL_SCHEDULE_INTERVAL:-64}"
+# Align partial prefill chunks on mixed decode+prefill steps to 128 tokens (GDN tc=128 / QSA block_size=128).
+VLLM_HPU_PREFILL_CHUNK_ALIGN="${VLLM_HPU_PREFILL_CHUNK_ALIGN:-128}"
 LONG_PREFILL_TOKEN_THRESHOLD="${LONG_PREFILL_TOKEN_THRESHOLD:-0}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.88}"
 VLLM_GRAPH_RESERVED_MEM="${VLLM_GRAPH_RESERVED_MEM:-0.05}"
@@ -85,6 +94,9 @@ export VLLM_HPU_FSDPA_Q_TILE_ENABLE="${VLLM_HPU_FSDPA_Q_TILE_ENABLE:-1}"
 export VLLM_HPU_BF16_MOE_GATHER="${VLLM_HPU_BF16_MOE_GATHER:-1}"
 export VLLM_HPU_DROP_WEIGHT_PAGE_CACHE="${VLLM_HPU_DROP_WEIGHT_PAGE_CACHE:-1}"
 export VLLM_HPU_MIN_PREFILL_CHUNK
+export VLLM_HPU_MAX_PREFILLS_PER_STEP
+export VLLM_HPU_PREFILL_SCHEDULE_INTERVAL
+export VLLM_HPU_PREFILL_CHUNK_ALIGN
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export VLLM_SKIP_WARMUP
 

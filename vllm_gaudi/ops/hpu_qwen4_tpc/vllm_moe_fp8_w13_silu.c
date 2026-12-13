@@ -40,28 +40,33 @@ static inline float64 pack4_to_dg(float64 v0, float64 v1, float64 v2, float64 v3
     return qa + qb;
 }
 
-static inline float128 dot_2rows_f8(int row0, int row1, int eid, int n256, tensor w_fp8) {
-    minifloat256 w00 = v_f8_ld_tnsr_b((int5){0, row0, eid, 0, 0}, w_fp8);
-    minifloat256 w10 = v_f8_ld_tnsr_b((int5){0, row1, eid, 0, 0}, w_fp8);
+static inline float64 dot_4rows_pack(int row_base, int eid, int n256, tensor w_fp8) {
+    // 4-row simultaneous FP8 MACs (16 VRF regs) hide full 4-cycle Gaudi2 VPU latency and halve x_vlm loads!
     minifloat256 x0 = x_vlm[0];
-    float256 a0 = v_f8_mul_acc32_b(x0, w00, 0, (float256){0}, 1, 0);
-    float256 a1 = v_f8_mul_acc32_b(x0, w10, 0, (float256){0}, 1, 0);
+    minifloat256 w0 = v_f8_ld_tnsr_b((int5){0, row_base,      eid, 0, 0}, w_fp8);
+    minifloat256 w1 = v_f8_ld_tnsr_b((int5){0, row_base + 16, eid, 0, 0}, w_fp8);
+    minifloat256 w2 = v_f8_ld_tnsr_b((int5){0, row_base + 32, eid, 0, 0}, w_fp8);
+    minifloat256 w3 = v_f8_ld_tnsr_b((int5){0, row_base + 48, eid, 0, 0}, w_fp8);
+    float256 a0 = v_f8_mul_acc32_b(x0, w0, 0, (float256){0}, 1, 0);
+    float256 a1 = v_f8_mul_acc32_b(x0, w1, 0, (float256){0}, 1, 0);
+    float256 a2 = v_f8_mul_acc32_b(x0, w2, 0, (float256){0}, 1, 0);
+    float256 a3 = v_f8_mul_acc32_b(x0, w3, 0, (float256){0}, 1, 0);
     for (int j = 1; j < n256; ++j) {
         minifloat256 xj = x_vlm[j];
-        minifloat256 wa = v_f8_ld_tnsr_b((int5){j * 256, row0, eid, 0, 0}, w_fp8);
-        minifloat256 wb = v_f8_ld_tnsr_b((int5){j * 256, row1, eid, 0, 0}, w_fp8);
+        minifloat256 wa = v_f8_ld_tnsr_b((int5){j * 256, row_base,      eid, 0, 0}, w_fp8);
+        minifloat256 wb = v_f8_ld_tnsr_b((int5){j * 256, row_base + 16, eid, 0, 0}, w_fp8);
+        minifloat256 wc = v_f8_ld_tnsr_b((int5){j * 256, row_base + 32, eid, 0, 0}, w_fp8);
+        minifloat256 wd = v_f8_ld_tnsr_b((int5){j * 256, row_base + 48, eid, 0, 0}, w_fp8);
         a0 = v_f8_mac_acc32_b(xj, wa, a0, 0, 1, 0);
         a1 = v_f8_mac_acc32_b(xj, wb, a1, 0, 1, 0);
+        a2 = v_f8_mac_acc32_b(xj, wc, a2, 0, 1, 0);
+        a3 = v_f8_mac_acc32_b(xj, wd, a3, 0, 1, 0);
     }
     float64 s0 = (a0.v1 + a0.v2) + (a0.v3 + a0.v4);
     float64 s1 = (a1.v1 + a1.v2) + (a1.v3 + a1.v4);
-    return (float128){s0, s1};
-}
-
-static inline float64 dot_4rows_pack(int row_base, int eid, int n256, tensor w_fp8) {
-    float128 d01 = dot_2rows_f8(row_base,      row_base + 16, eid, n256, w_fp8);
-    float128 d23 = dot_2rows_f8(row_base + 32, row_base + 48, eid, n256, w_fp8);
-    return pack4_to_dg(d01.v1, d01.v2, d23.v1, d23.v2);
+    float64 s2 = (a2.v1 + a2.v2) + (a2.v3 + a2.v4);
+    float64 s3 = (a3.v1 + a3.v2) + (a3.v3 + a3.v4);
+    return pack4_to_dg(s0, s1, s2, s3);
 }
 
 void main(tensor x_fp8, tensor x_scale, tensor w13_fp8, tensor w13_scale, tensor topk_ids,
@@ -102,30 +107,37 @@ void main(tensor x_fp8, tensor x_scale, tensor w13_fp8, tensor w13_scale, tensor
 
             float64 g_vec = 0.0f;
             float64 u_vec = 0.0f;
-            for (int r = 0; r < 16; ++r) {
-                float64 qg = dot_4rows_pack(base + r,             eid, n256, w13_fp8);
-                float64 qu = dot_4rows_pack(inter_dim + base + r, eid, n256, w13_fp8);
+            for (int r = 0; r < 16; r += 2) {
+                float64 qg0 = dot_4rows_pack(base + r,                 eid, n256, w13_fp8);
+                float64 qg1 = dot_4rows_pack(base + r + 1,             eid, n256, w13_fp8);
+                float64 qu0 = dot_4rows_pack(inter_dim + base + r,     eid, n256, w13_fp8);
+                float64 qu1 = dot_4rows_pack(inter_dim + base + r + 1, eid, n256, w13_fp8);
 
-                // 2-way interleaved 16->8->4->2->1 fold (zero stalls, zero vector spills!)
-                float64 tg = v_f32_mov_group_b(qg, 0xffffffff, 0x3f, qg, 1, 0);
-                float64 tu = v_f32_mov_group_b(qu, 0xffffffff, 0x3f, qu, 1, 0);
-                qg += tg; qu += tu;
+                // 4-way interleaved 16->8->4->2->1 fold (zero 4-cycle VPU latency stalls!)
+                float64 tg0 = v_f32_mov_group_b(qg0, 0xffffffff, 0x3f, qg0, 1, 0);
+                float64 tg1 = v_f32_mov_group_b(qg1, 0xffffffff, 0x3f, qg1, 1, 0);
+                float64 tu0 = v_f32_mov_group_b(qu0, 0xffffffff, 0x3f, qu0, 1, 0);
+                float64 tu1 = v_f32_mov_group_b(qu1, 0xffffffff, 0x3f, qu1, 1, 0);
+                qg0 += tg0; qg1 += tg1; qu0 += tu0; qu1 += tu1;
 
-                tg = v_f32_shuffle_b(qg, shuf4, 0, 0);
-                tu = v_f32_shuffle_b(qu, shuf4, 0, 0);
-                qg += tg; qu += tu;
+                tg0 = v_f32_shuffle_b(qg0, shuf4, 0, 0); tg1 = v_f32_shuffle_b(qg1, shuf4, 0, 0);
+                tu0 = v_f32_shuffle_b(qu0, shuf4, 0, 0); tu1 = v_f32_shuffle_b(qu1, shuf4, 0, 0);
+                qg0 += tg0; qg1 += tg1; qu0 += tu0; qu1 += tu1;
 
-                tg = v_f32_shuffle_b(qg, shuf2, 0, 0);
-                tu = v_f32_shuffle_b(qu, shuf2, 0, 0);
-                qg += tg; qu += tu;
+                tg0 = v_f32_shuffle_b(qg0, shuf2, 0, 0); tg1 = v_f32_shuffle_b(qg1, shuf2, 0, 0);
+                tu0 = v_f32_shuffle_b(qu0, shuf2, 0, 0); tu1 = v_f32_shuffle_b(qu1, shuf2, 0, 0);
+                qg0 += tg0; qg1 += tg1; qu0 += tu0; qu1 += tu1;
 
-                tg = v_f32_shuffle_b(qg, shuf1, 0, 0);
-                tu = v_f32_shuffle_b(qu, shuf1, 0, 0);
-                qg += tg; qu += tu;
+                tg0 = v_f32_shuffle_b(qg0, shuf1, 0, 0); tg1 = v_f32_shuffle_b(qg1, shuf1, 0, 0);
+                tu0 = v_f32_shuffle_b(qu0, shuf1, 0, 0); tu1 = v_f32_shuffle_b(qu1, shuf1, 0, 0);
+                qg0 += tg0; qg1 += tg1; qu0 += tu0; qu1 += tu1;
 
-                bool64 mr = v_i32_cmp_eq_b(lane_mod16, r, 0, (bool64){0}, 1, 0);
-                g_vec = v_f32_mov_vb(qg, 0, g_vec, mr, 0);
-                u_vec = v_f32_mov_vb(qu, 0, u_vec, mr, 0);
+                bool64 mr0 = v_i32_cmp_eq_b(lane_mod16, r,     0, (bool64){0}, 1, 0);
+                bool64 mr1 = v_i32_cmp_eq_b(lane_mod16, r + 1, 0, (bool64){0}, 1, 0);
+                g_vec = v_f32_mov_vb(qg0, 0, g_vec, mr0, 0);
+                u_vec = v_f32_mov_vb(qu0, 0, u_vec, mr0, 0);
+                g_vec = v_f32_mov_vb(qg1, 0, g_vec, mr1, 0);
+                u_vec = v_f32_mov_vb(qu1, 0, u_vec, mr1, 0);
             }
             float64 y_f32 = silu_f32(g_vec * sg_v) * (u_vec * su_v);
             act_vlm[c64] = y_f32;

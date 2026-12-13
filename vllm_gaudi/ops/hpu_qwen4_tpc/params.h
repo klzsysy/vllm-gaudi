@@ -80,3 +80,7 @@ struct VllmMoeBinPackParams {
 struct VllmMoeUnpermuteReduceParams {
     float fp8_max;
 };
+
+struct VllmVocabTopkParams {
+    int32_t k_cap;
+};
