@@ -1442,7 +1442,8 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
         'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets', 'num_real_input_reqs',
-        'qsa_block_table', 'qsa_logical_positions', 'qsa_seq_lens', 'qsa_max_vis_grp_cpu', 'ple_token_ids_cpu',
+        'qsa_block_table', 'qsa_logical_positions', 'qsa_seq_lens', 'qsa_max_vis_grp_cpu', 'qsa_max_phys_blk_cpu',
+        'qsa_shadow_block_table', 'qsa_shadow_slot_mapping', 'qsa_shadow_valid_cpu', 'ple_token_ids_cpu',
         'ple_query_lens_cpu', 'ple_load_slots_cpu', 'ple_store_slots_cpu', 'ple_has_init_cpu'
     ])
     return attention_metadata
@@ -1782,6 +1783,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._num_gdn_groups = 0  # set during initialize_kv_cache
         self._gdn_slot_free_list: list[int] = []  # stack of free base-slot IDs
         self._gdn_req_to_base_slot: dict[str, int] = {}
+        # Virtual physical-block -> FP8 shadow-block mapper for Qwen4 QSA prefill.
+        # Decouples the 4096-block (512K-token) FP8 shadow pool from vLLM's FIFO
+        # BlockPool rotation so every active request within <=512K total live KV
+        # achieves a 100% FP8 shadow hit rate regardless of physical block IDs.
+        self._qsa_shadow_blks: int = 0
+        self._qsa_shadow_free: list[int] = []
+        self._qsa_phys_to_shadow: dict[int, int] = {}
+        self._qsa_phys_refcnt: dict[int, int] = {}
+        self._qsa_req_shadow_phys: dict[str, set[int]] = {}
+        self._qsa_shadow_lut: Optional[torch.Tensor] = None
 
         # Lazy initialization
         # self.model: nn.Module  # set after load_model
@@ -1905,6 +1916,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self.max_prefill_batch_size = with_default(get_config().VLLM_PROMPT_BS_BUCKET_MAX, 1)
         self.seen_configs: set = set()
         self.max_num_batched_tokens = self.scheduler_config.max_num_batched_tokens
+        _raw_chunk_cap = str(gaudi_envs.VLLM_HPU_PREFILL_CHUNK_CAP).strip()
+        try:
+            _chunk_cap = max(int(_raw_chunk_cap), 0) if _raw_chunk_cap else 0
+        except ValueError:
+            _chunk_cap = 0
+        self.prefill_chunk_cap = _chunk_cap
+        self.prompt_max_batched_tokens = (
+            min(self.max_num_batched_tokens, _chunk_cap)
+            if _chunk_cap > 0
+            else self.max_num_batched_tokens
+        )
         self.max_cudagraph_capture_size = self.vllm_config.compilation_config.max_cudagraph_capture_size
         if self.max_cudagraph_capture_size is None:
             self.max_cudagraph_capture_size = self.max_num_batched_tokens
@@ -1918,7 +1940,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self.bucketing_manager.initialize(max_num_seqs=self.max_num_seqs,
                                               max_num_prefill_seqs=max_num_prefill_seqs,
                                               block_size=self.block_size,
-                                              max_num_batched_tokens=self.max_num_batched_tokens,
+                                              max_num_batched_tokens=self.prompt_max_batched_tokens,
                                               max_model_len=self.max_model_len,
                                               num_speculative_tokens=num_speculative_tokens,
                                               mamba_chunk_size=self.mamba_chunk_size,
@@ -2981,6 +3003,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             # prefix cache hit if there is one (as upstream's cleanup_mamba_state_idx).
             self._mamba_num_accepted.pop(req_id, None)
             self._mamba_state_col.pop(req_id, None)
+            if self._qsa_shadow_blks > 0:
+                self._qsa_release_req_shadow(req_id)
             # A request both preempted and finished in this step (e.g. aborted after a cache reset) is finished.
             if req_id in scheduler_output.finished_req_ids:
                 self._preempted_generators.pop(req_id, None)
@@ -4269,8 +4293,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             target_blocks = 0
             if not self.use_merged_prefill and query_lens:
                 max_ql = max(query_lens)
-                for q_bkt in (128, 512, 2048, 4096, 8192):
-                    if max_ql <= q_bkt <= self.max_num_batched_tokens:
+                prompt_cap = getattr(self, "prompt_max_batched_tokens", self.max_num_batched_tokens)
+                for q_bkt in (128, 512, 2048, 4096, 5120, 6144, 8192, 16384):
+                    if max_ql <= q_bkt <= prompt_cap:
                         target_seq = q_bkt
                         break
         # target_blocks is in self.block_size units (from the bucket file).
@@ -4539,6 +4564,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         qsa_logical_positions_t = None
         qsa_seq_lens_t = None
         qsa_max_vis_grp_cpu = None
+        qsa_max_phys_blk_cpu = None
+        qsa_shadow_block_table_t = None
+        qsa_shadow_slot_mapping_t = None
+        qsa_shadow_valid_cpu = None
         ple_token_ids_cpu = None
         ple_query_lens_cpu = None
         ple_load_slots_cpu = None
@@ -4565,6 +4594,22 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_max_vis_grp_cpu = torch.tensor(
                 [(max(qsa_seq_lens_list, default=0) + 3) // 4], dtype=torch.int32, device='cpu'
             )
+            qsa_max_phys_blk_cpu = torch.tensor(
+                [int(qsa_bt_cpu.max().item()) if qsa_bt_cpu.numel() > 0 else 0],
+                dtype=torch.int32,
+                device='cpu',
+            )
+            if self._qsa_shadow_blks > 0:
+                sh_bt_cpu, sh_slots_cpu, sh_valid = self._qsa_map_shadow_prefill(
+                    req_ids=req_ids,
+                    block_rows=contents.blocks,
+                    context_lens=context_lens,
+                    qsa_bt_cpu=qsa_bt_cpu,
+                    token_slots_cpu=token_slots,
+                )
+                qsa_shadow_block_table_t = async_h2d_copy(sh_bt_cpu, dtype=torch.int32)
+                qsa_shadow_slot_mapping_t = async_h2d_copy(sh_slots_cpu, dtype=torch.int64)
+                qsa_shadow_valid_cpu = torch.tensor([1 if sh_valid else 0], dtype=torch.int32, device='cpu')
             ple_token_ids_cpu = torch.tensor(token_ids, dtype=torch.int32, device='cpu')
             ple_query_lens_cpu = torch.tensor(query_lens, dtype=torch.int32, device='cpu')
             if self.num_mamba_like_layers > 0:
@@ -4623,6 +4668,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_logical_positions=qsa_logical_positions_t,
             qsa_seq_lens=qsa_seq_lens_t,
             qsa_max_vis_grp_cpu=qsa_max_vis_grp_cpu,
+            qsa_max_phys_blk_cpu=qsa_max_phys_blk_cpu,
+            qsa_shadow_block_table=qsa_shadow_block_table_t,
+            qsa_shadow_slot_mapping=qsa_shadow_slot_mapping_t,
+            qsa_shadow_valid_cpu=qsa_shadow_valid_cpu,
             ple_token_ids_cpu=ple_token_ids_cpu,
             ple_query_lens_cpu=ple_query_lens_cpu,
             ple_load_slots_cpu=ple_load_slots_cpu,
@@ -5450,6 +5499,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         qsa_logical_positions_t = None
         qsa_seq_lens_t = None
         qsa_max_vis_grp_cpu = None
+        qsa_max_phys_blk_cpu = None
         ple_token_ids_cpu = None
         ple_query_lens_cpu = None
         ple_load_slots_cpu = None
@@ -5538,6 +5588,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_logical_positions=qsa_logical_positions_t,
             qsa_seq_lens=qsa_seq_lens_t,
             qsa_max_vis_grp_cpu=qsa_max_vis_grp_cpu,
+            qsa_max_phys_blk_cpu=qsa_max_phys_blk_cpu,
+            qsa_shadow_block_table=qsa_shadow_block_table_t,
+            qsa_shadow_slot_mapping=qsa_shadow_slot_mapping_t,
+            qsa_shadow_valid_cpu=qsa_shadow_valid_cpu,
             ple_token_ids_cpu=ple_token_ids_cpu,
             ple_query_lens_cpu=ple_query_lens_cpu,
             ple_load_slots_cpu=ple_load_slots_cpu,
@@ -9600,6 +9654,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if self.is_qwen4:
             from vllm_gaudi.models.qwen4_moe import HpuQwen4MoeQSAAttention, prepare_qwen4_caches
             prepare_qwen4_caches(self.model, block_size=self.attn_block_size)
+            sh_blks_bound = 0
+            for mod in self.model.modules():
+                if isinstance(mod, HpuQwen4MoeQSAAttention):
+                    sh_blks_bound = int(getattr(mod, "_fp8_kv_shadow_blks", 0))
+                    if sh_blks_bound > 0:
+                        break
+            if sh_blks_bound > 0:
+                self._init_qsa_shadow_pool(sh_blks_bound, num_kv_blocks=max(1024, int(self.cache_config.num_gpu_blocks or 0)))
             if hasattr(self, "drafter") and hasattr(self.drafter, "model"):
                 gdn_cg = None
                 gdn_cg_int = 0
@@ -9617,6 +9679,121 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 prepare_qwen4_caches(self.drafter.model, block_size=self.attn_block_size)
 
         htorch.hpu.synchronize()
+
+    def _init_qsa_shadow_pool(self, shadow_blks: int, num_kv_blocks: int = 16384) -> None:
+        """Initialize the virtual phys_blk -> FP8 shadow_blk mapper."""
+        self._qsa_shadow_blks = max(0, int(shadow_blks))
+        self._qsa_shadow_free = list(range(self._qsa_shadow_blks - 1, -1, -1))
+        self._qsa_phys_to_shadow.clear()
+        self._qsa_phys_refcnt.clear()
+        self._qsa_req_shadow_phys.clear()
+        lut_size = max(16384, int(num_kv_blocks) + 64, self._qsa_shadow_blks + 64)
+        self._qsa_shadow_lut = torch.full((lut_size,), -1, dtype=torch.int32, device="cpu")
+        logger.info(
+            "Qwen4 QSA virtual FP8 shadow pool ready: %d shadow blocks (%d tokens, prefix_caching=%s).",
+            self._qsa_shadow_blks,
+            self._qsa_shadow_blks * self.attn_block_size,
+            self.use_prefix_caching,
+        )
+
+    def _qsa_release_req_shadow(self, req_id: str) -> None:
+        """Release all virtual FP8 shadow blocks held exclusively by a finished/preempted request."""
+        phys_set = self._qsa_req_shadow_phys.pop(req_id, None)
+        if not phys_set:
+            return
+        lut = self._qsa_shadow_lut
+        for pb in phys_set:
+            rc = self._qsa_phys_refcnt.get(pb, 0) - 1
+            if rc <= 0:
+                self._qsa_phys_refcnt.pop(pb, None)
+                sb = self._qsa_phys_to_shadow.pop(pb, None)
+                if sb is not None:
+                    self._qsa_shadow_free.append(sb)
+                    if lut is not None and 0 <= pb < lut.shape[0]:
+                        lut[pb] = -1
+            else:
+                self._qsa_phys_refcnt[pb] = rc
+
+    def _qsa_map_shadow_prefill(
+        self,
+        req_ids: list[str],
+        block_rows: list[list[int]],
+        context_lens: list[int],
+        qsa_bt_cpu: torch.Tensor,
+        token_slots_cpu,
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Map active prefill requests' physical KV blocks to compact virtual FP8 shadow blocks."""
+        blk_sz = self.attn_block_size
+        sh_blks = self._qsa_shadow_blks
+        lut = self._qsa_shadow_lut
+        if lut is None or sh_blks <= 0:
+            ts = torch.as_tensor(token_slots_cpu, dtype=torch.int64)
+            return torch.zeros_like(qsa_bt_cpu), torch.zeros_like(ts), False
+
+        max_pb_seen = 0
+        for r_i, rid in enumerate(req_ids):
+            row = block_rows[r_i] if r_i < len(block_rows) else ()
+            if not row:
+                continue
+            cl = int(context_lens[r_i]) if r_i < len(context_lens) else 0
+            first_new_blk = cl // blk_sz
+            req_set = self._qsa_req_shadow_phys.setdefault(rid, set())
+            for b_idx, raw_pb in enumerate(row):
+                pb = int(raw_pb)
+                if pb < 0:
+                    continue
+                if pb > max_pb_seen:
+                    max_pb_seen = pb
+                if pb not in req_set:
+                    req_set.add(pb)
+                    self._qsa_phys_refcnt[pb] = self._qsa_phys_refcnt.get(pb, 0) + 1
+                if pb not in self._qsa_phys_to_shadow:
+                    # Under prefix caching, never bind a fresh (empty) shadow slot to an
+                    # already-cached prefix block whose K/V are not being written in this chunk.
+                    if self.use_prefix_caching and b_idx < first_new_blk:
+                        continue
+                    if self._qsa_shadow_free:
+                        sb = self._qsa_shadow_free.pop()
+                        self._qsa_phys_to_shadow[pb] = sb
+                        if pb >= lut.shape[0]:
+                            new_sz = max(pb + 1024, lut.shape[0] * 2)
+                            new_lut = torch.full((new_sz,), -1, dtype=torch.int32, device="cpu")
+                            new_lut[: lut.shape[0]] = lut
+                            self._qsa_shadow_lut = lut = new_lut
+                        lut[pb] = sb
+
+        if max_pb_seen >= lut.shape[0]:
+            new_sz = max(max_pb_seen + 1024, lut.shape[0] * 2)
+            new_lut = torch.full((new_sz,), -1, dtype=torch.int32, device="cpu")
+            new_lut[: lut.shape[0]] = lut
+            self._qsa_shadow_lut = lut = new_lut
+
+        max_lut = lut.shape[0] - 1
+        mapped_bt = lut[qsa_bt_cpu.clamp(0, max_lut)]
+        all_valid = True
+        qsa_cols = qsa_bt_cpu.shape[1]
+        for r_i in range(min(len(req_ids), qsa_bt_cpu.shape[0])):
+            n_r = len(block_rows[r_i]) if r_i < len(block_rows) else 0
+            if n_r > qsa_cols:
+                all_valid = False
+                break
+            if n_r > 0 and not bool((mapped_bt[r_i, :n_r] >= 0).all().item()):
+                all_valid = False
+                break
+        sh_bt_cpu = mapped_bt.clamp_min(0)
+
+        ts_cpu = torch.as_tensor(token_slots_cpu, dtype=torch.int64)
+        sh_trash = sh_blks * blk_sz
+        ts_safe = ts_cpu.clamp_min(0)
+        pb_ids = torch.div(ts_safe, blk_sz, rounding_mode="floor")
+        pb_offs = ts_safe - pb_ids * blk_sz
+        sb_ids = lut[pb_ids.clamp(0, max_lut)].to(torch.int64)
+        sh_slots_cpu = torch.where(
+            (ts_cpu >= 0) & (pb_ids <= max_lut) & (sb_ids >= 0),
+            sb_ids * blk_sz + pb_offs,
+            sh_trash,
+        )
+        return sh_bt_cpu, sh_slots_cpu, all_valid
 
     def may_add_encoder_only_layers_to_kv_cache_config(self) -> None:
         """

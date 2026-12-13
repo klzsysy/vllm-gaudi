@@ -47,6 +47,8 @@ KERNELS = (
     ("vllm_moe_unpermute_reduce", "vllm_moe_unpermute_reduce.c"),
     ("vllm_qsa_prefill_topk_summed", "vllm_qsa_prefill_topk_summed.c"),
     ("vllm_vocab_topk_bf16", "vllm_vocab_topk_bf16.c"),
+    ("vllm_qsa_tile_union_pack", "vllm_qsa_tile_union_pack.c"),
+    ("vllm_qsa_mask_unpack", "vllm_qsa_mask_unpack.c"),
 )
 
 EXTRA_SOURCES = ("params.h", "glue.cpp", "bridge.cpp")

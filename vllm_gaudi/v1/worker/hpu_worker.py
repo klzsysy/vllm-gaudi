@@ -767,6 +767,44 @@ class HPUWorker(WorkerBase):
                 format_bytes(qsa_comp_bytes),
                 format_bytes(available),
             )
+            if (
+                os.environ.get("VLLM_QWEN4_FP8_KV_SHADOW", "1") != "0"
+                and os.environ.get("VLLM_QWEN4_PREFILL_FP8_QSA", "1") != "0"
+            ):
+                shadow_blks = int(os.environ.get("VLLM_QWEN4_FP8_KV_SHADOW_BLOCKS", "4096"))
+                attn_specs = [s for s in kv_cache_spec.values() if isinstance(s, AttentionSpec)]
+                target_qsa_layers = sum(
+                    1
+                    for m in self.model_runner.model.modules()
+                    if type(m).__name__ == "HpuQwen4MoeQSAAttention"
+                )
+                if shadow_blks >= 256 and attn_specs and target_qsa_layers > 0:
+                    sp0 = attn_specs[0]
+                    # 2 (K+V) * (shadow_blks * kv_block_size + 1) * num_kv_heads * head_size * 1B (FP8).
+                    # Use the underlying paged KV block_size (128), not the hybrid LCM-inflated block_size (1152).
+                    kv_blk_sz = int(getattr(self.model_runner, "attn_block_size", 128))
+                    spec_blk_sz = int(getattr(sp0, "block_size", kv_blk_sz))
+                    n_kvh = int(getattr(sp0, "num_kv_heads", 2))
+                    h_dim = int(getattr(sp0, "head_size", 256))
+                    shadow_bytes = target_qsa_layers * 2 * (shadow_blks * kv_blk_sz + 1) * n_kvh * h_dim
+                    # Keep lossless BF16 KV pool >= max_model_len (with 1.02x LCM rounding margin)
+                    # so native 1M context is never compromised; any small remainder comes from
+                    # the ~1.0 GiB transient BF16 gather scratch eliminated by the FP8 shadow.
+                    max_len = int(self.model_config.max_model_len)
+                    total_attn_page = sum(int(s.page_size_bytes) for s in attn_specs)
+                    min_kv_bytes = int(((max_len + spec_blk_sz - 1) // spec_blk_sz) * total_attn_page * 1.02)
+                    reserve_bytes = min(shadow_bytes, max(0, available - min_kv_bytes))
+                    if reserve_bytes > 0:
+                        available -= reserve_bytes
+                        logger.info(
+                            "Qwen4 FP8 KV shadow (%d target layers x %d blks = %s): reserved %s from KV budget "
+                            "(%s remaining for lossless BF16 KV).",
+                            target_qsa_layers,
+                            shadow_blks,
+                            format_bytes(shadow_bytes),
+                            format_bytes(reserve_bytes),
+                            format_bytes(available),
+                        )
 
         if has_attn and has_standard_mamba:
             # Standard Mamba2 + ATN hybrids (e.g. Granite): the

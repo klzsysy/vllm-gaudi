@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Portable single-card Intel Gaudi2 launcher for Qwen/Qwen4-35B-A3B
-# (21 Gaudi2 TPC-C Kernels including fused 3-query QSA decode indexer,
-#  4-way VPU-pipelined FP8 decode MoE, 24-core vocab Top-K sampler, and summed QSA prefill Top-512 +
+# (23 Gaudi2 TPC-C Kernels including fused 3-query QSA decode indexer,
+#  4-way VPU-pipelined FP8 decode MoE, 24-core vocab Top-K sampler,
+#  SWAR summed QSA prefill Top-512 w/ exact tail buckets & recency-first scan,
+#  and 2-stage SIMD QSA tile-union dedup + 256B bit-plane mask unpack +
 #  Zero-Copy Concurrent Decode MoE up to T=128 +
 #  Zero-Sync Sort-Pigeonhole 3D FP8 Prefill MoE up to T=16384 +
-#  Transient Native FP8 QSA Prefill SDPA (<=768K, lossless BF16 persistent KV) +
-#  Adaptive T_q=32/16 Tile-Union Sparse GQA up to 1M +
+#  Incremental Paged FP8 KV Shadow (<=512K, ~5 GiB, lossless BF16 persistent KV >= 1M) +
+#  Adaptive T_q=32/16/8 Macro-M Tile-Union Sparse GQA up to 1M +
 #  Dual-Precision Scalar-FP8 Prefill Projections + Decode-Priority Concurrent Chunked Prefill +
 #  16H-Deduped tc=128 Rec2x2 FP32-State GDN + rms_norm_fast + Row-Major Conv1d+SiLU +
 #  Fast MTP Prefill + Fused Single-Graph K=2 MTP Draft + Fixed-Capacity Async Spec Decode Prep +
@@ -35,16 +37,21 @@ ALLOWED_METHODS="${ALLOWED_METHODS:-[\"*\"]}"
 ALLOWED_HEADERS="${ALLOWED_HEADERS:-[\"*\"]}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-12}"
-MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
+# Reserve +128 decode-token headroom above the 8192 prefill chunk cap (65*128=8320) so mixed
+# decode+prefill steps under MTP=2 (<=36 decode tokens at MAX_NUM_SEQS=12) always schedule full
+# 8192-token prefill chunks instead of truncating to 8064 and spawning extra tail chunks.
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8320}"
+VLLM_HPU_PREFILL_CHUNK_CAP="${VLLM_HPU_PREFILL_CHUNK_CAP:-8192}"
 # Prevent tiny leftover-budget head slivers (e.g. 15 tokens after an 8177-token prompt) from
 # burning a full extra 40-layer hybrid prefill pass under high concurrency (Conc=2..8).
 VLLM_HPU_MIN_PREFILL_CHUNK="${VLLM_HPU_MIN_PREFILL_CHUNK:-2048}"
 # Hybrid models run each prefill as a separate pass; cap at 1 prefill per step to eliminate
 # double-prefill stalls and 2x TTFT spikes when two prompts share a token budget.
 VLLM_HPU_MAX_PREFILLS_PER_STEP="${VLLM_HPU_MAX_PREFILLS_PER_STEP:-1}"
-# Amortize ~800ms hybrid prefill chunks over 63 consecutive decode steps (~0.95s, ~145 tokens)
-# whenever active decodes coexist with pending prefills (stays active at C>=3; 0=off, -1=strict decode-first).
-VLLM_HPU_PREFILL_SCHEDULE_INTERVAL="${VLLM_HPU_PREFILL_SCHEDULE_INTERVAL:-64}"
+# Amortize hybrid prefill chunks over (N - 1) consecutive decode steps whenever active decodes
+# coexist with pending prefills (stays active at C>=3; continuation remainders scale proportionally;
+# 0=off, -1=strict decode-first).
+VLLM_HPU_PREFILL_SCHEDULE_INTERVAL="${VLLM_HPU_PREFILL_SCHEDULE_INTERVAL:-48}"
 # Align partial prefill chunks on mixed decode+prefill steps to 128 tokens (GDN tc=128 / QSA block_size=128).
 VLLM_HPU_PREFILL_CHUNK_ALIGN="${VLLM_HPU_PREFILL_CHUNK_ALIGN:-128}"
 LONG_PREFILL_TOKEN_THRESHOLD="${LONG_PREFILL_TOKEN_THRESHOLD:-0}"
@@ -97,6 +104,7 @@ export VLLM_HPU_MIN_PREFILL_CHUNK
 export VLLM_HPU_MAX_PREFILLS_PER_STEP
 export VLLM_HPU_PREFILL_SCHEDULE_INTERVAL
 export VLLM_HPU_PREFILL_CHUNK_ALIGN
+export VLLM_HPU_PREFILL_CHUNK_CAP
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export VLLM_SKIP_WARMUP
 

@@ -147,6 +147,7 @@ def _clear_hpu_sched_envs(monkeypatch):
         "VLLM_HPU_MAX_PREFILLS_PER_STEP",
         "VLLM_HPU_PREFILL_SCHEDULE_INTERVAL",
         "VLLM_HPU_PREFILL_CHUNK_ALIGN",
+        "VLLM_HPU_PREFILL_CHUNK_CAP",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -235,16 +236,16 @@ def test_prefill_schedule_interval_c2_and_c4_bypass_capacity_bound(
     # Step 4 of cycle: release ONE 128-aligned prefill chunk for r1 alongside r0 decode.
     assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 896}
 
-    # Force prefill_capacity_bound=True again (as occurs when chunk exhausts budget) and
-    # verify r0 still gets its full decode burst while r1's remainder waits.
+    # Force prefill_capacity_bound=True again (as occurs when chunk exhausts budget).
+    # r1 has 604 remaining out of 1024 -> proportional wait = ceil(3 * 604 / 1024) = 2 decode steps.
     sched.prefill_capacity_bound = True
-    for _ in range(3):
+    for _ in range(2):
         assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1}
 
-    # Step 4 of next cycle: r1 finishes its remaining 604 tokens (r2 still blocked by MAX_PREFILLS=1).
+    # Step 3 of cycle: r1 finishes its remaining 604 tokens (r2 still blocked by MAX_PREFILLS=1).
     assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 604}
 
-    # Next 3 steps: BOTH r0 and r1 decode together at BS=2 while r2/r3 wait!
+    # Next 3 steps: BOTH r0 and r1 decode together at BS=2 while r2/r3 wait (r2 has 1500 >= 1024 -> full wait 3)!
     for _ in range(3):
         assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1}
 
@@ -298,9 +299,11 @@ def test_prefill_schedule_interval_credit_immediate_admission_for_late_arrival(
     s_admit = dict(sched.schedule().num_scheduled_tokens)
     assert "a0" in s_admit and "b0" in s_admit and s_admit["b0"] > 1
 
-    # Credit reset to 0 after b0's first chunk -> a0 gets 3 uninterrupted decode steps before b0's 2nd chunk.
-    for _ in range(3):
+    # Credit reset to 0 after b0's first chunk (1023 -> cost 3).
+    # b0 has 477 remaining out of 1024 -> proportional wait = ceil(3 * 477 / 1024) = 2 decode steps.
+    for _ in range(2):
         assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 1}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 1, "b0": 477}
 
 
 def test_strict_decode_first_mode_negative_one(
@@ -366,3 +369,63 @@ def test_sync_hpu_scheduler_enforces_p0_controls_and_platform_selection(
         assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1}
     r0.append_output_token_ids(13)
     assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 896}
+
+
+def test_prefill_chunk_cap_prevents_mixed_step_truncation(
+    monkeypatch: pytest.MonkeyPatch, offline_model_dir: Path
+):
+    """Setting max_num_batched_tokens = cap + decode_headroom avoids 8192 -> 8064 truncation."""
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_ALIGN", "128")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_CAP", "1024")
+
+    sched = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_model_dir,
+        max_num_batched_tokens=1024 + 128,
+        max_model_len=4096,
+        max_num_seqs=12,
+    )
+    for req in _make_requests(600, 2048, max_tokens=20):
+        sched.add_request(req)
+
+    # r0 finishes 600-token prompt.
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 600}
+    # Mixed step: r0 decodes (1) + r1 gets FULL 1024 chunk (not truncated to 896!).
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1024}
+    # Second mixed step: r1 finishes the exact remaining 1024 tokens in 2 chunks total (not 3!).
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1024}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1}
+
+
+def test_tiny_continuation_tail_waits_proportionally_not_full_interval(
+    monkeypatch: pytest.MonkeyPatch, offline_model_dir: Path
+):
+    """A tiny continuation remainder (e.g. 9 tokens after an 8192 chunk) must wait 1 decode step,
+    not full interval-1=31 steps, and must only deduct proportional credit."""
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_SCHEDULE_INTERVAL", "32")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_ALIGN", "128")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_CAP", "1024")
+
+    sched = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_model_dir,
+        max_num_batched_tokens=1024 + 128,
+        max_model_len=4096,
+        max_num_seqs=12,
+    )
+    # r0 decodes while r1 has 1024 + 9 = 1033 tokens.
+    for req in _make_requests(1024, 1033, max_tokens=64):
+        sched.add_request(req)
+
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1024}
+    # Full wait (31 decode steps) before r1's full 1024 chunk.
+    for _ in range(31):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1024}
+
+    # Remaining 9 tokens: ceil(31 * 9 / 1024) == 1 decode step (NOT 31!).
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 9}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1}

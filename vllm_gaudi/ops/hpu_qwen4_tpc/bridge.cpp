@@ -481,6 +481,52 @@ static std::tuple<at::Tensor, at::Tensor> exec_vocab_topk_bf16(
     return {r[0], r[1]};
 }
 
+// ---- 22. vllm_qsa_tile_union_pack ----
+static habana::PartialOutputMetaDataVector meta_qsa_tile_union_pack(const at::Stack& s) {
+    auto sp = s.at(0).toTensor(); // [nt, N] int32
+    int64_t nt = sp.size(0);
+    int64_t u_cap = s.at(2).toInt();
+    return {
+        {at::kInt, {nt * u_cap}},
+        {at::kInt, {nt * u_cap}},
+    };
+}
+static std::shared_ptr<void> fill_qsa_tile_union_pack(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(VllmQsaTileUnionPackParams);
+    params->t_q = static_cast<int32_t>(s.at(1).toInt());
+    params->u_cap = static_cast<int32_t>(s.at(2).toInt());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor> exec_qsa_tile_union_pack(
+    const at::Tensor& s_packed, int64_t t_q, int64_t u_cap) {
+    TORCH_CHECK(s_packed.scalar_type() == at::kInt, "vllm_qwen4_qsa_tile_union_pack expects int32 s_packed");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_qsa_tile_union_pack");
+    auto r = op.execute({s_packed, t_q, u_cap});
+    return {r[0], r[1]};
+}
+
+// ---- 23. vllm_qsa_mask_unpack ----
+static habana::PartialOutputMetaDataVector meta_qsa_mask_unpack(const at::Stack& s) {
+    auto um = s.at(0).toTensor(); // [nt, u_cap] int32
+    int64_t nt = um.size(0);
+    int64_t u_cap = um.size(1);
+    int64_t t_q = s.at(1).toInt();
+    return {
+        {at::kByte, {nt, t_q, u_cap}},
+    };
+}
+static std::shared_ptr<void> fill_qsa_mask_unpack(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(VllmQsaMaskUnpackParams);
+    params->t_q = static_cast<int32_t>(s.at(1).toInt());
+    return params;
+}
+static at::Tensor exec_qsa_mask_unpack(const at::Tensor& u_masks_u32, int64_t t_q) {
+    TORCH_CHECK(u_masks_u32.scalar_type() == at::kInt, "vllm_qwen4_qsa_mask_unpack expects int32 u_masks_u32");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_qsa_mask_unpack");
+    auto r = op.execute({u_masks_u32, t_q});
+    return r[0];
+}
+
 TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
     lib.def("vllm_qwen4_gdn_conv_silu(Tensor x, Tensor conv_state, Tensor conv_w_t, Tensor conv_bias, Tensor load_indices, int seq_len, int has_bias) -> (Tensor, Tensor)");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_gdn_conv_silu", "vllm_qwen4_gdn_conv_bf16", meta_gdn_conv, fill_gdn_conv);
@@ -544,6 +590,12 @@ TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
 
     lib.def("vllm_qwen4_vocab_topk_bf16(Tensor logits, Tensor row_indices, int k_cap) -> (Tensor, Tensor)");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_vocab_topk_bf16", "vllm_qwen4_vocab_topk_bf16", meta_vocab_topk_bf16, fill_vocab_topk_bf16);
+
+    lib.def("vllm_qwen4_qsa_tile_union_pack(Tensor s_packed, int t_q, int u_cap) -> (Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_qsa_tile_union_pack", "vllm_qwen4_qsa_tile_union_pack_i32", meta_qsa_tile_union_pack, fill_qsa_tile_union_pack);
+
+    lib.def("vllm_qwen4_qsa_mask_unpack(Tensor u_masks_u32, int t_q) -> Tensor");
+    habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_qsa_mask_unpack", "vllm_qwen4_qsa_mask_unpack_u8", meta_qsa_mask_unpack, fill_qsa_mask_unpack);
 }
 
 TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
@@ -568,4 +620,6 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
     lib.impl("vllm_qwen4_moe_unpermute_reduce", exec_moe_unpermute_reduce);
     lib.impl("vllm_qwen4_qsa_prefill_topk_summed", exec_qsa_prefill_topk_summed);
     lib.impl("vllm_qwen4_vocab_topk_bf16", exec_vocab_topk_bf16);
+    lib.impl("vllm_qwen4_qsa_tile_union_pack", exec_qsa_tile_union_pack);
+    lib.impl("vllm_qwen4_qsa_mask_unpack", exec_qsa_mask_unpack);
 }

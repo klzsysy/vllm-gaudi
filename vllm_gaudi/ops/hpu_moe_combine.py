@@ -617,15 +617,21 @@ def _sort_pigeonhole_gaudi2_fp8_moe(
     slot_orig = order.index_select(0, sorted_pos)
     grid_tok = torch.div(slot_orig, num_topk, rounding_mode="floor").long()
 
-    # Exact bijection from original flat (t, k) index -> packed tile slot [0, ec - 1] without scatter_.
+    # Exact bijection from original flat (t, k) index -> packed tile slot [0, ec - 1]
+    # via single-pass scatter_ (faster than a 2nd 65K int32 torch.sort on Gaudi2).
     sorted_idx = torch.arange(total_items, dtype=torch.int32, device=device)
     sorted_eid_l = sorted_eid_i32.long()
     dst_for_sorted = (
         tile_starts.index_select(0, sorted_eid_l) * tile_sz
         + (sorted_idx - e_starts.index_select(0, sorted_eid_l))
     ).clamp(0, ec - 1)
-    _, inv_order = torch.sort(order.to(torch.int32))
-    orig_slot = dst_for_sorted.index_select(0, inv_order).long()
+    if os.environ.get("VLLM_QWEN4_MOE_SCATTER_INV", "1") != "0":
+        orig_slot_i32 = torch.zeros(total_items, dtype=torch.int32, device=device)
+        orig_slot_i32.scatter_(0, order.long(), dst_for_sorted)
+        orig_slot = orig_slot_i32.long()
+    else:
+        _, inv_order = torch.sort(order.to(torch.int32))
+        orig_slot = dst_for_sorted.index_select(0, inv_order).long()
 
     inv_fp8 = 1.0 / float(fp8_max)
     x_scale = x.abs().amax(dim=-1, keepdim=True).float().clamp_min(1e-8) * inv_fp8

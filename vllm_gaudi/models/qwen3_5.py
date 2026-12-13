@@ -150,7 +150,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         self._use_tpc_gdn = True
         return True
 
-    def rearrange_mixed_qkv(self, mixed_qkv):
+    def rearrange_mixed_qkv(self, mixed_qkv, *, contiguous: bool = True):
         """Pure-torch rearrange – avoids einops graph breaks on HPU."""
         if mixed_qkv is None:
             return None, None, None
@@ -163,9 +163,13 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             ],
             dim=-1,
         )
-        query = query.reshape(1, query.size(0), -1, self.head_k_dim).contiguous()
-        key = key.reshape(1, key.size(0), -1, self.head_k_dim).contiguous()
-        value = value.reshape(1, value.size(0), -1, self.head_v_dim).contiguous()
+        query = query.reshape(1, query.size(0), -1, self.head_k_dim)
+        key = key.reshape(1, key.size(0), -1, self.head_k_dim)
+        value = value.reshape(1, value.size(0), -1, self.head_v_dim)
+        if contiguous:
+            query = query.contiguous()
+            key = key.contiguous()
+            value = value.contiguous()
         return query, key, value
 
     def _select_cache_group(self, indices):
@@ -404,7 +408,10 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             if token_mask_flat is not None:
                 mixed_qkv_conv = mixed_qkv_conv * token_mask_flat
 
-            query, key, value = self.rearrange_mixed_qkv(mixed_qkv_conv)
+            query, key, value = self.rearrange_mixed_qkv(
+                mixed_qkv_conv,
+                contiguous=(mixed_qkv_conv.device.type != "hpu"),
+            )
 
             if token_mask_flat is not None:
                 token_mask_h = token_mask_flat.view(1, -1, 1).to(dtype=g.dtype)
@@ -533,7 +540,10 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                     spec_load_indices=spec_load_indices,
                     spec_store_indices=spec_store_indices,
                 )
-                query, key, value = self.rearrange_mixed_qkv(mixed_qkv_conv)
+                query, key, value = self.rearrange_mixed_qkv(
+                mixed_qkv_conv,
+                contiguous=(mixed_qkv_conv.device.type != "hpu"),
+            )
                 core_attn_out_result, _ = hpu_fused_recurrent_gated_delta_rule_spec(
                     q=query,
                     k=key,
@@ -563,7 +573,10 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                     store_cache_indices=store_indices,
                 )
 
-                query, key, value = self.rearrange_mixed_qkv(mixed_qkv_conv)
+                query, key, value = self.rearrange_mixed_qkv(
+                mixed_qkv_conv,
+                contiguous=(mixed_qkv_conv.device.type != "hpu"),
+            )
 
                 core_attn_out_result, _ = \
                     hpu_fused_recurrent_gated_delta_rule(

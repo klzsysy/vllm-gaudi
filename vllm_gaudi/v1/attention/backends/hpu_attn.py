@@ -101,6 +101,10 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
     qsa_logical_positions: Optional[torch.Tensor] = None
     qsa_seq_lens: Optional[torch.Tensor] = None
     qsa_max_vis_grp_cpu: Optional[torch.Tensor] = None
+    qsa_max_phys_blk_cpu: Optional[torch.Tensor] = None
+    qsa_shadow_block_table: Optional[torch.Tensor] = None
+    qsa_shadow_slot_mapping: Optional[torch.Tensor] = None
+    qsa_shadow_valid_cpu: Optional[torch.Tensor] = None
     ple_token_ids_cpu: Optional[torch.Tensor] = None
     ple_query_lens_cpu: Optional[torch.Tensor] = None
     ple_load_slots_cpu: Optional[torch.Tensor] = None
@@ -139,6 +143,10 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                               qsa_logical_positions=None,
                               qsa_seq_lens=None,
                               qsa_max_vis_grp_cpu=None,
+                              qsa_max_phys_blk_cpu=None,
+                              qsa_shadow_block_table=None,
+                              qsa_shadow_slot_mapping=None,
+                              qsa_shadow_valid_cpu=None,
                               ple_token_ids_cpu=None,
                               ple_query_lens_cpu=None,
                               ple_load_slots_cpu=None,
@@ -173,6 +181,10 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    qsa_logical_positions=qsa_logical_positions,
                    qsa_seq_lens=qsa_seq_lens,
                    qsa_max_vis_grp_cpu=qsa_max_vis_grp_cpu,
+                   qsa_max_phys_blk_cpu=qsa_max_phys_blk_cpu,
+                   qsa_shadow_block_table=qsa_shadow_block_table,
+                   qsa_shadow_slot_mapping=qsa_shadow_slot_mapping,
+                   qsa_shadow_valid_cpu=qsa_shadow_valid_cpu,
                    ple_token_ids_cpu=ple_token_ids_cpu,
                    ple_query_lens_cpu=ple_query_lens_cpu,
                    ple_load_slots_cpu=ple_load_slots_cpu,
@@ -206,6 +218,10 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                              qsa_logical_positions=None,
                              qsa_seq_lens=None,
                              qsa_max_vis_grp_cpu=None,
+                             qsa_max_phys_blk_cpu=None,
+                             qsa_shadow_block_table=None,
+                             qsa_shadow_slot_mapping=None,
+                             qsa_shadow_valid_cpu=None,
                              ple_token_ids_cpu=None,
                              ple_query_lens_cpu=None,
                              ple_load_slots_cpu=None,
@@ -243,6 +259,10 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    qsa_logical_positions=qsa_logical_positions,
                    qsa_seq_lens=qsa_seq_lens,
                    qsa_max_vis_grp_cpu=qsa_max_vis_grp_cpu,
+                   qsa_max_phys_blk_cpu=qsa_max_phys_blk_cpu,
+                   qsa_shadow_block_table=qsa_shadow_block_table,
+                   qsa_shadow_slot_mapping=qsa_shadow_slot_mapping,
+                   qsa_shadow_valid_cpu=qsa_shadow_valid_cpu,
                    ple_token_ids_cpu=ple_token_ids_cpu,
                    ple_query_lens_cpu=ple_query_lens_cpu,
                    ple_load_slots_cpu=ple_load_slots_cpu,

@@ -25,12 +25,14 @@ class HPUScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         logger.info(
             "[HPU] Scheduler %s initialized (async=%s, max_prefills_per_step=%d, "
-            "prefill_schedule_interval=%d, prefill_chunk_align=%d, min_prefill_chunk=%d)",
+            "prefill_schedule_interval=%d, prefill_chunk_align=%d, "
+            "prefill_chunk_cap=%d, min_prefill_chunk=%d)",
             type(self).__name__,
             bool(getattr(self.scheduler_config, "async_scheduling", False)),
             self._max_prefills_per_step,
             self._prefill_schedule_interval,
             self._prefill_chunk_align,
+            self._prefill_chunk_cap,
             self._min_prefill_chunk,
         )
 
@@ -72,26 +74,45 @@ class HPUScheduler(Scheduler):
         chunks down to (0/1 = off, e.g. 128 for hybrid GDN/QSA models)."""
         return self._parse_int_env(gaudi_envs.VLLM_HPU_PREFILL_CHUNK_ALIGN)
 
+    @cached_property
+    def _prefill_chunk_cap(self) -> int:
+        """``VLLM_HPU_PREFILL_CHUNK_CAP``: hard token cap per prefill chunk
+        independent of ``max_num_batched_tokens`` (0 = off). Lets mixed steps
+        carry decode headroom without truncating prefill chunks."""
+        return self._parse_int_env(gaudi_envs.VLLM_HPU_PREFILL_CHUNK_CAP)
+
+    def _prefill_budget_unit(self) -> int:
+        max_batched = max(int(getattr(self, "max_num_scheduled_tokens", 0) or 0), 1)
+        cap = self._prefill_chunk_cap
+        return min(cap, max_batched) if cap > 0 else max_batched
+
     def _required_decode_steps_for_pending_prefill(self, interval: int) -> int:
         """Compute decode-burst steps required before admitting the next pending prefill.
 
-        Full chunked prefills (or continuation chunks already in ``self.running``)
-        require the full ``interval - 1`` decode steps, whereas short new prompts
-        (e.g., 100-token interactive chats) scale proportionally with
-        ``prompt_tokens / max_num_scheduled_tokens`` so concurrent short chat
-        batches still ramp to ``BS=4..12`` rapidly without serializing at ``BS=1``.
+        Both new prompts and continuation chunks scale proportionally with
+        ``min(remaining, prefill_unit) / prefill_unit``. Continuation chunks use
+        ceiling division (minimum 1 decode step when ``remaining > 0``) so tiny
+        tail remainders (e.g. 9-233 tokens) never wait a full ``interval - 1``
+        cycle while still flushing at least 1 decode step between chunks. Short
+        new waiting prompts use floor division so interactive chat batches still
+        ramp to ``BS=4..12`` rapidly without serializing at ``BS=1``.
         """
         if interval < 0:
             return 1 << 30
         full_wait = interval - 1
-        if any(r.is_prefill_chunk for r in self.running):
-            return full_wait
+        prefill_unit = self._prefill_budget_unit()
+        for r in self.running:
+            if r.is_prefill_chunk:
+                rem = max(int(r.num_tokens - r.num_computed_tokens), 0)
+                if rem == 0:
+                    return 0
+                scaled = (full_wait * min(rem, prefill_unit) + prefill_unit - 1) // prefill_unit
+                return min(max(scaled, 1), full_wait)
         if not self.waiting:
             return full_wait
-        max_batched = max(int(getattr(self, "max_num_scheduled_tokens", 0) or 0), 1)
         next_req = self.waiting.peek_request()
         next_rem = max(int(next_req.num_tokens - next_req.num_computed_tokens), 0)
-        return (full_wait * min(next_rem, max_batched)) // max_batched
+        return (full_wait * min(next_rem, prefill_unit)) // prefill_unit
 
     def schedule(self, throttle_prefills: bool = False):
         self._step_prefill_req_ids: set[str] = set()
@@ -139,11 +160,13 @@ class HPUScheduler(Scheduler):
                             did_chunked = True
             if prefill_toks > 0:
                 if interval > 1:
+                    full_wait = interval - 1
+                    prefill_unit = self._prefill_budget_unit()
                     if did_chunked:
-                        cost = interval - 1
+                        cost = (full_wait * min(prefill_toks, prefill_unit) + prefill_unit - 1) // prefill_unit
+                        cost = min(max(cost, 1), full_wait)
                     else:
-                        max_batched = max(int(getattr(self, "max_num_scheduled_tokens", 0) or 0), 1)
-                        cost = ((interval - 1) * min(prefill_toks, max_batched)) // max_batched
+                        cost = (full_wait * min(prefill_toks, prefill_unit)) // prefill_unit
                     self._hpu_decode_only_steps = max(decode_steps - cost, 0)
                 else:
                     self._hpu_decode_only_steps = 0
@@ -190,6 +213,13 @@ class HPUScheduler(Scheduler):
         max_prefills = self._max_prefills_per_step
         if max_prefills > 0 and scheduled_prefills >= max_prefills:
             return 0
+
+        # 1b. Cap per-request prefill chunk size independently of decode headroom
+        #     (e.g. max_num_batched_tokens=8320, prefill_chunk_cap=8192 -> mixed
+        #     decode+prefill steps still get full 8192-token chunks).
+        chunk_cap = self._prefill_chunk_cap
+        if chunk_cap > 0 and num_new_tokens > chunk_cap:
+            num_new_tokens = chunk_cap
 
         # 2. Align strictly partial prefill chunks (e.g. 8189 -> 8064 on mixed
         #    decode+prefill steps) without ever truncating final chunks or short prompts.

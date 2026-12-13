@@ -31,6 +31,8 @@ extern "C" const unsigned char vllm_moe_bin_pack_start[], vllm_moe_bin_pack_end[
 extern "C" const unsigned char vllm_moe_unpermute_reduce_start[], vllm_moe_unpermute_reduce_end[];
 extern "C" const unsigned char vllm_qsa_prefill_topk_summed_start[], vllm_qsa_prefill_topk_summed_end[];
 extern "C" const unsigned char vllm_vocab_topk_bf16_start[], vllm_vocab_topk_bf16_end[];
+extern "C" const unsigned char vllm_qsa_tile_union_pack_start[], vllm_qsa_tile_union_pack_end[];
+extern "C" const unsigned char vllm_qsa_mask_unpack_start[], vllm_qsa_mask_unpack_end[];
 
 static const char* const kGuids[] = {
     "vllm_qwen4_gdn_conv_bf16",
@@ -54,6 +56,8 @@ static const char* const kGuids[] = {
     "vllm_qwen4_moe_unpermute_reduce_bf16",
     "vllm_qwen4_qsa_prefill_topk_summed_bf16",
     "vllm_qwen4_vocab_topk_bf16",
+    "vllm_qwen4_qsa_tile_union_pack_i32",
+    "vllm_qwen4_qsa_mask_unpack_u8",
 };
 static constexpr uint32_t kNumGuids = sizeof(kGuids) / sizeof(kGuids[0]);
 
@@ -554,6 +558,25 @@ extern "C" GlueCodeReturn GetShapeInference(DeviceId device, const ShapeInferenc
         auto& o1 = out->outputTensors[1]->geometry;
         o1 = o0;
         o1.dataType = DATA_I32;
+        return GLUE_SUCCESS;
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_qsa_tile_union_pack_i32")) {
+        const auto* prm = static_cast<const VllmQsaTileUnionPackParams*>(p->nodeParams.nodeParams);
+        const auto& sg = p->inputTensors[0]->geometry; // [N, nt]
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 2;
+        o0.dataType = DATA_I32;
+        o0.maxSizes[0] = o0.minSizes[0] = static_cast<uint64_t>(prm->u_cap);
+        o0.maxSizes[1] = o0.minSizes[1] = sg.maxSizes[1];
+        auto& o1 = out->outputTensors[1]->geometry;
+        std::memset(&o1, 0, sizeof(TensorGeometry));
+        o1.dims = 3;
+        o1.dataType = DATA_I32;
+        o1.maxSizes[0] = o1.minSizes[0] = static_cast<uint64_t>(prm->u_cap / 4);
+        o1.maxSizes[1] = o1.minSizes[1] = static_cast<uint64_t>(prm->t_q);
+        o1.maxSizes[2] = o1.minSizes[2] = sg.maxSizes[1];
         return GLUE_SUCCESS;
     }
 
@@ -1064,6 +1087,53 @@ extern "C" GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKern
         std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
         out->kernel.paramsNr = 4;
         return copy_elf(out, vllm_vocab_topk_bf16_start, vllm_vocab_topk_bf16_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_qsa_tile_union_pack_i32")) {
+        if (p->inputTensorNr != 1 || p->outputTensorNr != 2) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const VllmQsaTileUnionPackParams*>(p->nodeParams.nodeParams);
+        const auto& sg = p->inputTensors[0].geometry; // [N, nt]
+        const int N = int(sg.maxSizes[0]);
+        const int nt = int(sg.maxSizes[1]);
+        const int t_q = prm->t_q;
+        const int u_cap = prm->u_cap;
+        if (sg.dims != 2 || sg.dataType != DATA_I32 ||
+            nt < 1 || N < 1 || t_q < 1 || t_q > 32 ||
+            u_cap < 64 || (u_cap % 64) != 0 || u_cap > 8192)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {
+            uint32_t(nt), uint32_t(N), uint32_t(t_q), uint32_t(u_cap),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = static_cast<uint64_t>(nt);
+        out->preferredSplitDim = 0;
+        set_all_required(out, 1, 2);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 4;
+        return copy_elf(out, vllm_qsa_tile_union_pack_start, vllm_qsa_tile_union_pack_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_qsa_mask_unpack_u8")) {
+        if (p->inputTensorNr != 1 || p->outputTensorNr != 1) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const VllmQsaMaskUnpackParams*>(p->nodeParams.nodeParams);
+        const auto& mg = p->inputTensors[0].geometry; // [u_cap, nt]
+        const int u_cap = int(mg.maxSizes[0]);
+        const int nt = int(mg.maxSizes[1]);
+        const int t_q = prm->t_q;
+        if (mg.dims != 2 || mg.dataType != DATA_I32 ||
+            nt < 1 || t_q < 1 || t_q > 32 ||
+            u_cap < 64 || (u_cap % 64) != 0 || u_cap > 8192)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {
+            uint32_t(nt), uint32_t(t_q), uint32_t(u_cap),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = static_cast<uint64_t>(nt);
+        out->preferredSplitDim = 0;
+        set_all_required(out, 1, 1);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 3;
+        return copy_elf(out, vllm_qsa_mask_unpack_start, vllm_qsa_mask_unpack_end);
     }
 
     return GLUE_NODE_NOT_FOUND;

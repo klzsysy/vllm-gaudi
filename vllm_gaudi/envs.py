@@ -172,6 +172,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # down to a multiple of this token granularity (integer, empty or 0/1 = off; e.g. 128 for GDN/QSA).
     "VLLM_HPU_PREFILL_CHUNK_ALIGN":
     lambda: os.environ.get("VLLM_HPU_PREFILL_CHUNK_ALIGN", ""),
+
+    # Async scheduler: hard per-request prefill chunk cap independent of max_num_batched_tokens
+    # (integer, empty or 0 = off). Setting max_num_batched_tokens = cap + decode_headroom (e.g. 8320
+    # with cap=8192) lets mixed decode+prefill steps schedule full 8192-token chunks without
+    # truncating to 8064 or creating extra tail chunks.
+    "VLLM_HPU_PREFILL_CHUNK_CAP":
+    lambda: os.environ.get("VLLM_HPU_PREFILL_CHUNK_CAP", ""),
 }
 
 # end-env-vars-definition

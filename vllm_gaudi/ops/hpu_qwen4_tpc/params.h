@@ -84,3 +84,12 @@ struct VllmMoeUnpermuteReduceParams {
 struct VllmVocabTopkParams {
     int32_t k_cap;
 };
+
+struct VllmQsaTileUnionPackParams {
+    int32_t t_q;
+    int32_t u_cap;
+};
+
+struct VllmQsaMaskUnpackParams {
+    int32_t t_q;
+};

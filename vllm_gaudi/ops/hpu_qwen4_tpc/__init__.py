@@ -274,6 +274,19 @@ if available:
             row_indices.new_empty((r, int(k_cap)), dtype=torch.int32),
         )
 
+    @torch.library.register_fake("custom_op::vllm_qwen4_qsa_tile_union_pack")
+    def _fake_qsa_tile_union_pack(s_packed, t_q, u_cap):
+        nt = s_packed.shape[0]
+        return (
+            s_packed.new_empty((nt * int(u_cap),), dtype=torch.int32),
+            s_packed.new_empty((nt * int(u_cap),), dtype=torch.int32),
+        )
+
+    @torch.library.register_fake("custom_op::vllm_qwen4_qsa_mask_unpack")
+    def _fake_qsa_mask_unpack(u_masks_u32, t_q):
+        nt, u_cap = u_masks_u32.shape[0], u_masks_u32.shape[1]
+        return u_masks_u32.new_empty((nt, int(t_q), u_cap), dtype=torch.uint8)
+
 
 def gdn_conv_silu(
     x: torch.Tensor,
@@ -605,3 +618,16 @@ def vocab_topk_bf16(
     k_cap: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.ops.custom_op.vllm_qwen4_vocab_topk_bf16(logits, row_indices, int(k_cap))
+
+
+def qsa_tile_union_pack(
+    s_packed: torch.Tensor,
+    t_q: int,
+    u_cap: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    nt = s_packed.shape[0]
+    uc = int(u_cap)
+    u_gids_flat, u_masks_flat = torch.ops.custom_op.vllm_qwen4_qsa_tile_union_pack(s_packed, int(t_q), uc)
+    u_gids = u_gids_flat.view(nt, uc)
+    u_mask_u8 = torch.ops.custom_op.vllm_qwen4_qsa_mask_unpack(u_masks_flat.view(nt, uc), int(t_q))
+    return u_gids, u_mask_u8

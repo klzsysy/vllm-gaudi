@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # Intel Gaudi2 (Habana 1.24.2 + PyTorch 2.13.0) image for vllm-gaudi with
-# native Qwen4-35B-A3B VLM + MTP support and 20 precompiled Gaudi2 TPC-C kernels.
+# native Qwen4-35B-A3B VLM + MTP support and 23 precompiled Gaudi2 TPC-C kernels.
 #
 # Build example:
 #   docker build -f Dockerfile.gaudi2 -t docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 .
 #
-# Override upstream vLLM commit if syncing newer bugfixes:
+# Override upstream vLLM commit or PyPI mirror if needed:
 #   docker build -f Dockerfile.gaudi2 \
 #     --build-arg VLLM_COMMIT=<commit-sha> \
+#     --build-arg PIP_INDEX_URL=https://mirrors.sustech.edu.cn/pypi/web/simple \
 #     -t docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 .
 
 ARG BASE_IMAGE=intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="vllm-gaudi (Intel Gaudi2)" \
-      org.opencontainers.image.description="vLLM HPU plugin for Intel Gaudi2 (Habana 1.24.2 / PyTorch 2.13) with native Qwen4-35B-A3B support and 20 precompiled TPC-C kernels." \
+      org.opencontainers.image.description="vLLM HPU plugin for Intel Gaudi2 (Habana 1.24.2 / PyTorch 2.13) with native Qwen4-35B-A3B support and 23 precompiled TPC-C kernels." \
       org.opencontainers.image.source="https://github.com/klzsysy/vllm-gaudi" \
       org.opencontainers.image.licenses="Apache-2.0"
 
@@ -25,6 +26,7 @@ ARG VLLM_VERSION=0.33.0.dev0
 ARG VLLM_GAUDI_VERSION=0.33.0.dev0
 # torchaudio has no release past 2.11.0; installed CPU-only with --no-deps
 ARG TORCHAUDIO_VERSION=2.11.0
+ARG PIP_INDEX_URL=https://mirrors.sustech.edu.cn/pypi/web/simple
 ARG BUILD_QWEN4_TPC=1
 ARG MAX_JOBS=4
 
@@ -32,6 +34,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
+    PIP_INDEX_URL="${PIP_INDEX_URL}" \
     OMPI_MCA_btl_vader_single_copy_mechanism=none \
     PATH="/opt/habanalabs/bin:${PATH}"
 
@@ -76,7 +79,7 @@ RUN set -euo pipefail \
     && test "${BASE_TORCH}" = "${CUR_TORCH}" \
     && rm -f /tmp/base_torch_version.txt
 
-# Precompile all 20 Intel Gaudi2 Qwen4 TPC-C kernels + single-file delegating bundle.
+# Precompile all 23 Intel Gaudi2 Qwen4 TPC-C kernels + single-file delegating bundle.
 RUN set -euo pipefail \
     && if [ "${BUILD_QWEN4_TPC}" = "1" ]; then \
          MAX_JOBS="${MAX_JOBS}" python3 /workspace/vllm-gaudi/tools/build_qwen4_tpc.py --force; \

@@ -1328,6 +1328,7 @@ def test_qsa_regime1_sparse_fsdpa_parity(device_str: str, monkeypatch):
 
     monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_REGIME1", "1")
     monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_DEDUP", "1")
+    monkeypatch.setenv("VLLM_QWEN4_QSA_DEDUP_MIN_SEQ", "0")
     ref_out = attn._sparse_gqa_prefill_loop(q, gids, vis, pos, kc, vc, bt, block_size, max_vis_grp_cpu=max_vis_cpu)
 
     monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_REGIME1", "0")
@@ -1779,6 +1780,218 @@ def test_hpu_fp8_experts_batched_prefill_and_dual_precision_qkv_parity(monkeypat
     assert F.cosine_similarity(qkv_fp8.cpu().float().flatten(), qkv_bf16.cpu().float().flatten(), dim=0).item() > 0.9985
 
 
+def test_plan_qsa_tpc_chunks_exact_tail_and_recency_first():
+    """Verify W2.1 exact tail bucketing and recency-first + sink-second chunk schedule."""
+    plan = HpuQSAIndexer._plan_qsa_tpc_chunks
+
+    # Single-chunk contexts fit tightest bucket in {64, 128, 256, 512}
+    assert plan(40, 512) == [(0, 40, 64)]
+    assert plan(64, 512) == [(0, 64, 64)]
+    assert plan(96, 512) == [(0, 96, 128)]
+    assert plan(200, 512) == [(0, 200, 256)]
+    assert plan(400, 512) == [(0, 400, 512)]
+
+    # 72K (576 blks): tail is 64 (<128) -> seed with [0,512) then merge tiny 64-blk tail
+    assert plan(576, 512) == [(0, 512, 512), (512, 576, 64)]
+    # 80K (640 blks): tail is 128 (>=128) -> seed with newest [512,640) bkt=128 then merge [0,512)
+    assert plan(640, 512) == [(512, 640, 128), (0, 512, 512)]
+    # 136K (1088 blks): seed newest full [512,1024), merge current 64-blk tail, then sinks [0,512)
+    assert plan(1088, 512) == [(512, 1024, 512), (1024, 1088, 64), (0, 512, 512)]
+    # 256K (2048 blks): C3 (newest 64K) -> C0 (sinks) -> C2 -> C1
+    assert plan(2048, 512) == [
+        (1536, 2048, 512),
+        (0, 512, 512),
+        (1024, 1536, 512),
+        (512, 1024, 512),
+    ]
+    # 512K (4096 blks): C7 -> C0 -> C6..C1, exact partition of [0, 4096)
+    p512 = plan(4096, 512)
+    assert p512[0] == (3584, 4096, 512)
+    assert p512[1] == (0, 512, 512)
+    assert p512[2:] == [(3072 - i * 512, 3584 - i * 512, 512) for i in range(6)]
+
+    # Legacy forward + fixed-chunk mode preserved when flags disabled
+    assert plan(1088, 512, exact_tail=False, recency_first=False) == [
+        (0, 512, 512),
+        (512, 1024, 512),
+        (1024, 1088, 512),
+    ]
+    # Every plan covers [0, active_blocks) with zero overlap or gaps
+    for n in (65, 192, 576, 640, 768, 1088, 1344, 2048, 3072, 4096):
+        chunks = plan(n, 512)
+        covered = sorted((s, e) for s, e, _ in chunks)
+        assert covered[0][0] == 0 and covered[-1][1] == n
+        for i in range(len(covered) - 1):
+            assert covered[i][1] == covered[i + 1][0]
+        for s, e, bkt in chunks:
+            assert bkt in (64, 128, 256, 512) and (e - s) <= bkt
 
 
+@pytest.mark.skipif(not _hpu_available(), reason="HPU required for W3.2 FP8 KV shadow test")
+def test_qsa_fp8_kv_shadow_incremental_parity(monkeypatch):
+    """Verify W3.2 incremental paged FP8 KV shadow matches transient full-bucket FP8 QSA."""
+    from vllm_gaudi.models.qwen4_moe import _save_qsa_state_bundle
+
+    device = torch.device("hpu")
+    torch.manual_seed(202613)
+    block_size, ratio = 128, 4
+    num_blks = 256  # 32K slots -> >= 256 so shadow allocates
+    total_slots = num_blks * block_size
+    n_heads, n_kvh, dim = 16, 2, 256
+
+    attn = HpuQwen4MoeQSAAttention.__new__(HpuQwen4MoeQSAAttention)
+    torch.nn.Module.__init__(attn)
+    attn.num_heads = n_heads
+    attn.total_num_heads = n_heads
+    attn.num_kv_heads = n_kvh
+    attn.head_dim = dim
+    attn.scaling = dim ** -0.5
+    attn._fsdpa = None
+    attn._allow_tile_compile = False
+    attn._compiled_sparse_gqa_tile = None
+    attn._fp8_kv_shadow_k = None
+    attn._fp8_kv_shadow_v = None
+    attn._fp8_kv_shadow_blks = 0
+    attn._fp8_d_scale_k = None
+    attn._fp8_d_scale_v = None
+    attn.register_buffer("_prefill_fp8_qkv_w", None, persistent=False)
+    attn.register_buffer("_prefill_fp8_qkv_s", None, persistent=False)
+
+    kc = torch.zeros((total_slots, n_kvh, dim), dtype=torch.bfloat16, device=device)
+    vc = torch.zeros((total_slots, n_kvh, dim), dtype=torch.bfloat16, device=device)
+    attn.attn = SimpleNamespace(kv_cache=(kc, vc))
+    attn.indexer = SimpleNamespace(compress_ratio=ratio, ensure_caches=lambda **kw: None)
+    attn._get_num_gdn_slots = lambda: 4
+    monkeypatch.setenv("VLLM_QWEN4_FP8_KV_SHADOW", "1")
+    monkeypatch.setenv("VLLM_QWEN4_FP8_KV_SHADOW_BLOCKS", "256")
+    assert attn.bind_qsa_caches(block_size=block_size, enable_fp8_shadow=True)
+    assert attn._fp8_kv_shadow_blks == 256
+
+    # Write 200 blocks (25,600 tokens -> > 16K so Tile-Union runs!) across 2 chunks via _save_qsa_state_bundle
+    comp_c = torch.zeros((1, 1, 1), dtype=torch.bfloat16, device=device)
+    ring_k = torch.zeros((4, 4, 1), dtype=torch.bfloat16, device=device)
+    ring_p = torch.zeros((4, 4, 3), dtype=torch.int32, device=device)
+    st_sl = torch.tensor([0], dtype=torch.int32, device=device)
+    nk = torch.zeros((1, 4, 1), dtype=torch.bfloat16, device=device)
+    np_ = torch.zeros((1, 4, 3), dtype=torch.int32, device=device)
+
+    n_tok = 200 * block_size
+    k_src = (torch.randn((n_tok, n_kvh, dim), dtype=torch.bfloat16, device=device) * 0.4)
+    v_src = (torch.randn((n_tok, n_kvh, dim), dtype=torch.bfloat16, device=device) * 0.4)
+    slots_all = torch.arange(n_tok, dtype=torch.int32, device=device)
+    _save_qsa_state_bundle(
+        kc, vc, slots_all[:10240], k_src[:10240], v_src[:10240],
+        comp_c, None, None, ring_k, ring_p, st_sl, nk, np_,
+        fp8_key_cache=attn._fp8_kv_shadow_k,
+        fp8_value_cache=attn._fp8_kv_shadow_v,
+        fp8_d_scale_k=attn._fp8_d_scale_k,
+        fp8_d_scale_v=attn._fp8_d_scale_v,
+        is_prompt=True,
+    )
+    _save_qsa_state_bundle(
+        kc, vc, slots_all[10240:], k_src[10240:], v_src[10240:],
+        comp_c, None, None, ring_k, ring_p, st_sl, nk, np_,
+        fp8_key_cache=attn._fp8_kv_shadow_k,
+        fp8_value_cache=attn._fp8_kv_shadow_v,
+        fp8_d_scale_k=attn._fp8_d_scale_k,
+        fp8_d_scale_v=attn._fp8_d_scale_v,
+        is_prompt=True,
+    )
+
+    B, L = 1, 1024
+    q = (torch.randn((B, L, n_heads, dim), dtype=torch.bfloat16, device=device) * 0.5)
+    bt = torch.arange(200, dtype=torch.int32, device=device).unsqueeze(0)
+    pos = torch.arange(n_tok - L, n_tok, dtype=torch.int32, device=device).unsqueeze(0)
+    vis = ((pos + 1) // ratio).to(torch.int32)
+    gids = torch.randint(0, n_tok // ratio - 64, (B, L, 512), dtype=torch.int32, device=device)
+    max_vis_cpu = torch.tensor([n_tok // ratio], dtype=torch.int32, device="cpu")
+    max_phys_cpu = torch.tensor([199], dtype=torch.int32, device="cpu")
+
+    monkeypatch.setenv("VLLM_QWEN4_DISABLE_QSA_REGIME1", "1")
+    monkeypatch.setenv("VLLM_QWEN4_FP8_KV_SHADOW", "1")
+    out_sh = attn._sparse_gqa_prefill_loop(
+        q, gids, vis, pos, kc, vc, bt, block_size,
+        max_vis_grp_cpu=max_vis_cpu, max_phys_blk_cpu=max_phys_cpu,
+    )
+    monkeypatch.setenv("VLLM_QWEN4_FP8_KV_SHADOW", "0")
+    out_ref = attn._sparse_gqa_prefill_loop(
+        q, gids, vis, pos, kc, vc, bt, block_size,
+        max_vis_grp_cpu=max_vis_cpu, max_phys_blk_cpu=max_phys_cpu,
+    )
+    torch.hpu.synchronize()
+    cos = F.cosine_similarity(out_sh.cpu().float().flatten(), out_ref.cpu().float().flatten(), dim=0).item()
+    assert torch.isfinite(out_sh.cpu().float()).all()
+    assert cos > 0.995, f"FP8 KV shadow cosine too low: {cos:.6f}"
+
+
+def test_qsa_virtual_shadow_pool_fifo_wrap_and_overflow():
+    """Verify HPUModelRunner virtual phys->shadow mapper keeps 100% hit rate across
+    high FIFO-rotated physical block IDs, safely falls back on concurrent overflow,
+    respects prefix caching, and recycles all slots cleanly on request drop."""
+    from vllm_gaudi.v1.worker.hpu_model_runner import HPUModelRunner
+
+    runner = object.__new__(HPUModelRunner)
+    runner.attn_block_size = 128
+    runner.use_prefix_caching = False
+    runner._qsa_shadow_blks = 0
+    runner._qsa_shadow_free = []
+    runner._qsa_phys_to_shadow = {}
+    runner._qsa_phys_refcnt = {}
+    runner._qsa_req_shadow_phys = {}
+    runner._qsa_shadow_lut = None
+    runner._init_qsa_shadow_pool(shadow_blks=512, num_kv_blocks=8361)
+
+    # 1. FIFO wrap-around: request assigned physical blocks 6000..6511 (> shadow_blks=512)
+    blks_hi = list(range(6000, 6512))
+    bt_cpu = torch.tensor([blks_hi], dtype=torch.int32)
+    # Mix real slots from block 6000 & 6511 plus padded _PAD_SLOT_ID (block 8361)
+    slots_cpu = [6000 * 128 + 5, 6511 * 128 + 127, 8361 * 128 + 0, -1]
+    sh_bt, sh_slots, sh_valid = runner._qsa_map_shadow_prefill(
+        ["req-wrap"], [blks_hi], [0], bt_cpu, slots_cpu
+    )
+    assert sh_valid is True
+    assert sh_bt.min().item() >= 0 and sh_bt.max().item() < 512
+    assert len(set(sh_bt[0].tolist())) == 512
+    assert sh_slots[0].item() == int(sh_bt[0, 0].item()) * 128 + 5
+    assert sh_slots[1].item() == int(sh_bt[0, 511].item()) * 128 + 127
+    # Padded / negative slots MUST land in trash slot (512 * 128)
+    assert sh_slots[2].item() == 512 * 128
+    assert sh_slots[3].item() == 512 * 128
+    assert len(runner._qsa_shadow_free) == 0
+
+    # Release req-wrap -> all 512 shadow blocks recycled!
+    runner._qsa_release_req_shadow("req-wrap")
+    assert len(runner._qsa_shadow_free) == 512
+    assert len(runner._qsa_phys_to_shadow) == 0
+
+    # 2. Concurrent overflow: reqA takes 400 blocks (valid), reqB wants 200 blocks (overflow -> fallback)
+    blks_a = list(range(7000, 7400))
+    bt_a = torch.tensor([blks_a], dtype=torch.int32)
+    _, _, valid_a = runner._qsa_map_shadow_prefill(["reqA"], [blks_a], [0], bt_a, [7000 * 128])
+    assert valid_a is True
+    blks_b = list(range(7500, 7700))
+    bt_b = torch.tensor([blks_b], dtype=torch.int32)
+    sh_bt_b, sh_slots_b, valid_b = runner._qsa_map_shadow_prefill(
+        ["reqB"], [blks_b], [0], bt_b, [7699 * 128 + 3]
+    )
+    assert valid_b is False
+    assert sh_bt_b.min().item() >= 0  # clamped safe for HPU
+    assert sh_slots_b[0].item() == 512 * 128  # unmapped block -> trash slot
+    # reqA remains 100% valid on its next chunk
+    _, _, valid_a2 = runner._qsa_map_shadow_prefill(["reqA"], [blks_a], [400 * 128], bt_a, [7399 * 128])
+    assert valid_a2 is True
+    runner._qsa_release_req_shadow("reqA")
+    runner._qsa_release_req_shadow("reqB")
+    assert len(runner._qsa_shadow_free) == 512
+
+    # 3. Prefix caching safety: unmapped cached prefix block (< context_len // 128) must NOT bind empty slot
+    runner.use_prefix_caching = True
+    blks_pc = [100, 101, 102]
+    bt_pc = torch.tensor([blks_pc], dtype=torch.int32)
+    _, _, valid_pc = runner._qsa_map_shadow_prefill(["reqPC"], [blks_pc], [256], bt_pc, [102 * 128])
+    assert valid_pc is False
+    assert 100 not in runner._qsa_phys_to_shadow and 101 not in runner._qsa_phys_to_shadow
+    assert 102 in runner._qsa_phys_to_shadow
+    runner._qsa_release_req_shadow("reqPC")
+    assert len(runner._qsa_shadow_free) == 512
 

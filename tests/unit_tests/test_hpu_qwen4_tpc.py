@@ -1288,6 +1288,95 @@ def test_qsa_prefill_topk_summed_exact_single_and_merge(n_grps: int):
 
 
 @requires_tpc
+def test_tpc_qsa_prefill_topk_summed_recency_first_and_sqz_stress():
+    """Verify Kernel #20 v2 SWAR exact 4-chunk recency-first parity (including vis < g_start
+    and heterogeneous multi-row causal bounds) plus alternating short-row SQZ drain safety."""
+    device = torch.device("hpu")
+    torch.manual_seed(202612)
+    bit16 = (1 << torch.arange(16, dtype=torch.int32, device=device)).view(1, 1, 1, 16)
+    dummy_ps = torch.empty((1, 1, 512), dtype=torch.float32, device=device)
+    dummy_pg = torch.empty((1, 1, 512), dtype=torch.int32, device=device)
+
+    def _run_chunk(sc, vis_t, g_start, ps, pg, has_prev):
+        b_, l_, ng_ = sc.shape
+        nv = ng_ // 128
+        nw = (nv + 15) // 16
+        if has_prev == 0:
+            rmax = sc.amax(dim=-1).clamp(min=0.0)
+            vm = sc.new_empty((1, 1, 8), dtype=torch.int32)
+            lo = torch.zeros((b_, l_), dtype=torch.int32, device=device)
+            hi = rmax.view(torch.int16).to(torch.int32).clamp(0, 0x7F80)
+        else:
+            gmax = sc.view(b_, l_, nv, 128).amax(dim=-1)
+            rmax = gmax.amax(dim=-1).clamp(min=0.0)
+            pmin_bf = ps.amin(dim=-1).clamp(min=-1.0).to(torch.bfloat16)
+            pmax_bf = ps.amax(dim=-1).clamp(min=0.0).to(torch.bfloat16)
+            hit = (gmax > pmin_bf.unsqueeze(-1)).to(torch.int32)
+            if nw * 16 > nv:
+                hit = F.pad(hit, (0, nw * 16 - nv), value=0)
+            vm = (hit.view(b_, l_, nw, 16) * bit16).sum(dim=-1, dtype=torch.int32)
+            if nw < 8:
+                vm = F.pad(vm, (0, 8 - nw), value=0)
+            lo = pmin_bf.view(torch.int16).to(torch.int32)
+            hi = torch.maximum(pmax_bf, rmax).view(torch.int16).to(torch.int32).clamp(0, 0x7F80)
+        rb = torch.stack([lo, hi], dim=-1).contiguous()
+        gs_t = torch.tensor([g_start], dtype=torch.int32, device=device)
+        return qtpc.qsa_prefill_topk_summed(sc, vis_t, gs_t, ps, pg, vm.contiguous(), rb, has_prev)
+
+    # 1. 4-chunk recency-first + sink-second order: C3 -> C0 -> C2 -> C1 (with vis < g_start(C3) rows!)
+    bsz, slen, cg = 1, 12, 2048
+    full = torch.relu(torch.randn((bsz, slen, 4 * cg), device=device) * 4.0).to(torch.bfloat16)
+    full[0, 1, :] = 0.0                                 # all-zero row with vis > 512
+    full[0, 2, :cg] = 0.0                               # all-zero in C0, vis < g_start(C3)
+    full[0, 3, :] = 1.0                                 # constant ties
+    full[0, 3, 3 * cg + 7] = 1.0 + 1.0 / 128.0          # single 1-ULP winner in C3
+    vis_list = [4 * cg, 4 * cg, 1500, 4 * cg, 900, 2050, 3 * cg + 17, 2 * cg + 512, 513, 512, 100, 3 * cg - 1]
+    vis_t = torch.tensor([vis_list], dtype=torch.int32, device=device)
+
+    ps, pg = dummy_ps, dummy_pg
+    for step, c_idx in enumerate((3, 0, 2, 1)):
+        chunk = full[:, :, c_idx * cg : (c_idx + 1) * cg].contiguous()
+        ps, pg = _run_chunk(chunk, vis_t, c_idx * cg, ps, pg, 0 if step == 0 else 1)
+    torch.hpu.synchronize()
+
+    full_c, ps_c, pg_c = full.float().cpu(), ps.float().cpu(), pg.int().cpu()
+    for l_idx, vis in enumerate(vis_list):
+        if vis <= 512:
+            assert pg_c[0, l_idx].tolist() == list(range(512))
+            continue
+        row_ref = full_c[0, l_idx, :vis].clamp(min=0.0)
+        gids = pg_c[0, l_idx].tolist()
+        scs = ps_c[0, l_idx].tolist()
+        assert len(set(gids)) == 512, f"row {l_idx}: duplicate gids"
+        assert min(gids) >= 0 and max(gids) < vis, f"row {l_idx}: gid out of causal range"
+        for gid, sc_val in zip(gids, scs):
+            assert sc_val == row_ref[gid].item()
+        assert sorted(scs, reverse=True) == sorted(torch.topk(row_ref, 512).values.tolist(), reverse=True)
+
+    # 2. Multi-row SQZ pipeline drain stress (L=128 > 24 cores, 1-vector 1-ULP merge + all-zero/constant)
+    L_st, G_st = 128, 4096
+    vis_st = torch.full((1, L_st), G_st, dtype=torch.int32, device=device)
+    gs0 = torch.tensor([0], dtype=torch.int32, device=device)
+    vm_all = torch.full((1, L_st, 8), 0xFFFF, dtype=torch.int32, device=device)
+    vm_1v = torch.zeros((1, L_st, 8), dtype=torch.int32, device=device)
+    vm_1v[:, :, 0] = 1
+    s_tie = torch.randint(0, 4, (1, L_st, G_st), dtype=torch.int32, device=device).to(torch.bfloat16)
+    s_1ulp = torch.ones((1, L_st, G_st), dtype=torch.bfloat16, device=device)
+    s_1ulp[:, :, 0] = torch.tensor(1.0 + 1.0 / 128.0, dtype=torch.bfloat16, device=device)
+    ps_one = torch.ones((1, L_st, 512), dtype=torch.float32, device=device)
+    pg_512 = torch.arange(512, dtype=torch.int32, device=device).view(1, 1, 512).expand(1, L_st, 512).contiguous()
+    rb_tie = torch.tensor([0, 0x4040], dtype=torch.int32, device=device).view(1, 1, 2).expand(1, L_st, 2).contiguous()
+    rb_1u = torch.tensor([0x3F80, 0x3F81], dtype=torch.int32, device=device).view(1, 1, 2).expand(1, L_st, 2).contiguous()
+    exp_sum = 511.0 + float(torch.tensor(1.0 + 1.0 / 128.0, dtype=torch.bfloat16))
+    for _ in range(10):
+        _ = qtpc.qsa_prefill_topk_summed(s_tie, vis_st, gs0, dummy_ps, dummy_pg, vm_all, rb_tie, 0)
+        os2, og2 = qtpc.qsa_prefill_topk_summed(s_1ulp, vis_st, gs0, ps_one, pg_512, vm_1v, rb_1u, 1)
+        torch.hpu.synchronize()
+        assert (os2[0].cpu().sum(dim=-1) - exp_sum).abs().max().item() < 1e-3
+        assert (og2[0].cpu() >= 0).all() and (og2[0].cpu() < G_st).all()
+
+
+@requires_tpc
 @pytest.mark.parametrize("routing", ["uniform", "extreme_skew", "single_expert"])
 def test_sort_pigeonhole_fp8_moe_exact_parity(routing: str, monkeypatch):
     """Verify zero-sync sort-based pigeonhole FP8 MoE matches FP32 reference with 0 overflow."""
@@ -1515,6 +1604,56 @@ def test_hpu_rejection_sampler_per_shape_cache_no_recompile_limit():
         hrs._compiled_random_topk_cache.update(prev_rand_cache)
         hrs._compiled_greedy_cache.clear()
         hrs._compiled_greedy_cache.update(prev_greedy_cache)
+
+
+@requires_tpc
+@pytest.mark.parametrize("t_q,u_cap", [(8, 2560), (16, 3072), (32, 4096), (16, 192)])
+def test_tpc_qsa_tile_union_pack_exact_parity(t_q: int, u_cap: int):
+    """Verify Kernel #22 (vllm_qsa_tile_union_pack) matches PyTorch _qsa_scatter_tile_union
+    bit-for-bit across non-overflowing, empty/padded, cross-64-lane runs, non-256 u_cap,
+    and overflow tiles."""
+    from vllm_gaudi.models.qwen4_moe import (
+        _qsa_scatter_tile_union,
+        _qsa_tile_sort_and_rank,
+        _qsa_tile_sort_packed,
+    )
+
+    device = torch.device("hpu")
+    torch.manual_seed(3031 + t_q + u_cap)
+    nt, k_blk, ratio = 48, 512, 4
+    # Cluster gids into [0, u_cap - 100) so tiles span 0..u_cap unique entries cleanly.
+    gids = torch.randint(0, max(64, u_cap - 64), (nt, t_q, k_blk), dtype=torch.int32, device=device)
+    vis = torch.full((nt, t_q), u_cap + 64, dtype=torch.int32, device=device)
+    pos = torch.full((nt, t_q), (u_cap + 64) * ratio + 2, dtype=torch.int32, device=device)
+    # Tile 0: completely padded (0 valid elements)
+    pos[0, :] = -1
+    # Tile 1: partial padding (half queries padded)
+    pos[1, t_q // 2 :] = -1
+    # Tile 2: all identical gids (huge run spanning 256x 64-lane chunks -> only 2 unique groups)
+    gids[2, :, :] = 7
+    # Tile 3: forced overflow (> u_cap unique groups) to verify no OOB crash
+    gids[3, :, :] = torch.randint(0, 65536, (t_q, k_blk), dtype=torch.int32, device=device)
+    vis[3, :] = 65536
+    pos[3, :] = 65536 * ratio + 1
+
+    sv, si, vs, us, nu_ref = _qsa_tile_sort_and_rank(gids, vis, pos, ratio)
+    ug_ref, um_ref = _qsa_scatter_tile_union(sv, si, vs, us, t_q, k_blk + 1, u_cap)
+
+    sp, nu_tpc = _qsa_tile_sort_packed(gids, vis, pos, ratio)
+    ug_tpc, um_tpc_u8 = qtpc.qsa_tile_union_pack(sp.contiguous(), t_q, u_cap)
+    um_tpc = um_tpc_u8.view(torch.bool)
+    torch.hpu.synchronize()
+
+    nu_ref_c, nu_tpc_c = nu_ref.cpu(), nu_tpc.cpu()
+    assert torch.equal(nu_ref_c, nu_tpc_c), "n_uniq mismatch"
+
+    ug_ref_c, ug_tpc_c = ug_ref.cpu(), ug_tpc.cpu()
+    um_ref_c, um_tpc_c = um_ref.cpu(), um_tpc.cpu()
+    non_ovf = (nu_ref_c <= u_cap).nonzero().view(-1).tolist()
+    assert 0 in non_ovf and 1 in non_ovf and 2 in non_ovf
+    for t_idx in non_ovf:
+        assert torch.equal(ug_tpc_c[t_idx], ug_ref_c[t_idx]), f"tile {t_idx} u_gids mismatch"
+        assert torch.equal(um_tpc_c[t_idx], um_ref_c[t_idx]), f"tile {t_idx} u_mask mismatch"
 
 
 def test_tpc_disable_env_graceful_fallback():

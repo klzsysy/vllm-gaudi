@@ -443,6 +443,7 @@ class HpuPlatform(Platform):
                 gaudi_envs.VLLM_HPU_MAX_PREFILLS_PER_STEP,
                 gaudi_envs.VLLM_HPU_PREFILL_SCHEDULE_INTERVAL,
                 gaudi_envs.VLLM_HPU_PREFILL_CHUNK_ALIGN,
+                gaudi_envs.VLLM_HPU_PREFILL_CHUNK_CAP,
             )
         )
         if needs_hybrid_split or has_hpu_prefill_policy:

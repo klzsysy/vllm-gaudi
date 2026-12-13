@@ -52,12 +52,12 @@ def detect_model_name(base_url: str) -> str:
 
 
 def make_prompt_of_approx_tokens(target_tokens: int, salt: str) -> str:
-    # ~16 tokens per sentence for Qwen4 tokenizer.
+    # ~17 tokens per sentence for Qwen4 tokenizer.
     unit = (
         "Distributed systems balance latency, throughput, memory bandwidth, "
         "and cache locality across compute nodes. "
     )
-    reps = max(1, (target_tokens - 32) // 16)
+    reps = max(1, (target_tokens - 34) // 17)
     return f"[{salt}] " + (unit * reps) + "Summarize in one sentence."
 
 
@@ -153,18 +153,18 @@ def main() -> int:
     parser.add_argument("--health-timeout", type=float, default=300.0)
     parser.add_argument(
         "--prompt-buckets",
-        default="128,256,384,512,768,1024,1536,2048,2944,4096,5888,8192",
-        help="Comma-separated approximate prompt token lengths to warm",
+        default="128,512,2048,4096,5120,6144,8192",
+        help="Comma-separated Qwen4 prompt bucket ceilings to warm",
     )
     parser.add_argument(
         "--decode-batches",
-        default="2,4,6,8",
+        default="2,4,6,8,12",
         help="Comma-separated concurrent decode batch sizes to warm beyond BS=1",
     )
     parser.add_argument(
         "--long-ctx-buckets",
-        default="24576,98304",
-        help="Comma-separated long-context lengths to warm QSA t_q=32 (<=64K) and t_q=16 (>64K) buckets",
+        default="8250,8600,24640,98304,139264",
+        help="Comma-separated long-context lengths to warm seq=128/512 Regime-1, small-tail bypass, QSA t_q=32 (<=64K), and t_q=16/8 (64K..256K) buckets",
     )
     parser.add_argument("--skip-vision", action="store_true")
     args = parser.parse_args()
@@ -195,11 +195,11 @@ def main() -> int:
     )
     print(f"[warmup] BS=1 non-greedy prompt+decode ({ntok} tok): {dt:.2f}s", flush=True)
 
-    # 2. Warm core prompt length buckets (256..8192) and long-context QSA tiers (t_q=32 & t_q=16).
+    # 2. Warm core prompt length buckets (512..8192) and long-context QSA tiers (t_q=32, small-tail, t_q=16).
     for bucket in [int(x) for x in args.prompt_buckets.split(",") if x.strip()]:
         if bucket <= 128:
             continue
-        approx_tokens = int(bucket * 0.78)
+        approx_tokens = max(129, int(bucket * 0.90))
         prompt = make_prompt_of_approx_tokens(approx_tokens, salt=f"warm-p{bucket}")
         dt, ntok = send_chat(args.base_url, model, prompt, max_tokens=16)
         print(f"[warmup] Prompt bucket {bucket:4d} (~{approx_tokens:4d} tok): {dt:.2f}s ({ntok} out)", flush=True)
