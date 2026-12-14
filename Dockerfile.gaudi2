@@ -110,6 +110,7 @@ PY
 # Default Gaudi2 runtime environment (all overridable at docker run / compose time).
 ENV PT_HPU_LAZY_MODE=0 \
     PT_HPU_ENABLE_SYNAPSE_INPUT_REUSE=0 \
+    PT_HPU_ACC_THREAD_VERSION=1 \
     VLLM_WORKER_MULTIPROC_METHOD=spawn \
     VLLM_QWEN4_TPC_BUILD_DIR=/workspace/vllm-gaudi/build/hpu \
     GC_KERNEL_PATH=/workspace/vllm-gaudi/build/hpu/libvllm_qwen4_tpc_bundle.so \

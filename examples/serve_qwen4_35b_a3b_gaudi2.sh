@@ -78,6 +78,8 @@ mkdir -p "${CACHE_BASE}/vllm" "${CACHE_BASE}/recipes"
 # Required Gaudi2 runtime & Qwen4 optimization environment variables.
 export PT_HPU_LAZY_MODE=0
 export PT_HPU_ENABLE_SYNAPSE_INPUT_REUSE=0
+# Use blocking condition_variable AccThreadPool instead of default v0 busy-spin loop (avoids 100% idle CPU core).
+export PT_HPU_ACC_THREAD_VERSION="${PT_HPU_ACC_THREAD_VERSION:-1}"
 export PT_HPU_RECIPE_CACHE_CONFIG="${PT_HPU_RECIPE_CACHE_CONFIG:-${CACHE_BASE}/recipes,false,${RECIPE_CACHE_MB},false}"
 export GC_KERNEL_PATH="${GC_KERNEL_PATH:-/usr/lib/habanalabs/libtpc_kernels.so}"
 # Use single-file delegating TPC-C bundle when built (keeps GC_KERNEL_PATH a single

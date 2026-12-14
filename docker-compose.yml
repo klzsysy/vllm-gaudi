@@ -69,6 +69,8 @@ services:
       - VLLM_SKIP_WARMUP=${VLLM_SKIP_WARMUP:-true}
       - RECIPE_CACHE_MB=${RECIPE_CACHE_MB:-4096}
       - OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
+      # Use blocking condition_variable AccThreadPool instead of default v0 busy-spin loop (avoids 100% idle CPU core).
+      - PT_HPU_ACC_THREAD_VERSION=${PT_HPU_ACC_THREAD_VERSION:-1}
       - CACHE_BASE=/cache/vllm-gaudi-qwen4
       - HF_HOME=/root/.cache/huggingface
       # Optional pass-through variables (read from shell env or local .env when set).
