@@ -303,7 +303,7 @@ def test_tpc_gdn_conv_silu_parity(B: int, S: int, st_len: int, has_bias: int):
 @requires_tpc
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("gate_is_sigmoid", [0, 1])
-@pytest.mark.parametrize("B,S", [(1, 1), (1, 3), (4, 3)])
+@pytest.mark.parametrize("B,S", [(1, 1), (1, 3), (4, 3), (2, 4), (2, 5)])
 def test_tpc_gdn_rec_norm_parity(state_dtype: torch.dtype, gate_is_sigmoid: int, B: int, S: int):
     torch.manual_seed(102)
     device = torch.device("hpu")
@@ -1654,6 +1654,85 @@ def test_tpc_qsa_tile_union_pack_exact_parity(t_q: int, u_cap: int):
     for t_idx in non_ovf:
         assert torch.equal(ug_tpc_c[t_idx], ug_ref_c[t_idx]), f"tile {t_idx} u_gids mismatch"
         assert torch.equal(um_tpc_c[t_idx], um_ref_c[t_idx]), f"tile {t_idx} u_mask mismatch"
+
+
+@requires_tpc
+@pytest.mark.parametrize("tokens", [1, 3, 6, 12, 36, 128])
+def test_tpc_moe_fp8_trans_dedup_parity(tokens: int):
+    """Verify Kernels #24-#27 (plan256 + w13_trans + w2_trans + sum_k) on transposed [E, K, N]
+    FP8 weights match exact FP32 reference across direct fast path (T*K <= 24) and deduped batches."""
+    torch.manual_seed(4041 + tokens)
+    device = torch.device("hpu")
+    e_cnt, hidden, inter, topk = 256, 2048, 512, 8
+
+    x_f32 = torch.randn((tokens, hidden), dtype=torch.float32) * 0.5
+    x_abs = x_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+    x_scale = x_abs / 224.0
+    x_fp8 = (x_f32 / x_scale).clamp(-224.0, 224.0).to(torch.float8_e4m3fn)
+
+    w13_f32 = torch.randn((e_cnt, 2 * inter, hidden), dtype=torch.float32) * 0.08
+    w13_scale = (w13_f32.abs().amax(dim=-1).clamp(min=1e-6) / 224.0)
+    w13_fp8 = (w13_f32 / w13_scale.unsqueeze(-1)).clamp(-224.0, 224.0).to(torch.float8_e4m3fn)
+    w13_fp8_t = w13_fp8.transpose(1, 2).contiguous()
+
+    w2_f32 = torch.randn((e_cnt, hidden, inter), dtype=torch.float32) * 0.08
+    w2_scale = (w2_f32.abs().amax(dim=-1).clamp(min=1e-6) / 224.0)
+    w2_fp8 = (w2_f32 / w2_scale.unsqueeze(-1)).clamp(-224.0, 224.0).to(torch.float8_e4m3fn)
+    w2_fp8_t = w2_fp8.transpose(1, 2).contiguous()
+
+    # Mix repeated hot experts (triggers M=2 dedup) and unique experts.
+    topk_ids = torch.randint(0, 32 if tokens >= 6 else e_cnt, (tokens, topk), dtype=torch.int32)
+    topk_weights = F.softmax(torch.randn((tokens, topk), dtype=torch.float32), dim=-1)
+
+    out_hpu = qtpc.moe_fp8_trans_dedup(
+        x_fp8.to(device),
+        x_scale.to(device),
+        w13_fp8_t.to(device),
+        w13_scale.to(device),
+        w2_fp8_t.to(device),
+        w2_scale.to(device),
+        topk_ids.to(device),
+        topk_weights.to(device),
+    )
+    torch.hpu.synchronize()
+    out_cpu = out_hpu.cpu().float()
+
+    # Exact FP32 reference using quantized FP8 weights.
+    x_q = x_fp8.float() * x_scale
+    ref = torch.zeros((tokens, hidden), dtype=torch.float32)
+    for t in range(tokens):
+        for k in range(topk):
+            eid = int(topk_ids[t, k].item())
+            w13_e = w13_fp8[eid].float() * w13_scale[eid].unsqueeze(-1)
+            w2_e = w2_fp8[eid].float() * w2_scale[eid].unsqueeze(-1)
+            gu = x_q[t] @ w13_e.t()
+            act = F.silu(gu[:inter]) * gu[inter:]
+            ref[t] += topk_weights[t, k] * (act @ w2_e.t())
+
+    assert torch.isfinite(out_cpu).all()
+    cos = F.cosine_similarity(out_cpu.flatten(), ref.flatten(), dim=0).item()
+    assert cos > 0.998, f"T={tokens} cosine too low: {cos:.6f}"
+
+
+@requires_tpc
+def test_tpc_moe_fp8_trans_dedup_all_zero_and_compiled():
+    """Verify all-zero activations stay strictly finite (no 0/0 NaN) and compiled HPU graph matches eager."""
+    device = torch.device("hpu")
+    tokens, e_cnt, hidden, inter, topk = 16, 256, 2048, 512, 8
+    x_fp8 = torch.zeros((tokens, hidden), dtype=torch.float8_e4m3fn, device=device)
+    x_scale = torch.ones((tokens, 1), dtype=torch.float32, device=device)
+    w13_fp8_t = torch.zeros((e_cnt, hidden, 2 * inter), dtype=torch.float8_e4m3fn, device=device)
+    w13_scale = torch.ones((e_cnt, 2 * inter), dtype=torch.float32, device=device)
+    w2_fp8_t = torch.zeros((e_cnt, inter, hidden), dtype=torch.float8_e4m3fn, device=device)
+    w2_scale = torch.ones((e_cnt, hidden), dtype=torch.float32, device=device)
+    topk_ids = torch.arange(tokens * topk, dtype=torch.int32, device=device).remainder(e_cnt).view(tokens, topk)
+    topk_weights = torch.full((tokens, topk), 1.0 / topk, dtype=torch.float32, device=device)
+
+    compiled_fn = torch.compile(qtpc.moe_fp8_trans_dedup, backend="hpu_backend", dynamic=False)
+    out = compiled_fn(x_fp8, x_scale, w13_fp8_t, w13_scale, w2_fp8_t, w2_scale, topk_ids, topk_weights)
+    torch.hpu.synchronize()
+    out_c = out.cpu().float()
+    assert torch.isfinite(out_c).all() and out_c.abs().max().item() == 0.0
 
 
 def test_tpc_disable_env_graceful_fallback():

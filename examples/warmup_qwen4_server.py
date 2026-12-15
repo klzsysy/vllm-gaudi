@@ -3,8 +3,9 @@
 """Compact pre-warmup helper for Qwen4-35B-A3B on Intel Gaudi2.
 
 Sends targeted real OpenAI chat-completion requests covering the core interactive
-prompt buckets (128..4096 tokens), decode batch sizes (BS=1, 2, 4), and vision
-path so Synapse compiles and persists recipes to PT_HPU_RECIPE_CACHE_CONFIG
+prompt buckets (128..8192 tokens), long-context tilemax/exact QSA tiers (including
+unaligned tail chunks), decode batch sizes (BS=1, 2, 4, 6, 8, 12 greedy + non-greedy),
+and vision path so Synapse compiles and persists recipes to PT_HPU_RECIPE_CACHE_CONFIG
 before real user traffic arrives.
 """
 
@@ -163,8 +164,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--long-ctx-buckets",
-        default="8250,8600,24640,98304,139264",
-        help="Comma-separated long-context lengths to warm seq=128/512 Regime-1, small-tail bypass, QSA t_q=32 (<=64K), and t_q=16/8 (64K..256K) buckets",
+        default="8250,8600,24640,32896,98304,139264",
+        help="Comma-separated long-context lengths to warm seq=128/512 Regime-1, small-tail bypass, and tilemax (128/768) or exact QSA buckets across 24K..139K",
     )
     parser.add_argument("--skip-vision", action="store_true")
     args = parser.parse_args()

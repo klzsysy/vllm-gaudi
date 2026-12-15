@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Intel Gaudi2 (Habana 1.24.2 + PyTorch 2.13.0) image for vllm-gaudi with
-# native Qwen4-35B-A3B VLM + MTP support and 23 precompiled Gaudi2 TPC-C kernels.
+# native Qwen4-35B-A3B VLM + MTP support and 27 precompiled Gaudi2 TPC-C kernels.
 #
 # Build example:
 #   docker build -f Dockerfile.gaudi2 -t docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 .
@@ -15,7 +15,7 @@ ARG BASE_IMAGE=intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.0
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="vllm-gaudi (Intel Gaudi2)" \
-      org.opencontainers.image.description="vLLM HPU plugin for Intel Gaudi2 (Habana 1.24.2 / PyTorch 2.13) with native Qwen4-35B-A3B support and 23 precompiled TPC-C kernels." \
+      org.opencontainers.image.description="vLLM HPU plugin for Intel Gaudi2 (Habana 1.24.2 / PyTorch 2.13) with native Qwen4-35B-A3B support and 27 precompiled TPC-C kernels." \
       org.opencontainers.image.source="https://github.com/klzsysy/vllm-gaudi" \
       org.opencontainers.image.licenses="Apache-2.0"
 
@@ -79,7 +79,7 @@ RUN set -euo pipefail \
     && test "${BASE_TORCH}" = "${CUR_TORCH}" \
     && rm -f /tmp/base_torch_version.txt
 
-# Precompile all 23 Intel Gaudi2 Qwen4 TPC-C kernels + single-file delegating bundle.
+# Precompile all 27 Intel Gaudi2 Qwen4 TPC-C kernels + single-file delegating bundle.
 RUN set -euo pipefail \
     && if [ "${BUILD_QWEN4_TPC}" = "1" ]; then \
          MAX_JOBS="${MAX_JOBS}" python3 /workspace/vllm-gaudi/tools/build_qwen4_tpc.py --force; \
@@ -114,6 +114,11 @@ ENV PT_HPU_LAZY_MODE=0 \
     VLLM_WORKER_MULTIPROC_METHOD=spawn \
     VLLM_QWEN4_TPC_BUILD_DIR=/workspace/vllm-gaudi/build/hpu \
     GC_KERNEL_PATH=/workspace/vllm-gaudi/build/hpu/libvllm_qwen4_tpc_bundle.so \
+    VLLM_QWEN4_MOE_TRANSPOSED=1 \
+    VLLM_QWEN4_QSA_PREFILL_MODE=tilemax \
+    VLLM_QWEN4_QSA_TILEMAX_QTILE=128 \
+    VLLM_QWEN4_QSA_TILEMAX_MSEL=768 \
+    VLLM_QWEN4_SUFFIX_DRAFT=0 \
     HABANA_VISIBLE_DEVICES=all \
     CACHE_BASE=/cache/vllm-gaudi-qwen4 \
     HF_HOME=/root/.cache/huggingface \

@@ -93,3 +93,14 @@ struct VllmQsaTileUnionPackParams {
 struct VllmQsaMaskUnpackParams {
     int32_t t_q;
 };
+
+struct VllmMoePlan256Params {
+    int32_t num_experts;
+    int32_t n_halves;
+    int32_t n_chunks;
+};
+
+struct VllmMoeFp8W13TransParams {
+    int32_t topk;
+    float fp8_max;
+};

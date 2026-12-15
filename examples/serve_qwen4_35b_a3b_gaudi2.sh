@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
 # Portable single-card Intel Gaudi2 launcher for Qwen/Qwen4-35B-A3B
-# (23 Gaudi2 TPC-C Kernels including fused 3-query QSA decode indexer,
-#  4-way VPU-pipelined FP8 decode MoE, 24-core vocab Top-K sampler,
-#  SWAR summed QSA prefill Top-512 w/ exact tail buckets & recency-first scan,
-#  and 2-stage SIMD QSA tile-union dedup + 256B bit-plane mask unpack +
-#  Zero-Copy Concurrent Decode MoE up to T=128 +
+# (27 Gaudi2 TPC-C Kernels including 2 TB/s transposed [E,K,N] outer-product SW_L0CS
+#  deduplicated FP8 decode MoE (plan256/w13_trans/w2_trans/sum_k),
+#  0-LUT 76 KiB VLM pre-shuffled native-BF16 GDN recurrence+RMSNorm,
+#  fused 3-query QSA decode indexer, 24-core vocab Top-K sampler,
+#  calibrated tilemax (q_tile=128, m_sel=768) & lossless exact QSA long-context prefill,
 #  Zero-Sync Sort-Pigeonhole 3D FP8 Prefill MoE up to T=16384 +
 #  Incremental Paged FP8 KV Shadow (<=512K, ~5 GiB, lossless BF16 persistent KV >= 1M) +
-#  Adaptive T_q=32/16/8 Macro-M Tile-Union Sparse GQA up to 1M +
 #  Dual-Precision Scalar-FP8 Prefill Projections + Decode-Priority Concurrent Chunked Prefill +
-#  16H-Deduped tc=128 Rec2x2 FP32-State GDN + rms_norm_fast + Row-Major Conv1d+SiLU +
-#  Fast MTP Prefill + Fused Single-Graph K=2 MTP Draft + Fixed-Capacity Async Spec Decode Prep +
+#  Fast MTP Prefill + Fused Single-Graph K=2/K=3 MTP Draft + Fixed-Capacity Async Spec Decode Prep +
 #  Per-Shape Compiled Non-Greedy Top-K Rejection Sampler + On-Device HBM FP8 PLE + Native 1M Context).
 #
 # Convert checkpoint once before serving with Selective FP8 + HBM FP8 PLE (native 1M context):
@@ -97,6 +95,11 @@ if [[ "${VLLM_QWEN4_DISABLE_TPC:-0}" != "1" ]]; then
 fi
 export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-${CACHE_BASE}/vllm}"
 export VLLM_QWEN4_PLE_MODE="${VLLM_QWEN4_PLE_MODE:-auto}"
+export VLLM_QWEN4_MOE_TRANSPOSED="${VLLM_QWEN4_MOE_TRANSPOSED:-1}"
+export VLLM_QWEN4_QSA_PREFILL_MODE="${VLLM_QWEN4_QSA_PREFILL_MODE:-tilemax}"
+export VLLM_QWEN4_QSA_TILEMAX_QTILE="${VLLM_QWEN4_QSA_TILEMAX_QTILE:-128}"
+export VLLM_QWEN4_QSA_TILEMAX_MSEL="${VLLM_QWEN4_QSA_TILEMAX_MSEL:-768}"
+export VLLM_QWEN4_SUFFIX_DRAFT="${VLLM_QWEN4_SUFFIX_DRAFT:-0}"
 export VLLM_GRAPH_RESERVED_MEM
 export VLLM_GDN_COMPUTE_FP32="${VLLM_GDN_COMPUTE_FP32:-1}"
 export VLLM_HPU_FSDPA_Q_TILE_ENABLE="${VLLM_HPU_FSDPA_Q_TILE_ENABLE:-1}"

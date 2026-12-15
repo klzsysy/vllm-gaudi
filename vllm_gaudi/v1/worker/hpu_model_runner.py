@@ -104,6 +104,11 @@ from vllm_gaudi.v1._vendored.spec_decode.eagle import EagleProposer
 from vllm_gaudi.v1._vendored.spec_decode.metadata import SpecDecodeMetadata
 from vllm_gaudi.v1._vendored.spec_decode.ngram_proposer import NgramProposer
 from vllm_gaudi.v1.spec_decode.methods import uses_eagle_proposer
+from vllm_gaudi.v1.spec_decode.suffix_drafter import (
+    SuffixDraftCache,
+    apply_async_suffix_override,
+    apply_sync_suffix_override,
+)
 from vllm_gaudi.v1._vendored.sample.sampler import Sampler
 from vllm_gaudi.v1._vendored.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from torch.nn.utils.rnn import pad_sequence
@@ -1904,6 +1909,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         ), "Async scheduling supports speculative decoding only with an EAGLE-style drafter (K=1, or K>=1 on Qwen4)."
         assert not (self.use_async_spec_decode and self.use_contiguous_pa), \
             "Async scheduling with speculative decoding requires VLLM_CONTIGUOUS_PA=false."
+        self._suffix_draft_cache: Optional[SuffixDraftCache] = (
+            SuffixDraftCache()
+            if (
+                self.is_qwen4
+                and self.speculative_config is not None
+                and uses_eagle_proposer(self.speculative_config)
+                and gaudi_envs.VLLM_QWEN4_SUFFIX_DRAFT
+            )
+            else None
+        )
+        self._suffix_step_counter: int = 0
+        self._last_suffix_async_copy: Optional[
+            tuple[int, torch.Tensor, torch.hpu.Event, list[tuple[str, int]]]
+        ] = None
         self.mem_margin = None
         self.use_merged_prefill = get_config().merged_prefill
 
@@ -2708,8 +2727,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return torch.cat([rows, padding], dim=1)
 
     def _async_spec_accepted_recorder(
-            self, req_id_to_index: dict[str, int]) -> Callable[[list[list[int]], Optional[list[int]]], None]:
-        """Callback for a step's async output: records its valid-token counts in _mamba_num_accepted.
+            self,
+            req_id_to_index: dict[str, int],
+            suffix_step_id: int = 0) -> Callable[[list[list[int]], Optional[list[int]]], None]:
+        """Callback for a step's async output: records its valid-token counts in _mamba_num_accepted
+        and updates the zero-sync suffix draft cache when enabled.
 
         The worker's output thread runs it once the output copy is done, which
         is before the scheduler sees that output and so before a later step
@@ -2718,16 +2740,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         and with it the overlap of async scheduling.
         """
         accepted = self._mamba_num_accepted
+        record_mamba = self._mamba_spec_decode
+        suffix_cache = self._suffix_draft_cache
         requests = self.requests
         # _update_states drops finished and preempted requests from the mapping in place, on the main thread,
         # while the output thread can be running the callback: it iterates its own copy of the rows.
         rows = list(req_id_to_index.items())
 
         def record(valid_rows: list[list[int]], resume: Optional[list[int]] = None) -> None:
-            for req_id, row in rows:
-                if row < len(valid_rows) and req_id in requests:
-                    # With prefix caching, the count the state resumes with.
-                    accepted[req_id] = max(resume[row] if resume is not None else len(valid_rows[row]), 1)
+            if record_mamba:
+                for req_id, row in rows:
+                    if row < len(valid_rows) and req_id in requests:
+                        # With prefix caching, the count the state resumes with.
+                        accepted[req_id] = max(resume[row] if resume is not None else len(valid_rows[row]), 1)
+            if suffix_cache is not None and suffix_step_id > 0:
+                suffix_cache.confirm_step(suffix_step_id, rows, valid_rows)
 
         return record
 
@@ -2742,6 +2769,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._draft_token_ids = None
         self._draft_token_req_ids = None
         self._async_spec_draft_token_ids = None
+        self._last_suffix_async_copy = None
+        if self._suffix_draft_cache is not None:
+            self._suffix_draft_cache.clear()
+            self._suffix_step_counter = 0
 
     def _scatter_async_spec_input_ids(self, token_ids: torch.Tensor, req_ids: list[str], num_tokens: int,
                                       num_tokens_per_req: list[int]) -> None:
@@ -3010,6 +3041,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self._preempted_generators.pop(req_id, None)
             elif req_state is not None and req_state.generator is not None:
                 self._preempted_generators[req_id] = req_state.generator
+        if self._suffix_draft_cache is not None and dropped_req_ids:
+            self._suffix_draft_cache.drop_requests(dropped_req_ids)
         # A dropped request may come back in this same step; its previous-step row must not be scattered into it.
         if self.input_batch.prev_req_id_to_index is not None:
             for req_id in dropped_req_ids:
@@ -3126,6 +3159,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 output_token_ids=list(new_req_data.prefill_token_ids[new_req_data.prompt_len:]),
                 lora_request=new_req_data.lora_request,
             )
+            if self._suffix_draft_cache is not None and not self.warmup_mode:
+                init_toks = new_req_data.prefill_token_ids or new_req_data.prompt_token_ids
+                if init_toks:
+                    self._suffix_draft_cache.add_request(req_id, init_toks)
 
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
             if self.uses_mrope:
@@ -7147,6 +7184,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         ################## Spec Decode ##################
         # Now, we will call drafter to propose draft token ids
+        if self._suffix_draft_cache is not None and not self.use_async_scheduling and not warmup_mode:
+            self._suffix_step_counter += 1
+            sync_rows = [(req_id, i) for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs])]
+            self._suffix_draft_cache.confirm_step(
+                self._suffix_step_counter, sync_rows, postprocessed_sampled_token_ids
+            )
         if self.speculative_config:
             self._record_draft_token_ids(
                 self.propose_draft_token_ids(scheduler_output, postprocessed_sampled_token_ids, sampling_metadata,
@@ -7188,13 +7231,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 ),
                 num_drafted_tokens_per_req=num_drafts_per_req,
                 num_verified_tokens_per_req=num_drafts_per_req)
+            suffix_step_id = 0
+            if self.use_async_spec_decode and self._suffix_draft_cache is not None and not warmup_mode:
+                self._suffix_step_counter += 1
+                suffix_step_id = self._suffix_step_counter
             async_output = AsyncHPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
                 sampled_token_ids=sampled_token_ids,
                 invalid_req_indices=self.invalid_req_indices,
                 async_output_copy_stream=self.async_output_copy_stream,
-                on_output=self._async_spec_accepted_recorder(self.input_batch.prev_req_id_to_index or {})
-                if self.use_async_spec_decode and self._mamba_spec_decode else None,
+                on_output=self._async_spec_accepted_recorder(
+                    self.input_batch.prev_req_id_to_index or {},
+                    suffix_step_id=suffix_step_id,
+                )
+                if self.use_async_spec_decode and (self._mamba_spec_decode or suffix_step_id > 0) else None,
                 resume_valid=self._async_spec_prev_resume_valid
                 if self.use_async_spec_decode and self._mamba_spec_decode and self.use_prefix_caching else None,
             )
@@ -7208,6 +7258,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             assert self.input_batch.prev_req_id_to_index is not None
             self._last_async_copy = (async_output._sampled_token_ids_cpu, async_output._async_copy_ready_event,
                                      self.input_batch.prev_req_id_to_index)
+            if suffix_step_id > 0:
+                self._last_suffix_async_copy = (
+                    suffix_step_id,
+                    async_output._sampled_token_ids_cpu,
+                    async_output._async_copy_ready_event,
+                    list(self.input_batch.prev_req_id_to_index.items()),
+                )
             return async_output
         assert_output_rows(all_req_ids, len(postprocessed_sampled_token_ids), self.input_batch.req_ids)
         model_runner_output = ModelRunnerOutput(
@@ -10137,6 +10194,46 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                last_token_indices, common_attn_metadata, decode_block_table, self)
 
         draft_token_ids = draft_token_ids[:num_decodes]
+        if (
+            self._suffix_draft_cache is not None
+            and not self.warmup_mode
+            and num_decodes > 0
+            and isinstance(draft_token_ids, torch.Tensor)
+        ):
+            num_spec = self.speculative_config.num_speculative_tokens
+            decode_req_ids = self.input_batch.req_ids[:num_decodes]
+            if not self.use_async_spec_decode:
+                any_hit, cand_rows, hit_mask = self._suffix_draft_cache.match_exact_sync(
+                    decode_req_ids, num_spec
+                )
+                if any_hit:
+                    draft_token_ids = apply_sync_suffix_override(draft_token_ids, cand_rows, hit_mask)
+            else:
+                if (
+                    self._suffix_draft_cache.last_confirmed_step_id < self._suffix_step_counter
+                    and self._last_suffix_async_copy is not None
+                ):
+                    prev_sid, prev_cpu, prev_ev, prev_rows = self._last_suffix_async_copy
+                    if prev_ev.query():
+                        prev_valid = [
+                            [tok for tok in row if tok != PLACEHOLDER_TOKEN_ID]
+                            for row in prev_cpu.tolist()
+                        ]
+                        self._suffix_draft_cache.confirm_step(prev_sid, prev_rows, prev_valid)
+                        self._last_suffix_async_copy = None
+                if self._suffix_draft_cache.last_confirmed_step_id == self._suffix_step_counter:
+                    any_hit, cand_verify, cand_next, hit_mask = self._suffix_draft_cache.match_async_window(
+                        decode_req_ids, num_spec
+                    )
+                    if any_hit:
+                        draft_token_ids = apply_async_suffix_override(
+                            draft_token_ids,
+                            decode_sampled_token_ids_tensor,
+                            cand_verify,
+                            cand_next,
+                            hit_mask,
+                            PLACEHOLDER_TOKEN_ID,
+                        )
         return draft_token_ids
 
     def _prefill_draft_last_tokens(self, req_ids: list[str], query_lens: list[int],

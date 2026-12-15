@@ -31,6 +31,10 @@ if TYPE_CHECKING:
     VLLM_HPU_MAX_PREFILLS_PER_STEP: str = ""
     VLLM_HPU_PREFILL_SCHEDULE_INTERVAL: str = ""
     VLLM_HPU_PREFILL_CHUNK_ALIGN: str = ""
+    VLLM_QWEN4_QSA_PREFILL_MODE: str = "tilemax"
+    VLLM_QWEN4_QSA_TILEMAX_QTILE: int = 128
+    VLLM_QWEN4_QSA_TILEMAX_MSEL: int = 768
+    VLLM_QWEN4_MOE_TRANSPOSED: bool = True
 
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
@@ -179,6 +183,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # truncating to 8064 or creating extra tail chunks.
     "VLLM_HPU_PREFILL_CHUNK_CAP":
     lambda: os.environ.get("VLLM_HPU_PREFILL_CHUNK_CAP", ""),
+
+    # Qwen4 QSA long-context (>16K) prefill selection mode:
+    # - "tilemax" (default, calibrated on Gaudi2 64K-256K: 1.44-1.64x faster, 9/9 3-NIAH,
+    #   40% lower KL than Q_TILE=256/M_sel=640) pools indexer scores per query tile and attends
+    #   to shared top-M_sel blocks with exact causal + local-tail masking on FP8 FusedSDPA.
+    # - "exact" runs strict per-token Top-512 + Tile-Union (lossless bit-exact reference).
+    "VLLM_QWEN4_QSA_PREFILL_MODE":
+    lambda: os.environ.get("VLLM_QWEN4_QSA_PREFILL_MODE", "tilemax").strip().lower(),
+    "VLLM_QWEN4_QSA_TILEMAX_QTILE":
+    lambda: int(os.environ.get("VLLM_QWEN4_QSA_TILEMAX_QTILE", "128")),
+    "VLLM_QWEN4_QSA_TILEMAX_MSEL":
+    lambda: int(os.environ.get("VLLM_QWEN4_QSA_TILEMAX_MSEL", "768")),
+
+    # Transpose Qwen4 FP8 routed MoE weights in-place to [E, K, N] at load (0 extra HBM)
+    # for 24-TPC outer-product SW_L0CS deduplicated decode kernels and trans_B=False prefill.
+    "VLLM_QWEN4_MOE_TRANSPOSED":
+    lambda: os.environ.get("VLLM_QWEN4_MOE_TRANSPOSED", "1").strip().lower() not in ("0", "false"),
+
+    # Opt-in zero-sync 16-gram exact suffix draft override layered over Qwen4 built-in 1L MTP.
+    # Default disabled ("0") per Gaudi2 silicon A/B gating: built-in 1L MTP already achieves ~99.5%
+    # acceptance on verbatim copy-edit while eager HPU suffix overrides add per-step dispatch overhead.
+    "VLLM_QWEN4_SUFFIX_DRAFT":
+    lambda: os.environ.get("VLLM_QWEN4_SUFFIX_DRAFT", "0").strip().lower() in ("1", "true"),
 }
 
 # end-env-vars-definition

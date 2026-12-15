@@ -1995,3 +1995,198 @@ def test_qsa_virtual_shadow_pool_fifo_wrap_and_overflow():
     runner._qsa_release_req_shadow("reqPC")
     assert len(runner._qsa_shadow_free) == 512
 
+
+def test_suffix_draft_cache_sync_and_async():
+    """Verify S0.4 SuffixDraftCache exact 4..16-gram matching, recency tie-break, compaction,
+    idempotent confirm_step, and zero-sync async verification window (CPU & HPU)."""
+    from vllm_gaudi.v1.spec_decode.suffix_drafter import (
+        SuffixDraftCache,
+        apply_async_suffix_override,
+        apply_sync_suffix_override,
+    )
+
+    cache = SuffixDraftCache(min_ngram=4, max_ngram=16, max_history=64, max_postings=4)
+    # Earlier match has 4-gram [10,11,12,13] -> [100,101]; later match has longer 6-gram
+    # [8,9,10,11,12,13] -> [200,201,202,203,204]. Longest match must win!
+    prompt = [
+        1, 2, 10, 11, 12, 13, 100, 101, 102, 103, 104,
+        7, 8, 9, 10, 11, 12, 13, 200, 201, 202, 203, 204,
+        50, 51, 8, 9, 10, 11, 12, 13,
+    ]
+    cache.add_request("req1", prompt)
+    cache.add_request("req2", [300, 301, 302, 303, 304, 305])
+
+    hit, cands, mask = cache.match_exact_sync(["req1", "req2"], num_spec=2)
+    assert hit is True
+    assert mask == [True, False]
+    assert cands[0] == [200, 201]
+
+    # Async window verification: req1 emits [200, 201, -1] (n_valid=2) -> drafts [202, 203].
+    hit_a, cv, cn, hm = cache.match_async_window(["req1", "req2"], num_spec=2)
+    assert hit_a is True and hm == [True, False]
+    dev = torch.device("hpu") if (hasattr(torch, "hpu") and torch.hpu.is_available()) else torch.device("cpu")
+    mtp = torch.tensor([[700, 701], [800, 801]], dtype=torch.int64, device=dev)
+    samp_ok = torch.tensor([[200, 201, -1], [306, -1, -1]], dtype=torch.int32, device=dev)
+    out_ok = apply_async_suffix_override(mtp, samp_ok, cv, cn, hm, -1).cpu().tolist()
+    assert out_ok == [[202, 203], [800, 801]]
+
+    # Sync override helper check
+    out_sync = apply_sync_suffix_override(mtp, cands, mask).cpu().tolist()
+    assert out_sync == [[200, 201], [800, 801]]
+
+    # Divergence must fall back to MTP drafts.
+    samp_div = torch.tensor([[200, 999, -1], [306, -1, -1]], dtype=torch.int32, device=dev)
+    out_div = apply_async_suffix_override(mtp, samp_div, cv, cn, hm, -1).cpu().tolist()
+    assert out_div == [[700, 701], [800, 801]]
+
+    # Short continuation boundary (len=4 for K=2: n_valid=2 ok, n_valid=3 must fall back).
+    cache.add_request("req3", [10, 11, 12, 13, 10, 11, 12, 13])
+    hit3, cv3, cn3, hm3 = cache.match_async_window(["req3"], num_spec=2)
+    mtp1 = torch.tensor([[700, 701]], dtype=torch.int64, device=dev)
+    assert apply_async_suffix_override(
+        mtp1, torch.tensor([[10, 11, -1]], dtype=torch.int32, device=dev), cv3, cn3, hm3, -1
+    ).cpu().tolist() == [[12, 13]]
+    assert apply_async_suffix_override(
+        mtp1, torch.tensor([[10, 11, 12]], dtype=torch.int32, device=dev), cv3, cn3, hm3, -1
+    ).cpu().tolist() == [[700, 701]]
+
+    # Idempotent confirm_step + compaction + cleanup.
+    assert cache.confirm_step(1, [("req1", 0)], [[200, 201]]) is True
+    assert cache.confirm_step(1, [("req1", 0)], [[200, 201]]) is False
+    assert cache.last_confirmed_step_id == 1
+    assert cache.confirm_step(2, [("req1", 0)], [list(range(1000, 1090))]) is True
+    cache.drop_requests(["req1", "req2", "req3"])
+    hit_empty, _, mask_empty = cache.match_exact_sync(["req1"], num_spec=2)
+    assert hit_empty is False and mask_empty == [False]
+
+
+@pytest.mark.skipif(not (hasattr(torch, "hpu") and torch.hpu.is_available()), reason="HPU required")
+@pytest.mark.parametrize("q_tile,m_sel,p0_off,B", [(128, 128, 0, 1), (128, 128, 2, 1), (128, 128, 1, 2)])
+def test_qsa_prefill_tilemax_attention_parity(monkeypatch, q_tile: int, m_sel: int, p0_off: int, B: int):
+    """Verify S0.3 tilemax sparse GQA prefill matches exact causal dense attention over the
+    selected tile-shared blocks (including unaligned p0 % 4 != 0, B=2, and exact env toggle)."""
+    import types
+    from habana_frameworks.torch.hpex.kernels import FusedSDPA
+    from vllm_gaudi.models.qwen4_moe import (
+        HpuQwen4MoeQSAAttention,
+        _qsa_prefill_tilemax_config,
+    )
+
+    monkeypatch.setenv("VLLM_QWEN4_QSA_PREFILL_MODE", "exact")
+    assert _qsa_prefill_tilemax_config()[0] == "exact"
+    monkeypatch.setenv("VLLM_QWEN4_QSA_PREFILL_MODE", "tilemax")
+    monkeypatch.setenv("VLLM_QWEN4_QSA_TILEMAX_QTILE", str(q_tile))
+    monkeypatch.setenv("VLLM_QWEN4_QSA_TILEMAX_MSEL", str(m_sel))
+    assert _qsa_prefill_tilemax_config() == ("tilemax", q_tile, m_sel)
+
+    torch.manual_seed(5051 + p0_off + B)
+    device = torch.device("hpu")
+    n_heads, kv_heads, dim, ratio, block_size = 16, 2, 256, 4, 128
+    L = 256
+    p0 = 1024 + p0_off
+    n_tok = p0 + L + 16
+    n_blks = (n_tok + block_size - 1) // block_size + 2
+    n_tiles = L // q_tile
+
+    attn = object.__new__(HpuQwen4MoeQSAAttention)
+    attn.num_heads = n_heads
+    attn.num_kv_heads = kv_heads
+    attn.head_dim = dim
+    attn.scaling = dim ** -0.5
+    attn.indexer = types.SimpleNamespace(compress_ratio=ratio)
+    attn._allow_tile_compile = False
+    attn._fsdpa = FusedSDPA
+
+    kc = (torch.randn((n_blks * block_size, kv_heads, dim), dtype=torch.bfloat16, device=device) * 0.3)
+    vc = (torch.randn((n_blks * block_size, kv_heads, dim), dtype=torch.bfloat16, device=device) * 0.3)
+    q = (torch.randn((B, L, n_heads, dim), dtype=torch.bfloat16, device=device) * 0.3)
+    bt = torch.arange(n_blks, dtype=torch.int32, device=device).unsqueeze(0).expand(B, -1).contiguous()
+    pos = torch.arange(p0, p0 + L, dtype=torch.int32, device=device).unsqueeze(0).expand(B, -1).contiguous()
+
+    # Build unique valid group IDs per tile, including the last tile's local causal groups
+    # (spanning p0_off % 4 != 0 boundaries cleanly).
+    base_g = torch.arange(m_sel, dtype=torch.int32, device=device).view(1, 1, m_sel)
+    tile_gids = (base_g * 2).expand(B, n_tiles, m_sel).clone()
+    # Replace the last 4 group slots with groups straddling p0 (some tokens > p0, some <= p0).
+    p0_grp = p0 // ratio
+    tile_gids[:, :, -4:] = torch.arange(p0_grp - 1, p0_grp + 3, dtype=torch.int32, device=device)
+
+    out_tm = attn._sparse_gqa_prefill_tilemax(q, tile_gids, pos, kc, vc, bt, block_size)
+    torch.hpu.synchronize()
+    out_tm_c = out_tm.cpu().float()
+
+    # Exact CPU reference over the exact same selected tile_gids with strict causal mask k_pos <= q_pos.
+    kc_flat = kc.cpu().float()
+    vc_flat = vc.cpu().float()
+    q_c = q.cpu().float()
+    pos_c = pos.cpu()
+    tg_c = tile_gids.cpu()
+    ref = torch.zeros_like(out_tm_c)
+    gqa = n_heads // kv_heads
+    for bi in range(B):
+        for ti in range(n_tiles):
+            qs, qe = ti * q_tile, (ti + 1) * q_tile
+            kv_toks = []
+            for g in tg_c[bi, ti].tolist():
+                kv_toks.extend([g * ratio + r for r in range(ratio)])
+            idx_t = torch.tensor(kv_toks, dtype=torch.long)
+            k_sel = kc_flat[idx_t].repeat_interleave(gqa, dim=1)
+            v_sel = vc_flat[idx_t].repeat_interleave(gqa, dim=1)
+            q_blk = q_c[bi, qs:qe]
+            scores = torch.einsum("qhd,mhd->hqm", q_blk, k_sel) * attn.scaling
+            q_pos_blk = pos_c[bi, qs:qe].view(1, q_tile, 1)
+            k_pos_blk = idx_t.view(1, 1, -1)
+            scores = scores.masked_fill(k_pos_blk > q_pos_blk, float("-inf"))
+            probs = torch.softmax(scores, dim=-1)
+            ref[bi, qs:qe] = torch.einsum("hqm,mhd->qhd", probs, v_sel)
+
+    assert torch.isfinite(out_tm_c).all()
+    cos = F.cosine_similarity(out_tm_c.flatten(), ref.flatten(), dim=0).item()
+    assert cos > 0.999, f"tilemax attention cosine too low: {cos:.6f}"
+
+
+@pytest.mark.skipif(not (hasattr(torch, "hpu") and torch.hpu.is_available()), reason="HPU required")
+def test_hpu_gaudi2_fp8_experts_transposed_parity(monkeypatch):
+    """Verify S0.1 HpuGaudi2FP8Experts with VLLM_QWEN4_MOE_TRANSPOSED=1 matches legacy
+    non-transposed layout across decode (T=1, 12, 36) and prefill (T=256)."""
+    from vllm_gaudi.models.qwen4_moe import HpuGaudi2FP8Experts
+
+    torch.manual_seed(6061)
+    device = torch.device("hpu")
+    e_cnt, hidden, inter, topk = 256, 2048, 512, 8
+
+    w13 = (torch.randn((e_cnt, 2 * inter, hidden), dtype=torch.float32) * 0.08).clamp(-224.0, 224.0).to(torch.float8_e4m3fn)
+    w13_s = torch.rand((e_cnt, 2 * inter), dtype=torch.float32) * 0.01 + 1e-4
+    w2 = (torch.randn((e_cnt, hidden, inter), dtype=torch.float32) * 0.08).clamp(-224.0, 224.0).to(torch.float8_e4m3fn)
+    w2_s = torch.rand((e_cnt, hidden), dtype=torch.float32) * 0.01 + 1e-4
+
+    def _make_experts(transposed: bool):
+        monkeypatch.setenv("VLLM_QWEN4_MOE_TRANSPOSED", "1" if transposed else "0")
+        m = HpuGaudi2FP8Experts(e_cnt, hidden, inter)
+        m.gate_up_proj.data.copy_(w13)
+        m.gate_up_proj_scale_inv.data.copy_(w13_s)
+        m.down_proj.data.copy_(w2)
+        m.down_proj_scale_inv.data.copy_(w2_s)
+        m.to(device)
+        m.prepare_fp8_moe_op()
+        return m
+
+    from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
+
+    m_new = _make_experts(True)
+    m_old = _make_experts(False)
+    assert m_new.weights_transposed is qtpc.available
+    assert m_old.weights_transposed is False
+
+    for T in (1, 12, 36, 256):
+        x = (torch.randn((T, hidden), dtype=torch.bfloat16, device=device) * 0.4)
+        ids = torch.randint(0, 32 if T >= 12 else e_cnt, (T, topk), dtype=torch.int64, device=device)
+        wts = F.softmax(torch.randn((T, topk), dtype=torch.float32, device=device), dim=-1)
+        y_new = m_new(x, ids, wts)
+        y_old = m_old(x, ids, wts)
+        torch.hpu.synchronize()
+        cos = F.cosine_similarity(y_new.cpu().float().flatten(), y_old.cpu().float().flatten(), dim=0).item()
+        assert torch.isfinite(y_new.cpu().float()).all()
+        assert cos > 0.998, f"HpuGaudi2FP8Experts T={T} transposed parity cosine={cos:.6f}"
+
+

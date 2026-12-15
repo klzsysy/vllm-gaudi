@@ -57,19 +57,28 @@ elif hasattr(torch, "hpu") and os.environ.get("VLLM_QWEN4_DISABLE_TPC", "0") != 
 def pack_gdn_state_vk(state_vk: torch.Tensor) -> torch.Tensor:
     """Pack ``[N, vh, V=128, K=128]`` into 4x16 TPC layout (FP32: ``[N, vh*8, 32, 64]``, BF16: ``[N, vh*8, 16, 128]``).
 
+    BF16 uses Gaudi2's native even/odd pair layout ``[even 64, odd 64]`` matching single-cycle
+    ``v_convert_bf16_to_f32_all_b`` / ``v_convert_f32_to_bf16_all_b(..., SW_RHNE)``.
     Keeps every intermediate tensor strictly <=5D so Habana Synapse GC never rejects high-rank views.
     """
     n, vh, v_hd, k_hd = state_vk.shape
     assert v_hd == 128 and k_hd == 128, f"Expected (128, 128), got ({v_hd}, {k_hd})"
     permuted = state_vk.reshape(n * vh * 8, 16, 2, 4, 16).permute(0, 2, 4, 3, 1)
     if state_vk.dtype == torch.bfloat16:
-        return permuted.reshape(n, vh * 8, 16, 128).contiguous()
+        return (
+            permuted.reshape(n * vh * 8, 16, 2, 64)
+            .transpose(-2, -1)
+            .reshape(n, vh * 8, 16, 128)
+            .contiguous()
+        )
     return permuted.reshape(n, vh * 8, 32, 64).contiguous()
 
 
 def unpack_gdn_state_vk(packed: torch.Tensor, vh: int = 32) -> torch.Tensor:
     """Unpack 4x16 TPC layout (FP32 or BF16) back to ``[N, vh, 128, 128]`` (strictly <=5D intermediates)."""
     n = packed.shape[0]
+    if packed.dtype == torch.bfloat16:
+        packed = packed.reshape(n * vh * 8, 16, 64, 2).transpose(-2, -1)
     return (
         packed.reshape(n * vh * 8, 2, 16, 4, 16)
         .permute(0, 4, 1, 3, 2)
@@ -286,6 +295,47 @@ if available:
     def _fake_qsa_mask_unpack(u_masks_u32, t_q):
         nt, u_cap = u_masks_u32.shape[0], u_masks_u32.shape[1]
         return u_masks_u32.new_empty((nt, int(t_q), u_cap), dtype=torch.uint8)
+
+    @torch.library.register_fake("custom_op::vllm_qwen4_moe_plan256")
+    def _fake_moe_plan256(topk_ids, num_experts, n_halves, n_chunks):
+        tokens, topk = topk_ids.shape[0], topk_ids.shape[1]
+        total_tk = tokens * topk
+        max_u = min(256, max(8, total_tk))
+        max_m = min(128, max(16, tokens))
+        max_groups = min(total_tk, (total_tk // 2) + max_u)
+        max_q1 = max(8, (max_groups * int(n_halves) + 23) // 24 + 8)
+        q2a = (max_groups * ((int(n_chunks) + 7) // 8) + 23) // 24 + 16
+        q2b = (64 * int(n_chunks) + 23) // 24 + 8
+        max_q2 = max(16, q2a, q2b)
+        return (
+            topk_ids.new_empty((max_u + 1,), dtype=torch.int32),
+            topk_ids.new_empty((max_u, max_m), dtype=torch.int32),
+            topk_ids.new_empty((24, max_q1 + 1), dtype=torch.int32),
+            topk_ids.new_empty((24, max_q2 + 1), dtype=torch.int32),
+        )
+
+    @torch.library.register_fake("custom_op::vllm_qwen4_moe_fp8_w13_trans")
+    def _fake_moe_fp8_w13_trans(
+        x_fp8, x_scale, w13_fp8_t, w13_scale, u_exp, u_tok, w13_q, topk, fp8_max
+    ):
+        tokens = x_fp8.shape[0]
+        inter_dim = w13_fp8_t.shape[2] // 2
+        return (
+            x_fp8.new_empty((tokens, int(topk), inter_dim), dtype=torch.float8_e4m3fn),
+            x_fp8.new_empty((tokens, int(topk), inter_dim // 256), dtype=torch.float32),
+        )
+
+    @torch.library.register_fake("custom_op::vllm_qwen4_moe_fp8_w2_trans")
+    def _fake_moe_fp8_w2_trans(
+        act_fp8, act_scale, w2_fp8_t, w2_scale, topk_weights, u_exp, u_tok, w2_q
+    ):
+        return act_fp8.new_empty(
+            (act_fp8.shape[0], act_fp8.shape[1], w2_fp8_t.shape[2]), dtype=torch.bfloat16
+        )
+
+    @torch.library.register_fake("custom_op::vllm_qwen4_moe_sum_k")
+    def _fake_moe_sum_k(ys):
+        return ys.new_empty((ys.shape[0], ys.shape[2]), dtype=torch.bfloat16)
 
 
 def gdn_conv_silu(
@@ -631,3 +681,45 @@ def qsa_tile_union_pack(
     u_gids = u_gids_flat.view(nt, uc)
     u_mask_u8 = torch.ops.custom_op.vllm_qwen4_qsa_mask_unpack(u_masks_flat.view(nt, uc), int(t_q))
     return u_gids, u_mask_u8
+
+
+def moe_fp8_trans_dedup(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w13_fp8_t: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_fp8_t: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    fp8_max: float = 224.0,
+) -> torch.Tensor:
+    """Deduplicated 24-TPC outer-product SW_L0CS FP8 MoE on transposed ``[E, K, N]`` weights.
+
+    For ``T * K <= 24`` (BS=1 K=1/MTP=1/MTP=2), executes the zero-planner direct
+    24-TPC fast path (no plan256 launch). For larger batches, deduplicates shared
+    experts into balanced m=1..2 groups via 1-TPC SLM plan256.
+    """
+    tokens = int(x_fp8.shape[0])
+    topk = int(topk_ids.shape[1])
+    if tokens * topk <= 24:
+        act_fp8, act_scale = torch.ops.custom_op.vllm_qwen4_moe_fp8_w13_trans(
+            x_fp8, x_scale, w13_fp8_t, w13_scale, topk_ids, topk_ids, topk_ids, topk, float(fp8_max)
+        )
+        ys = torch.ops.custom_op.vllm_qwen4_moe_fp8_w2_trans(
+            act_fp8, act_scale, w2_fp8_t, w2_scale, topk_weights, topk_ids, topk_ids, topk_ids
+        )
+        return torch.ops.custom_op.vllm_qwen4_moe_sum_k(ys)
+    num_experts = int(w13_fp8_t.shape[0])
+    inter_dim = int(w13_fp8_t.shape[2]) // 2
+    hidden_size = int(w2_fp8_t.shape[2])
+    u_exp, u_tok, w13_q, w2_q = torch.ops.custom_op.vllm_qwen4_moe_plan256(
+        topk_ids, num_experts, inter_dim // 256, hidden_size // 256
+    )
+    act_fp8, act_scale = torch.ops.custom_op.vllm_qwen4_moe_fp8_w13_trans(
+        x_fp8, x_scale, w13_fp8_t, w13_scale, u_exp, u_tok, w13_q, topk, float(fp8_max)
+    )
+    ys = torch.ops.custom_op.vllm_qwen4_moe_fp8_w2_trans(
+        act_fp8, act_scale, w2_fp8_t, w2_scale, topk_weights, u_exp, u_tok, w2_q
+    )
+    return torch.ops.custom_op.vllm_qwen4_moe_sum_k(ys)

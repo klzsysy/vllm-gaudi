@@ -33,6 +33,10 @@ extern "C" const unsigned char vllm_qsa_prefill_topk_summed_start[], vllm_qsa_pr
 extern "C" const unsigned char vllm_vocab_topk_bf16_start[], vllm_vocab_topk_bf16_end[];
 extern "C" const unsigned char vllm_qsa_tile_union_pack_start[], vllm_qsa_tile_union_pack_end[];
 extern "C" const unsigned char vllm_qsa_mask_unpack_start[], vllm_qsa_mask_unpack_end[];
+extern "C" const unsigned char vllm_moe_plan256_start[], vllm_moe_plan256_end[];
+extern "C" const unsigned char vllm_moe_fp8_w13_trans_start[], vllm_moe_fp8_w13_trans_end[];
+extern "C" const unsigned char vllm_moe_fp8_w2_trans_start[], vllm_moe_fp8_w2_trans_end[];
+extern "C" const unsigned char vllm_moe_sum_k_start[], vllm_moe_sum_k_end[];
 
 static const char* const kGuids[] = {
     "vllm_qwen4_gdn_conv_bf16",
@@ -58,6 +62,10 @@ static const char* const kGuids[] = {
     "vllm_qwen4_vocab_topk_bf16",
     "vllm_qwen4_qsa_tile_union_pack_i32",
     "vllm_qwen4_qsa_mask_unpack_u8",
+    "vllm_qwen4_moe_plan256_i32",
+    "vllm_qwen4_moe_fp8_w13_trans",
+    "vllm_qwen4_moe_fp8_w2_trans",
+    "vllm_qwen4_moe_sum_k_bf16",
 };
 static constexpr uint32_t kNumGuids = sizeof(kGuids) / sizeof(kGuids[0]);
 
@@ -149,6 +157,12 @@ static uint64_t custom_kernels_version_hash() {
         {vllm_moe_unpermute_reduce_start, vllm_moe_unpermute_reduce_end},
         {vllm_qsa_prefill_topk_summed_start, vllm_qsa_prefill_topk_summed_end},
         {vllm_vocab_topk_bf16_start, vllm_vocab_topk_bf16_end},
+        {vllm_qsa_tile_union_pack_start, vllm_qsa_tile_union_pack_end},
+        {vllm_qsa_mask_unpack_start, vllm_qsa_mask_unpack_end},
+        {vllm_moe_plan256_start, vllm_moe_plan256_end},
+        {vllm_moe_fp8_w13_trans_start, vllm_moe_fp8_w13_trans_end},
+        {vllm_moe_fp8_w2_trans_start, vllm_moe_fp8_w2_trans_end},
+        {vllm_moe_sum_k_start, vllm_moe_sum_k_end},
     };
     uint64_t h = 14695981039346656037ULL;
     for (const auto& sp : spans) {
@@ -577,6 +591,92 @@ extern "C" GlueCodeReturn GetShapeInference(DeviceId device, const ShapeInferenc
         o1.maxSizes[0] = o1.minSizes[0] = static_cast<uint64_t>(prm->u_cap / 4);
         o1.maxSizes[1] = o1.minSizes[1] = static_cast<uint64_t>(prm->t_q);
         o1.maxSizes[2] = o1.minSizes[2] = sg.maxSizes[1];
+        return GLUE_SUCCESS;
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_plan256_i32")) {
+        const auto* prm = static_cast<const VllmMoePlan256Params*>(p->nodeParams.nodeParams);
+        const auto& tg = p->inputTensors[0]->geometry; // [K, T]
+        const uint64_t topk = tg.maxSizes[0];
+        const uint64_t tokens = tg.maxSizes[1];
+        const uint64_t total_tk = tokens * topk;
+        uint64_t max_u = (total_tk > 8) ? total_tk : 8;
+        if (max_u > 256) max_u = 256;
+        uint64_t max_m = (tokens > 16) ? tokens : 16;
+        if (max_m > 128) max_m = 128;
+        uint64_t max_groups = (total_tk / 4) + max_u;
+        if (max_groups > total_tk) max_groups = total_tk;
+        const uint64_t nh = static_cast<uint64_t>(prm->n_halves);
+        const uint64_t nc = static_cast<uint64_t>(prm->n_chunks);
+        uint64_t max_q1 = (max_groups * nh + 23) / 24 + 8;
+        if (max_q1 < 8) max_q1 = 8;
+        uint64_t q2a = (max_groups * ((nc + 7) / 8) + 23) / 24 + 16;
+        uint64_t q2b = (64 * nc + 23) / 24 + 8;
+        uint64_t max_q2 = (q2a > q2b) ? q2a : q2b;
+        if (max_q2 < 16) max_q2 = 16;
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 1; o0.dataType = DATA_I32;
+        o0.maxSizes[0] = o0.minSizes[0] = max_u + 1;
+        auto& o1 = out->outputTensors[1]->geometry;
+        std::memset(&o1, 0, sizeof(TensorGeometry));
+        o1.dims = 2; o1.dataType = DATA_I32;
+        o1.maxSizes[0] = o1.minSizes[0] = max_m;
+        o1.maxSizes[1] = o1.minSizes[1] = max_u;
+        auto& o2 = out->outputTensors[2]->geometry;
+        std::memset(&o2, 0, sizeof(TensorGeometry));
+        o2.dims = 2; o2.dataType = DATA_I32;
+        o2.maxSizes[0] = o2.minSizes[0] = max_q1 + 1;
+        o2.maxSizes[1] = o2.minSizes[1] = 24;
+        auto& o3 = out->outputTensors[3]->geometry;
+        std::memset(&o3, 0, sizeof(TensorGeometry));
+        o3.dims = 2; o3.dataType = DATA_I32;
+        o3.maxSizes[0] = o3.minSizes[0] = max_q2 + 1;
+        o3.maxSizes[1] = o3.minSizes[1] = 24;
+        return GLUE_SUCCESS;
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_fp8_w13_trans")) {
+        const auto* prm = static_cast<const VllmMoeFp8W13TransParams*>(p->nodeParams.nodeParams);
+        const auto& xg = p->inputTensors[0]->geometry; // [H, T]
+        const auto& wg = p->inputTensors[2]->geometry; // [2*I, H, E]
+        const uint64_t tokens = xg.maxSizes[1];
+        const uint64_t topk = static_cast<uint64_t>(prm->topk);
+        const uint64_t inter_dim = wg.maxSizes[0] / 2;
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 3; o0.dataType = DATA_F8_143;
+        o0.maxSizes[0] = o0.minSizes[0] = inter_dim;
+        o0.maxSizes[1] = o0.minSizes[1] = topk;
+        o0.maxSizes[2] = o0.minSizes[2] = tokens;
+        auto& o1 = out->outputTensors[1]->geometry;
+        std::memset(&o1, 0, sizeof(TensorGeometry));
+        o1.dims = 3; o1.dataType = DATA_F32;
+        o1.maxSizes[0] = o1.minSizes[0] = inter_dim / 256;
+        o1.maxSizes[1] = o1.minSizes[1] = topk;
+        o1.maxSizes[2] = o1.minSizes[2] = tokens;
+        return GLUE_SUCCESS;
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_fp8_w2_trans")) {
+        const auto& ag = p->inputTensors[0]->geometry; // [I, K, T]
+        const auto& wg = p->inputTensors[2]->geometry; // [H, I, E]
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 3; o0.dataType = DATA_BF16;
+        o0.maxSizes[0] = o0.minSizes[0] = wg.maxSizes[0];
+        o0.maxSizes[1] = o0.minSizes[1] = ag.maxSizes[1];
+        o0.maxSizes[2] = o0.minSizes[2] = ag.maxSizes[2];
+        return GLUE_SUCCESS;
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_sum_k_bf16")) {
+        const auto& yg = p->inputTensors[0]->geometry; // [H, K, T]
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 2; o0.dataType = DATA_BF16;
+        o0.maxSizes[0] = o0.minSizes[0] = yg.maxSizes[0];
+        o0.maxSizes[1] = o0.minSizes[1] = yg.maxSizes[2];
         return GLUE_SUCCESS;
     }
 
@@ -1134,6 +1234,104 @@ extern "C" GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKern
         std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
         out->kernel.paramsNr = 3;
         return copy_elf(out, vllm_qsa_mask_unpack_start, vllm_qsa_mask_unpack_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_plan256_i32")) {
+        if (p->inputTensorNr != 1 || p->outputTensorNr != 4) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const VllmMoePlan256Params*>(p->nodeParams.nodeParams);
+        const auto& tg = p->inputTensors[0].geometry; // [K, T]
+        const int topk = int(tg.maxSizes[0]);
+        const int tokens = int(tg.maxSizes[1]);
+        if (tg.dims != 2 || tg.dataType != DATA_I32 ||
+            tokens < 1 || tokens > 128 || topk < 1 || topk > 16 || (tokens * topk) > 1024 ||
+            prm->num_experts < 1 || prm->num_experts > 256 ||
+            prm->n_halves < 1 || prm->n_halves > 8 ||
+            prm->n_chunks < 1 || prm->n_chunks > 16)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {
+            uint32_t(tokens), uint32_t(topk), uint32_t(prm->num_experts),
+            uint32_t(prm->n_halves), uint32_t(prm->n_chunks),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = 1;
+        set_all_required(out, 1, 4);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 5;
+        return copy_elf(out, vllm_moe_plan256_start, vllm_moe_plan256_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_fp8_w13_trans")) {
+        if (p->inputTensorNr != 7 || p->outputTensorNr != 2) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const VllmMoeFp8W13TransParams*>(p->nodeParams.nodeParams);
+        const auto& xg = p->inputTensors[0].geometry; // [H, T]
+        const auto& wg = p->inputTensors[2].geometry; // [2*I, H, E]
+        const int hidden_size = int(xg.maxSizes[0]);
+        const int tokens = int(xg.maxSizes[1]);
+        const int inter_dim = int(wg.maxSizes[0] / 2);
+        const int num_experts = int(wg.maxSizes[2]);
+        const int topk = prm->topk;
+        if (hidden_size < 256 || (hidden_size % 256) != 0 || hidden_size > 4096 ||
+            int(wg.maxSizes[1]) != hidden_size ||
+            inter_dim < 256 || (inter_dim % 256) != 0 || inter_dim > 2048 ||
+            tokens < 1 || tokens > 128 || topk < 1 || num_experts < 1 || num_experts > 256)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {
+            uint32_t(tokens), uint32_t(topk), uint32_t(inter_dim),
+            uint32_t(hidden_size), uint32_t(num_experts), f2u(prm->fp8_max),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = 24;
+        out->preferredSplitDim = 0;
+        set_all_required(out, 7, 2);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 6;
+        return copy_elf(out, vllm_moe_fp8_w13_trans_start, vllm_moe_fp8_w13_trans_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_fp8_w2_trans")) {
+        if (p->inputTensorNr != 8 || p->outputTensorNr != 1) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto& ag = p->inputTensors[0].geometry; // [I, K, T]
+        const auto& wg = p->inputTensors[2].geometry; // [H, I, E]
+        const int inter_dim = int(ag.maxSizes[0]);
+        const int topk = int(ag.maxSizes[1]);
+        const int tokens = int(ag.maxSizes[2]);
+        const int hidden_size = int(wg.maxSizes[0]);
+        const int num_experts = int(wg.maxSizes[2]);
+        if (inter_dim < 256 || (inter_dim % 256) != 0 || inter_dim > 2048 ||
+            int(wg.maxSizes[1]) != inter_dim ||
+            hidden_size < 256 || (hidden_size % 256) != 0 || hidden_size > 4096 ||
+            tokens < 1 || tokens > 128 || topk < 1 || num_experts < 1 || num_experts > 256)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {
+            uint32_t(tokens), uint32_t(topk), uint32_t(inter_dim),
+            uint32_t(hidden_size), uint32_t(num_experts),
+        };
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = 24;
+        out->preferredSplitDim = 0;
+        set_all_required(out, 8, 1);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 5;
+        return copy_elf(out, vllm_moe_fp8_w2_trans_start, vllm_moe_fp8_w2_trans_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_moe_sum_k_bf16")) {
+        if (p->inputTensorNr != 1 || p->outputTensorNr != 1) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto& yg = p->inputTensors[0].geometry; // [H, K, T]
+        const int hidden_size = int(yg.maxSizes[0]);
+        const int topk = int(yg.maxSizes[1]);
+        const int tokens = int(yg.maxSizes[2]);
+        if (yg.dims != 3 || yg.dataType != DATA_BF16 ||
+            hidden_size < 128 || (hidden_size % 128) != 0 || topk < 1 || tokens < 1)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint32_t sp[] = {uint32_t(tokens), uint32_t(topk), uint32_t(hidden_size)};
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = static_cast<uint64_t>(tokens * (hidden_size / 128));
+        out->preferredSplitDim = 0;
+        set_all_required(out, 1, 1);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 3;
+        return copy_elf(out, vllm_moe_sum_k_start, vllm_moe_sum_k_end);
     }
 
     return GLUE_NODE_NOT_FOUND;

@@ -527,6 +527,94 @@ static at::Tensor exec_qsa_mask_unpack(const at::Tensor& u_masks_u32, int64_t t_
     return r[0];
 }
 
+// ---- 24. vllm_moe_plan256 ----
+static habana::PartialOutputMetaDataVector meta_moe_plan256(const at::Stack& s) {
+    auto tids = s.at(0).toTensor(); // [T, K]
+    int64_t tokens = tids.size(0);
+    int64_t topk = tids.size(1);
+    int64_t n_halves = s.at(2).toInt();
+    int64_t n_chunks = s.at(3).toInt();
+    int64_t total_tk = tokens * topk;
+    int64_t max_u = std::min<int64_t>(256, std::max<int64_t>(8, total_tk));
+    int64_t max_m = std::min<int64_t>(128, std::max<int64_t>(16, tokens));
+    int64_t max_groups = std::min<int64_t>(total_tk, (total_tk / 2) + max_u);
+    int64_t max_q1 = std::max<int64_t>(8, (max_groups * n_halves + 23) / 24 + 8);
+    int64_t q2a = (max_groups * ((n_chunks + 7) / 8) + 23) / 24 + 16;
+    int64_t q2b = (64 * n_chunks + 23) / 24 + 8;
+    int64_t max_q2 = std::max<int64_t>(16, std::max<int64_t>(q2a, q2b));
+    return {
+        {at::kInt, {max_u + 1}},
+        {at::kInt, {max_u, max_m}},
+        {at::kInt, {24, max_q1 + 1}},
+        {at::kInt, {24, max_q2 + 1}},
+    };
+}
+static std::shared_ptr<void> fill_moe_plan256(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(VllmMoePlan256Params);
+    params->num_experts = static_cast<int32_t>(s.at(1).toInt());
+    params->n_halves = static_cast<int32_t>(s.at(2).toInt());
+    params->n_chunks = static_cast<int32_t>(s.at(3).toInt());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> exec_moe_plan256(
+    const at::Tensor& topk_ids, int64_t num_experts, int64_t n_halves, int64_t n_chunks) {
+    TORCH_CHECK(topk_ids.scalar_type() == at::kInt, "vllm_qwen4_moe_plan256 expects int32 topk_ids");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_moe_plan256");
+    auto r = op.execute({topk_ids, num_experts, n_halves, n_chunks});
+    return {r[0], r[1], r[2], r[3]};
+}
+
+// ---- 25. vllm_moe_fp8_w13_trans ----
+static habana::PartialOutputMetaDataVector meta_moe_fp8_w13_trans(const at::Stack& s) {
+    auto x = s.at(0).toTensor();     // [T, H]
+    auto w13_t = s.at(2).toTensor(); // [E, H, 2*I]
+    int64_t tokens = x.size(0);
+    int64_t topk = s.at(7).toInt();
+    int64_t inter_dim = w13_t.size(2) / 2;
+    return {
+        {at::kFloat8_e4m3fn, {tokens, topk, inter_dim}},
+        {at::kFloat, {tokens, topk, inter_dim / 256}},
+    };
+}
+static std::shared_ptr<void> fill_moe_fp8_w13_trans(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(VllmMoeFp8W13TransParams);
+    params->topk = static_cast<int32_t>(s.at(7).toInt());
+    params->fp8_max = static_cast<float>(s.at(8).toDouble());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor> exec_moe_fp8_w13_trans(
+    const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& w13_fp8_t,
+    const at::Tensor& w13_scale, const at::Tensor& u_exp, const at::Tensor& u_tok,
+    const at::Tensor& w13_q, int64_t topk, double fp8_max) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_moe_fp8_w13_trans");
+    auto r = op.execute({x_fp8, x_scale, w13_fp8_t, w13_scale, u_exp, u_tok, w13_q, topk, fp8_max});
+    return {r[0], r[1]};
+}
+
+// ---- 26. vllm_moe_fp8_w2_trans ----
+static habana::PartialOutputMetaDataVector meta_moe_fp8_w2_trans(const at::Stack& s) {
+    auto act = s.at(0).toTensor();  // [T, K, I]
+    auto w2_t = s.at(2).toTensor(); // [E, I, H]
+    return {{at::kBFloat16, {act.size(0), act.size(1), w2_t.size(2)}}};
+}
+static at::Tensor exec_moe_fp8_w2_trans(
+    const at::Tensor& act_fp8, const at::Tensor& act_scale, const at::Tensor& w2_fp8_t,
+    const at::Tensor& w2_scale, const at::Tensor& topk_weights, const at::Tensor& u_exp,
+    const at::Tensor& u_tok, const at::Tensor& w2_q) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_moe_fp8_w2_trans");
+    return op.execute({act_fp8, act_scale, w2_fp8_t, w2_scale, topk_weights, u_exp, u_tok, w2_q})[0];
+}
+
+// ---- 27. vllm_moe_sum_k_bf16 ----
+static habana::PartialOutputMetaDataVector meta_moe_sum_k(const at::Stack& s) {
+    auto ys = s.at(0).toTensor(); // [T, K, H]
+    return {{at::kBFloat16, {ys.size(0), ys.size(2)}}};
+}
+static at::Tensor exec_moe_sum_k(const at::Tensor& ys) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_moe_sum_k");
+    return op.execute({ys})[0];
+}
+
 TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
     lib.def("vllm_qwen4_gdn_conv_silu(Tensor x, Tensor conv_state, Tensor conv_w_t, Tensor conv_bias, Tensor load_indices, int seq_len, int has_bias) -> (Tensor, Tensor)");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_gdn_conv_silu", "vllm_qwen4_gdn_conv_bf16", meta_gdn_conv, fill_gdn_conv);
@@ -596,6 +684,18 @@ TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
 
     lib.def("vllm_qwen4_qsa_mask_unpack(Tensor u_masks_u32, int t_q) -> Tensor");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_qsa_mask_unpack", "vllm_qwen4_qsa_mask_unpack_u8", meta_qsa_mask_unpack, fill_qsa_mask_unpack);
+
+    lib.def("vllm_qwen4_moe_plan256(Tensor topk_ids, int num_experts, int n_halves, int n_chunks) -> (Tensor, Tensor, Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_moe_plan256", "vllm_qwen4_moe_plan256_i32", meta_moe_plan256, fill_moe_plan256);
+
+    lib.def("vllm_qwen4_moe_fp8_w13_trans(Tensor x_fp8, Tensor x_scale, Tensor w13_fp8_t, Tensor w13_scale, Tensor u_exp, Tensor u_tok, Tensor w13_q, int topk, float fp8_max) -> (Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_moe_fp8_w13_trans", "vllm_qwen4_moe_fp8_w13_trans", meta_moe_fp8_w13_trans, fill_moe_fp8_w13_trans);
+
+    lib.def("vllm_qwen4_moe_fp8_w2_trans(Tensor act_fp8, Tensor act_scale, Tensor w2_fp8_t, Tensor w2_scale, Tensor topk_weights, Tensor u_exp, Tensor u_tok, Tensor w2_q) -> Tensor");
+    habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_moe_fp8_w2_trans", "vllm_qwen4_moe_fp8_w2_trans", meta_moe_fp8_w2_trans, nullptr);
+
+    lib.def("vllm_qwen4_moe_sum_k(Tensor ys) -> Tensor");
+    habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_moe_sum_k", "vllm_qwen4_moe_sum_k_bf16", meta_moe_sum_k, nullptr);
 }
 
 TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
@@ -622,4 +722,8 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
     lib.impl("vllm_qwen4_vocab_topk_bf16", exec_vocab_topk_bf16);
     lib.impl("vllm_qwen4_qsa_tile_union_pack", exec_qsa_tile_union_pack);
     lib.impl("vllm_qwen4_qsa_mask_unpack", exec_qsa_mask_unpack);
+    lib.impl("vllm_qwen4_moe_plan256", exec_moe_plan256);
+    lib.impl("vllm_qwen4_moe_fp8_w13_trans", exec_moe_fp8_w13_trans);
+    lib.impl("vllm_qwen4_moe_fp8_w2_trans", exec_moe_fp8_w2_trans);
+    lib.impl("vllm_qwen4_moe_sum_k", exec_moe_sum_k);
 }

@@ -304,6 +304,7 @@ def gather_silu_gaudi2_fp8_moe(
     topk_weights: torch.Tensor,
     ep_rank: int = 0,
     fp8_max: float = GAUDI2_FP8_MAX,
+    weights_transposed: bool = False,
 ) -> torch.Tensor:
     """Both-GEMM native Gaudi2 FP8 gathered-expert SiLU MoE for ``T <= 128``.
 
@@ -311,13 +312,13 @@ def gather_silu_gaudi2_fp8_moe(
     kernel executes BOTH the up/gate GEMM and the down GEMM in native Gaudi2
     FP8 with FP32 accumulation and weighted reduce:
 
-    - ``T <= direct_3d_max_tokens`` (default ``128``, covering MTP verify
-      ``T=3``, concurrent decode ``T=6..36``, and short chunks): zero-copy
-      Gaudi2 TPC-C ``moe_fp8_w13_silu`` + ``moe_fp8_w2_reduce`` when TPC-C is
-      loaded, or direct per-token 3D batched ``fp8_gemm_v2`` fallback.
-    - Larger ``T``: static deduplicated ``G = min(E, T * K)`` path.
-    - When Gaudi2 TPC-C kernels are built and loaded, fuses
-      ``SiLU(gate) * up + dynamic FP8 quantization`` into a single TPC wave.
+    - When ``weights_transposed=True`` (``[E, K, N]`` layout): dispatches to the
+      24-TPC outer-product ``moe_fp8_trans_dedup`` pipeline (zero-planner direct
+      path for ``T * K <= 24``; 1-TPC SLM deduplication + 16-weight 1024B/512B
+      pipelines for larger batches).
+    - When ``weights_transposed=False`` (``[E, N, K]`` layout): uses the legacy
+      zero-copy ``moe_fp8_w13_silu`` + ``moe_fp8_w2_reduce`` TPC-C kernels or
+      3D batched ``fp8_gemm_v2`` fallback.
     """
     import os
     import torch.nn.functional as F
@@ -327,7 +328,7 @@ def gather_silu_gaudi2_fp8_moe(
     tokens, hidden_size = x.shape
     num_topk = topk_ids.shape[-1]
     local_experts = w13_fp8.shape[0]
-    intermediate_size = w13_fp8.shape[1] // 2
+    intermediate_size = (w13_fp8.shape[2] // 2) if weights_transposed else (w13_fp8.shape[1] // 2)
     experts_min = int(ep_rank * local_experts)
     is_hpu = x.device.type == "hpu"
     use_tpc_silu_q = (
@@ -338,13 +339,6 @@ def gather_silu_gaudi2_fp8_moe(
         and intermediate_size <= 2048
     )
 
-    # Direct per-token FP8 MoE for decode & small batches (T=1..128):
-    # - Zero-copy Gaudi2 TPC-C kernels (w13_silu + w2_reduce) stream weights
-    #   directly from [E, ...] with 3x less HBM traffic, beat MME fp8_gemm_v2
-    #   at T=1 (57.4 us vs 65.4 us), beat index_select+dense by 1.87x at
-    #   BS=6..8 (T=18..24: 13.7..17.7 ms vs 25.5..33.2 ms across 40L), beat
-    #   Habana mixture_of_experts by 3.38x at T=48 and 2.11x at T=128, and
-    #   leave MME free to overlap shared_expert in the same Synapse graph.
     direct_3d_max = int(os.environ.get("VLLM_QWEN4_MOE_DIRECT3D_MAX_TOKENS", "128"))
     if (
         is_hpu
@@ -361,12 +355,17 @@ def gather_silu_gaudi2_fp8_moe(
         x_fp8, x_scale = gaudi2_dynamic_fp8_quant(x, fp8_max=fp8_max)
         ids_i32 = topk_ids.to(torch.int32).contiguous()
         w_f32 = topk_weights.to(torch.float32).contiguous()
-        act_fp8, act_scale = qtpc.moe_fp8_w13_silu(
-            x_fp8, x_scale, w13_fp8, w13_scale_inv, ids_i32, fp8_max
-        )
-        return qtpc.moe_fp8_w2_reduce(
-            act_fp8, act_scale, w2_fp8, w2_scale_inv, ids_i32, w_f32
-        )
+        if weights_transposed and local_experts <= 256 and (tokens * num_topk) <= 1024:
+            return qtpc.moe_fp8_trans_dedup(
+                x_fp8, x_scale, w13_fp8, w13_scale_inv, w2_fp8, w2_scale_inv, ids_i32, w_f32, fp8_max
+            )
+        if not weights_transposed:
+            act_fp8, act_scale = qtpc.moe_fp8_w13_silu(
+                x_fp8, x_scale, w13_fp8, w13_scale_inv, ids_i32, fp8_max
+            )
+            return qtpc.moe_fp8_w2_reduce(
+                act_fp8, act_scale, w2_fp8, w2_scale_inv, ids_i32, w_f32
+            )
 
     if tokens == 1:
         if ep_rank == 0:
@@ -380,18 +379,38 @@ def gather_silu_gaudi2_fp8_moe(
                 in_range, topk_weights[0], torch.zeros_like(topk_weights[0])
             ).float()
 
-        w13_g = w13_fp8.index_select(0, safe_ids)  # [K, 2I, H] fp8
+        w13_g = w13_fp8.index_select(0, safe_ids)
         s13_g = w13_scale_inv.index_select(0, safe_ids)  # [K, 2I] f32
-        w2_g = w2_fp8.index_select(0, safe_ids)  # [K, H, I] fp8
+        w2_g = w2_fp8.index_select(0, safe_ids)
         s2_g = w2_scale_inv.index_select(0, safe_ids)  # [K, H] f32
 
-        # Zero-copy wide FP8 GEMM: [1, H] @ [K*2I, H]^T -> [K, 2I].
-        projected = gaudi2_fp8_linear(
-            x,
-            w13_g.reshape(-1, hidden_size),
-            s13_g.reshape(-1),
-            fp8_max=fp8_max,
-        ).view(num_topk, 2 * intermediate_size)
+        if weights_transposed:
+            if is_hpu:
+                x_fp8, x_scale = gaudi2_dynamic_fp8_quant(x, fp8_max=fp8_max)
+                projected = torch.ops.hpu.fp8_gemm_v2(
+                    A=x_fp8.unsqueeze(0).expand(num_topk, 1, hidden_size),
+                    trans_A=False,
+                    B=w13_g,
+                    trans_B=False,
+                    D=None,
+                    out_dtype=x.dtype,
+                    A_scale_inv=x_scale.unsqueeze(0).expand(num_topk, 1, 1),
+                    B_scale_inv=s13_g.unsqueeze(1),
+                    bias=None,
+                    accumulate=False,
+                ).squeeze(1)
+            else:
+                x_fp8, x_scale = gaudi2_dynamic_fp8_quant(x, fp8_max=fp8_max)
+                x_dq = (x_fp8.float() * x_scale).unsqueeze(0).expand(num_topk, 1, hidden_size)
+                w13_dq = w13_g.float() * s13_g.float().unsqueeze(1)
+                projected = torch.bmm(x_dq, w13_dq).squeeze(1).to(x.dtype)
+        else:
+            projected = gaudi2_fp8_linear(
+                x,
+                w13_g.reshape(-1, hidden_size),
+                s13_g.reshape(-1),
+                fp8_max=fp8_max,
+            ).view(num_topk, 2 * intermediate_size)
         if use_tpc_silu_q:
             act_fp8, act_scale = qtpc.moe_silu_mul_quant(projected, fp8_max)
         else:
@@ -400,13 +419,12 @@ def gather_silu_gaudi2_fp8_moe(
             act = (F.silu(gate.float()) * up.float()).to(x.dtype)  # [K, I]
             act_fp8, act_scale = gaudi2_dynamic_fp8_quant(act, fp8_max=fp8_max)
 
-        # 3D batched FP8 GEMM: [K, 1, I] @ [K, H, I]^T -> [K, 1, H].
         if is_hpu:
             expert_out = torch.ops.hpu.fp8_gemm_v2(
                 A=act_fp8.unsqueeze(1),
                 trans_A=False,
                 B=w2_g,
-                trans_B=True,
+                trans_B=not weights_transposed,
                 D=None,
                 out_dtype=x.dtype,
                 A_scale_inv=act_scale.unsqueeze(1),
@@ -416,8 +434,12 @@ def gather_silu_gaudi2_fp8_moe(
             ).squeeze(1)  # [K, H]
         else:
             act_dq = (act_fp8.float() * act_scale).unsqueeze(1)  # [K, 1, I]
-            w2_dq = w2_g.float() * s2_g.float().unsqueeze(-1)  # [K, H, I]
-            expert_out = torch.bmm(act_dq, w2_dq.transpose(1, 2)).squeeze(1)
+            if weights_transposed:
+                w2_dq = w2_g.float() * s2_g.float().unsqueeze(1)  # [K, I, H]
+                expert_out = torch.bmm(act_dq, w2_dq).squeeze(1)
+            else:
+                w2_dq = w2_g.float() * s2_g.float().unsqueeze(-1)  # [K, H, I]
+                expert_out = torch.bmm(act_dq, w2_dq.transpose(1, 2)).squeeze(1)
 
         out = (expert_out.float() * safe_weights.unsqueeze(-1)).sum(dim=0, keepdim=True)
         return out.to(x.dtype)
@@ -435,9 +457,9 @@ def gather_silu_gaudi2_fp8_moe(
             ).float()
 
         tk = tokens * num_topk
-        w13_d = w13_fp8.index_select(0, safe_ids)  # [TK, 2I, H]
+        w13_d = w13_fp8.index_select(0, safe_ids)
         s13_d = w13_scale_inv.index_select(0, safe_ids)  # [TK, 2I]
-        w2_d = w2_fp8.index_select(0, safe_ids)  # [TK, H, I]
+        w2_d = w2_fp8.index_select(0, safe_ids)
         s2_d = w2_scale_inv.index_select(0, safe_ids)  # [TK, H]
 
         x_fp8, x_scale = gaudi2_dynamic_fp8_quant(x, fp8_max=fp8_max)  # [T, H], [T, 1]
@@ -447,7 +469,7 @@ def gather_silu_gaudi2_fp8_moe(
             A=x_fp8_e,
             trans_A=False,
             B=w13_d,
-            trans_B=True,
+            trans_B=not weights_transposed,
             D=None,
             out_dtype=x.dtype,
             A_scale_inv=x_scale_e,
@@ -468,7 +490,7 @@ def gather_silu_gaudi2_fp8_moe(
             A=act_fp8.unsqueeze(1),
             trans_A=False,
             B=w2_d,
-            trans_B=True,
+            trans_B=not weights_transposed,
             D=None,
             out_dtype=x.dtype,
             A_scale_inv=act_scale.unsqueeze(1),
@@ -480,7 +502,7 @@ def gather_silu_gaudi2_fp8_moe(
         out = (expert_out.float() * safe_weights.unsqueeze(-1)).sum(dim=1)  # [T, H]
         return out.to(x.dtype)
 
-    # Multi-token deduplicated decode path (12 < T <= 32): static G = min(E, T * K).
+    # Multi-token deduplicated decode fallback: static G = min(E, T * K).
     local_ids = topk_ids - experts_min  # [T, K]
     in_range = (local_ids >= 0) & (local_ids < local_experts)
     safe_ids = torch.where(in_range, local_ids, torch.zeros_like(local_ids)).long()
@@ -494,21 +516,41 @@ def gather_silu_gaudi2_fp8_moe(
     hit_counts = (gate_weights != 0).float().sum(0)  # [E_local]
     gather_ids = torch.topk(hit_counts, gathered_experts, sorted=False).indices  # [G]
 
-    w13_g = w13_fp8.index_select(0, gather_ids)  # [G, 2I, H]
+    w13_g = w13_fp8.index_select(0, gather_ids)
     s13_g = w13_scale_inv.index_select(0, gather_ids)  # [G, 2I]
-    w2_g = w2_fp8.index_select(0, gather_ids)  # [G, H, I]
+    w2_g = w2_fp8.index_select(0, gather_ids)
     s2_g = w2_scale_inv.index_select(0, gather_ids)  # [G, H]
 
-    projected = (
-        gaudi2_fp8_linear(
-            x,
-            w13_g.reshape(-1, hidden_size),
-            s13_g.reshape(-1),
-            fp8_max=fp8_max,
-        )
-        .view(tokens, gathered_experts, 2 * intermediate_size)
-        .permute(1, 0, 2)
-    )  # [G, T, 2I]
+    if weights_transposed:
+        x_fp8, x_scale = gaudi2_dynamic_fp8_quant(x, fp8_max=fp8_max)
+        if is_hpu:
+            projected = torch.ops.hpu.fp8_gemm_v2(
+                A=x_fp8.unsqueeze(0).expand(gathered_experts, tokens, hidden_size),
+                trans_A=False,
+                B=w13_g,
+                trans_B=False,
+                D=None,
+                out_dtype=x.dtype,
+                A_scale_inv=x_scale.unsqueeze(0).expand(gathered_experts, tokens, 1),
+                B_scale_inv=s13_g.unsqueeze(1),
+                bias=None,
+                accumulate=False,
+            )  # [G, T, 2I]
+        else:
+            x_dq = (x_fp8.float() * x_scale).unsqueeze(0).expand(gathered_experts, tokens, hidden_size)
+            w13_dq = w13_g.float() * s13_g.float().unsqueeze(1)
+            projected = torch.bmm(x_dq, w13_dq).to(x.dtype)
+    else:
+        projected = (
+            gaudi2_fp8_linear(
+                x,
+                w13_g.reshape(-1, hidden_size),
+                s13_g.reshape(-1),
+                fp8_max=fp8_max,
+            )
+            .view(tokens, gathered_experts, 2 * intermediate_size)
+            .permute(1, 0, 2)
+        )  # [G, T, 2I]
     if use_tpc_silu_q:
         act_fp8, act_scale = qtpc.moe_silu_mul_quant(
             projected.contiguous().reshape(gathered_experts * tokens, 2 * intermediate_size),
@@ -527,7 +569,7 @@ def gather_silu_gaudi2_fp8_moe(
             A=act_fp8,
             trans_A=False,
             B=w2_g,
-            trans_B=True,
+            trans_B=not weights_transposed,
             D=None,
             out_dtype=x.dtype,
             A_scale_inv=act_scale,
@@ -537,8 +579,12 @@ def gather_silu_gaudi2_fp8_moe(
         )  # [G, T, H]
     else:
         act_dq = act_fp8.float() * act_scale  # [G, T, I]
-        w2_dq = w2_g.float() * s2_g.float().unsqueeze(-1)  # [G, H, I]
-        expert_out = torch.bmm(act_dq, w2_dq.transpose(1, 2))  # [G, T, H]
+        if weights_transposed:
+            w2_dq = w2_g.float() * s2_g.float().unsqueeze(1)  # [G, I, H]
+            expert_out = torch.bmm(act_dq, w2_dq)
+        else:
+            w2_dq = w2_g.float() * s2_g.float().unsqueeze(-1)  # [G, H, I]
+            expert_out = torch.bmm(act_dq, w2_dq.transpose(1, 2))  # [G, T, H]
 
     gathered_weights = gate_weights.index_select(1, gather_ids).t()  # [G, T]
     out = (expert_out.float() * gathered_weights.unsqueeze(-1)).sum(0)  # [T, H]
@@ -554,6 +600,7 @@ def _sort_pigeonhole_gaudi2_fp8_moe(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     fp8_max: float = GAUDI2_FP8_MAX,
+    weights_transposed: bool = False,
 ) -> torch.Tensor:
     """Zero-sync sort-based pigeonhole 3D batched FP8 prefill MoE on Gaudi2.
 
@@ -570,7 +617,7 @@ def _sort_pigeonhole_gaudi2_fp8_moe(
     tokens, hidden_size = x.shape
     num_topk = topk_ids.shape[-1]
     local_experts = w13_fp8.shape[0]
-    intermediate_size = w13_fp8.shape[1] // 2
+    intermediate_size = (w13_fp8.shape[2] // 2) if weights_transposed else (w13_fp8.shape[1] // 2)
     device = x.device
     dtype = x.dtype
 
@@ -658,7 +705,7 @@ def _sort_pigeonhole_gaudi2_fp8_moe(
             A=a_fp8,
             trans_A=False,
             B=w13_c,
-            trans_B=True,
+            trans_B=not weights_transposed,
             D=None,
             out_dtype=dtype,
             A_scale_inv=a_scale,
@@ -678,7 +725,7 @@ def _sort_pigeonhole_gaudi2_fp8_moe(
             A=act_fp8,
             trans_A=False,
             B=w2_c,
-            trans_B=True,
+            trans_B=not weights_transposed,
             D=None,
             out_dtype=dtype,
             A_scale_inv=act_scale,
@@ -703,6 +750,7 @@ def pigeonhole_batched_gaudi2_fp8_moe(
     topk_weights: torch.Tensor,
     ep_rank: int = 0,
     fp8_max: float = GAUDI2_FP8_MAX,
+    weights_transposed: bool = False,
 ) -> torch.Tensor | None:
     """Zero-sync, pigeonhole-overflow-free 3D batched FP8 prefill MoE on Gaudi2.
 
@@ -719,7 +767,7 @@ def pigeonhole_batched_gaudi2_fp8_moe(
     tokens, hidden_size = x.shape
     num_topk = topk_ids.shape[-1]
     local_experts = w13_fp8.shape[0]
-    intermediate_size = w13_fp8.shape[1] // 2
+    intermediate_size = (w13_fp8.shape[2] // 2) if weights_transposed else (w13_fp8.shape[1] // 2)
     if (
         x.device.type != "hpu"
         or ep_rank != 0
@@ -731,7 +779,7 @@ def pigeonhole_batched_gaudi2_fp8_moe(
     ):
         return None
 
-    if os.environ.get("VLLM_QWEN4_MOE_SORT_PIGEONHOLE", "1") != "0":
+    if weights_transposed or os.environ.get("VLLM_QWEN4_MOE_SORT_PIGEONHOLE", "1") != "0":
         return _sort_pigeonhole_gaudi2_fp8_moe(
             w13_fp8=w13_fp8,
             w13_scale_inv=w13_scale_inv,
@@ -741,6 +789,7 @@ def pigeonhole_batched_gaudi2_fp8_moe(
             topk_ids=topk_ids,
             topk_weights=topk_weights,
             fp8_max=fp8_max,
+            weights_transposed=weights_transposed,
         )
 
     from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
