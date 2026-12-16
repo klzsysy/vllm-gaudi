@@ -139,7 +139,9 @@ void DirectQwen4DecodeEngine::prewarm_decode_mme_shapes() {
   const uint32_t ple_dim = (cfg_.ple.enabled && cfg_.ple.ngram_heads > 0u)
                                ? (cfg_.ple.ngram_heads * 128u)
                                : 2048u;
-  for (uint32_t m : {1u, 4u, 16u, 32u, 48u}) {
+  // Prewarm ALL decode_m_bucket, decode_m4_bucket, and QSA batched MME shapes so zero runtime
+  // descriptor generation occurs across any batch size B=1..16 / verify width V=1..4.
+  for (uint32_t m : {1u, 2u, 4u, 8u, 12u, 16u, 24u, 32u, 48u, 64u}) {
     warm(m, 8192u, 320u);    // HC down + inject
     warm(m, 256u, 8192u);    // HC up
     warm(m, 2048u, 12416u);  // GDN fused qkvz + ba
@@ -155,11 +157,11 @@ void DirectQwen4DecodeEngine::prewarm_decode_mme_shapes() {
       if (tail_n != 0) warm(m, 2048u, tail_n);
     }
   }
-  for (uint32_t m4 : {4u, 16u, 64u, 128u, 192u}) {
+  for (uint32_t m4 : {4u, 8u, 16u, 32u, 48u, 64u, 96u, 128u, 192u, 256u}) {
     warm(m4, 2048u, 2048u);  // MTP fc_hidden
   }
-  // Prewarm Batched BF16 2xMME QSA Decode Attention shapes (Nk = 512, batch = 2 * M_sub)!
-  for (uint32_t batch : {4u, 8u, 12u, 16u, 20u, 24u}) {
+  // Prewarm Batched BF16 2xMME QSA Decode Attention shapes (Nk = 512, batch = 2 * M_sub for M_sub=2..12)!
+  for (uint32_t batch : {4u, 6u, 8u, 10u, 12u, 14u, 16u, 18u, 20u, 22u, 24u}) {
     (void)rt_.mme_cache().get(
         {8u, 256u, 512u, MmeDtype::BF16, MmeDtype::BF16, false, true, 7, 7, batch});
     (void)rt_.mme_cache().get(

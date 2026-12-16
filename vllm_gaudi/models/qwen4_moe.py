@@ -4793,7 +4793,12 @@ class HpuQwen4MoeQSAAttention(nn.Module):
             self._prefill_fp8_qkv_s = w_s.contiguous()
         return True
 
-    def bind_qsa_caches(self, block_size: int, enable_fp8_shadow: bool = True) -> bool:
+    def bind_qsa_caches(
+        self,
+        block_size: int,
+        enable_fp8_shadow: bool = True,
+        max_shadow_blks: int | None = None,
+    ) -> bool:
         """Bind paged KV cache and pre-allocate indexer (+ optional FP8 KV shadow) caches before compilation."""
         raw_kv_cache = getattr(self.attn, "kv_cache", None)
         if isinstance(raw_kv_cache, list) and len(raw_kv_cache) > 0:
@@ -4828,7 +4833,10 @@ class HpuQwen4MoeQSAAttention(nn.Module):
             and key_cache.dtype == torch.bfloat16
             and key_cache.ndim == 3
         ):
-            req_blks = int(os.environ.get("VLLM_QWEN4_FP8_KV_SHADOW_BLOCKS", "4096"))
+            if max_shadow_blks is not None:
+                req_blks = int(max_shadow_blks)
+            else:
+                req_blks = int(os.environ.get("VLLM_QWEN4_FP8_KV_SHADOW_BLOCKS", "8192"))
             shadow_blks = min(num_kv_blocks, req_blks)
             if shadow_blks >= 256:
                 sh_slots = shadow_blks * self._cached_block_size + 1
@@ -9003,7 +9011,11 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
         return loader.load_weights(_remapped(), mapper=mapper)
 
 
-def prepare_qwen4_caches(model: nn.Module, block_size: int) -> int:
+def prepare_qwen4_caches(
+    model: nn.Module,
+    block_size: int = 128,
+    max_shadow_blks: int | None = None,
+) -> int:
     """Pre-bind QSA/PLE caches and cache group IDs after initialize_kv_cache.
 
     Enables zero-graph-break static compilation across all 40 Qwen4 target layers
@@ -9034,7 +9046,7 @@ def prepare_qwen4_caches(model: nn.Module, block_size: int) -> int:
                     if hasattr(orig.linear_attn, "prepare_tpc_gdn") and orig.linear_attn.prepare_tpc_gdn():
                         tpc_gdn_enabled += 1
                 if hasattr(orig, "self_attn") and isinstance(orig.self_attn, HpuQwen4MoeQSAAttention):
-                    if orig.self_attn.bind_qsa_caches(block_size=block_size):
+                    if orig.self_attn.bind_qsa_caches(block_size=block_size, max_shadow_blks=max_shadow_blks):
                         bound += 1
                     if qsa_rotary_ref is None:
                         qsa_rotary_ref = orig.self_attn.rotary_emb

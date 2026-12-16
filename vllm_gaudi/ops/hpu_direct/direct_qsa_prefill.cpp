@@ -75,7 +75,9 @@ DirectSramQsaPrefill::DirectSramQsaPrefill(DirectRuntime& rt,
 }
 
 void DirectSramQsaPrefill::prewarm_mme_shapes() {
-  for (uint32_t nt : {1u, 2u, 4u, 8u, 16u}) {
+  // Prewarm ALL nt = 1..16 (q_rows = 512..8192 step 512) so arbitrary unaligned tail chunks
+  // (e.g. 8060 tokens -> nt=15 -> M=7680) never trigger a ~6s runtime vllm_mme_desc_gen fork!
+  for (uint32_t nt = 1u; nt <= 16u; ++nt) {
     const auto* p = &rt_.mme_cache().get({nt * 512u, 128u, 2048u, MmeDtype::BF16, MmeDtype::FP8_E4M3, false, true, 7, 7, 1});
     if (nt == 16u) p_idx_16_ = p;
   }

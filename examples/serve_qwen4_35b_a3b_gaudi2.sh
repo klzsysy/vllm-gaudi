@@ -42,8 +42,10 @@ VLLM_HPU_MIN_PREFILL_CHUNK="${VLLM_HPU_MIN_PREFILL_CHUNK:-2048}"
 VLLM_HPU_MAX_PREFILLS_PER_STEP="${VLLM_HPU_MAX_PREFILLS_PER_STEP:-1}"
 # Amortize hybrid prefill chunks over (N - 1) consecutive decode steps whenever active decodes
 # coexist with pending prefills (stays active at C>=3; continuation remainders scale proportionally;
-# 0=off, -1=strict decode-first).
-VLLM_HPU_PREFILL_SCHEDULE_INTERVAL="${VLLM_HPU_PREFILL_SCHEDULE_INTERVAL:-48}"
+# 0=off, -1=strict decode-first). Calibrated to 4 for Direct 3-Engine (~350 ms per 8K chunk) so
+# concurrent C=2/C=4 long-context prefill reaches ~20-22K tok/s with maximal decode overlap while
+# still streaming 3 decode steps (~6-7 tokens, ~17 tok/s) between chunks.
+VLLM_HPU_PREFILL_SCHEDULE_INTERVAL="${VLLM_HPU_PREFILL_SCHEDULE_INTERVAL:-4}"
 # Align partial prefill chunks on mixed decode+prefill steps to 128 tokens (GDN tc=128 / QSA block_size=128).
 VLLM_HPU_PREFILL_CHUNK_ALIGN="${VLLM_HPU_PREFILL_CHUNK_ALIGN:-128}"
 LONG_PREFILL_TOKEN_THRESHOLD="${LONG_PREFILL_TOKEN_THRESHOLD:-0}"

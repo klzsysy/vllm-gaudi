@@ -6261,6 +6261,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             seq_num_prompt_tokens = self.input_batch.num_prompt_tokens[idx]
             num_scheduled_tokens.append(seq_num_scheduled_tokens)
             num_prompt_tokens.append(seq_num_prompt_tokens)
+        # Decode never reads the prefill-only FP8 KV shadow pool (it reads lossless BF16 KV).
+        # When prefix caching is disabled, release a request's virtual shadow blocks as soon as
+        # it transitions into decode-only so concurrent incoming prefills (e.g. C=2 524K) can
+        # reuse the full shadow pool immediately without falling back to Synapse prefill.
+        if (
+            self._qsa_shadow_blks > 0
+            and not self.use_prefix_caching
+            and num_decodes > 0
+            and self._qsa_req_shadow_phys
+        ):
+            for rid in self.input_batch.req_ids[:num_decodes]:
+                if rid is not None and rid in self._qsa_req_shadow_phys:
+                    self._qsa_release_req_shadow(rid)
         return (self._prepare_prefill_inputs(num_prefills, num_decodes, num_scheduled_tokens),
                 self._prepare_decode_inputs(num_decodes, num_scheduled_tokens, scheduler_output))
 
@@ -10299,7 +10312,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         if self.is_qwen4:
             from vllm_gaudi.models.qwen4_moe import HpuQwen4MoeQSAAttention, prepare_qwen4_caches
-            prepare_qwen4_caches(self.model, block_size=self.attn_block_size)
+            prepare_qwen4_caches(
+                self.model,
+                block_size=self.attn_block_size,
+                max_shadow_blks=getattr(self, "_qwen4_fp8_shadow_blks_budget", None),
+            )
             sh_blks_bound = 0
             for mod in self.model.modules():
                 if isinstance(mod, HpuQwen4MoeQSAAttention):

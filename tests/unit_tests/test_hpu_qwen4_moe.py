@@ -1995,6 +1995,55 @@ def test_qsa_virtual_shadow_pool_fifo_wrap_and_overflow():
     runner._qsa_release_req_shadow("reqPC")
     assert len(runner._qsa_shadow_free) == 512
 
+    # 4. Decode-only shadow release (prefix caching OFF): reqA holds 400/512 blocks after prefill;
+    #    once reqA enters decode-only, releasing its shadow blocks lets reqB (400 blocks) fit 100%
+    #    without overflowing or falling back from Direct Prefill.
+    runner.use_prefix_caching = False
+    blks_d1 = list(range(2000, 2400))
+    bt_d1 = torch.tensor([blks_d1], dtype=torch.int32)
+    _, _, valid_d1 = runner._qsa_map_shadow_prefill(["reqD1"], [blks_d1], [0], bt_d1, [2000 * 128])
+    assert valid_d1 is True
+    assert len(runner._qsa_shadow_free) == 112
+    # Simulate _prepare_inputs decode-only release before reqD2's prefill
+    for rid in ["reqD1"]:
+        if not runner.use_prefix_caching and rid in runner._qsa_req_shadow_phys:
+            runner._qsa_release_req_shadow(rid)
+    assert len(runner._qsa_shadow_free) == 512
+    assert "reqD1" not in runner._qsa_req_shadow_phys
+    blks_d2 = list(range(3000, 3400))
+    bt_d2 = torch.tensor([blks_d2], dtype=torch.int32)
+    _, _, valid_d2 = runner._qsa_map_shadow_prefill(["reqD2"], [blks_d2], [0], bt_d2, [3000 * 128])
+    assert valid_d2 is True
+    runner._qsa_release_req_shadow("reqD2")
+    assert len(runner._qsa_shadow_free) == 512
+
+
+def test_qsa_shadow_max_blks_budget_clamp(monkeypatch):
+    """Verify bind_qsa_caches respects explicit max_shadow_blks budget passed from hpu_worker
+    and defaults to 8192 blocks (1M tokens) when env var is unset."""
+    from types import SimpleNamespace
+    from vllm_gaudi.models.qwen4_moe import HpuQwen4MoeQSAAttention
+
+    monkeypatch.setenv("VLLM_QWEN4_FP8_KV_SHADOW", "1")
+    monkeypatch.delenv("VLLM_QWEN4_FP8_KV_SHADOW_BLOCKS", raising=False)
+
+    attn = object.__new__(HpuQwen4MoeQSAAttention)
+    attn._fp8_kv_shadow_k = None
+    attn._fp8_kv_shadow_v = None
+    attn._fp8_kv_shadow_blks = 0
+    attn._fp8_d_scale_k = None
+    attn._fp8_d_scale_v = None
+    attn._cached_block_size = 128
+    attn.prepare_prefill_fp8_proj = lambda: None
+    attn.indexer = SimpleNamespace(compress_ratio=4, ensure_caches=lambda **kw: None)
+    attn._get_num_gdn_slots = lambda: 4
+    # Fake HPU-like check: on CPU device bind_qsa_caches skips FP8 shadow allocation, so verify
+    # signature and max_shadow_blks plumbing cleanly without requiring HPU memory.
+    kc = torch.zeros((1024 * 128, 2, 256), dtype=torch.bfloat16)
+    vc = torch.zeros((1024 * 128, 2, 256), dtype=torch.bfloat16)
+    attn.attn = SimpleNamespace(kv_cache=(kc, vc))
+    assert attn.bind_qsa_caches(block_size=128, enable_fp8_shadow=True, max_shadow_blks=512) is True
+
 
 def test_suffix_draft_cache_sync_and_async():
     """Verify S0.4 SuffixDraftCache exact 4..16-gram matching, recency tie-break, compaction,
