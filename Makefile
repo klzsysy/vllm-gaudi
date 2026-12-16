@@ -4,7 +4,7 @@
 #
 # Optional local overrides (gitignored): create `.make.env` in the repo root, e.g.:
 #   IMAGE = docker.io/klzsysy/vllm-gaudi
-#   EXTRA_IMAGES = my.mirror.example/gaudi/vllm-gaudi
+#   STAGING_IMAGE = my.internal.registry/gaudi/vllm-gaudi
 #   PIP_INDEX_URL = https://mirrors.sustech.edu.cn/pypi/web/simple
 
 -include .make.env
@@ -12,9 +12,11 @@
 DOCKER             ?= docker
 DOCKERFILE         ?= Dockerfile.gaudi2
 IMAGE              ?= docker.io/klzsysy/vllm-gaudi
-TAG                ?= gaudi2-1.24.2
-ALSO_LATEST        ?= 1
+STAGING_IMAGE      ?=
 EXTRA_IMAGES       ?=
+TAG                ?= gaudi2-1.24.2
+MODEL_SUFFIX       ?= qwen4
+ALSO_LATEST        ?= 1
 BASE_IMAGE         ?= intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
 VLLM_COMMIT        ?= 937ab3837e9b19af5e79681c800e3c2edd3920e5
 VLLM_VERSION       ?= 0.33.0.dev0
@@ -25,35 +27,43 @@ MAX_JOBS           ?= 4
 DOCKER_BUILD_FLAGS ?=
 PYTHON             ?= python3
 
-PRIMARY_REF        := $(IMAGE):$(TAG)
-ALL_REPOS          := $(IMAGE) $(EXTRA_IMAGES)
-
+TAG_LIST := $(TAG)
+ifneq ($(strip $(MODEL_SUFFIX)),)
+TAG_LIST += $(TAG)-$(MODEL_SUFFIX)
+endif
 ifeq ($(ALSO_LATEST),1)
-ALL_TAGS := $(foreach r,$(ALL_REPOS),$(r):$(TAG) $(r):latest)
-else
-ALL_TAGS := $(foreach r,$(ALL_REPOS),$(r):$(TAG))
+TAG_LIST += latest
 endif
 
-TAG_ARGS := $(foreach t,$(ALL_TAGS),-t $(t))
+PRIMARY_REF  := $(IMAGE):$(TAG)
+PUBLIC_TAGS  := $(foreach s,$(TAG_LIST),$(IMAGE):$(s))
+STAGING_TAGS := $(if $(strip $(STAGING_IMAGE)),$(foreach s,$(TAG_LIST),$(STAGING_IMAGE):$(s)))
+EXTRA_TAGS   := $(foreach r,$(EXTRA_IMAGES),$(foreach s,$(TAG_LIST),$(r):$(s)))
+ALL_TAGS     := $(PUBLIC_TAGS) $(STAGING_TAGS) $(EXTRA_TAGS)
+TAG_ARGS     := $(foreach t,$(ALL_TAGS),-t $(t))
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build docker-build verify docker-verify push docker-push release docker-release tag kernels test
+.PHONY: help build docker-build verify docker-verify tag push push-staging push-public docker-push release docker-release kernels test
 
 help:
 	@echo "vllm-gaudi Gaudi2 build & release targets:"
-	@echo "  make build          Build Docker image ($(PRIMARY_REF) + latest/extra tags)"
+	@echo "  make build          Build Docker image ($(TAG_LIST))"
 	@echo "  make verify         Run offline sanity checks inside the built Docker image"
-	@echo "  make push           Push all configured image tags to registries"
+	@echo "  make tag            Re-tag $(PRIMARY_REF) onto all configured tags"
+	@echo "  make push-staging   Push STAGING_IMAGE tags only (fast internal validation)"
+	@echo "  make push-public    Push IMAGE (Docker Hub) tags only (after validation)"
+	@echo "  make push           Push all configured tags (PUBLIC + STAGING + EXTRA)"
 	@echo "  make release        One-command build -> verify -> push"
-	@echo "  make tag            Re-tag $(PRIMARY_REF) onto latest and EXTRA_IMAGES"
 	@echo "  make kernels        Build 27 Stage 0 TPC-C + Direct 3-Engine kernels locally"
 	@echo "  make test           Run Qwen4 HPU/CPU unit tests locally"
 	@echo ""
 	@echo "Overridable variables (or set in gitignored .make.env):"
 	@echo "  IMAGE=$(IMAGE)"
-	@echo "  TAG=$(TAG)  ALSO_LATEST=$(ALSO_LATEST)"
+	@echo "  STAGING_IMAGE=$(STAGING_IMAGE)"
 	@echo "  EXTRA_IMAGES=$(EXTRA_IMAGES)"
+	@echo "  TAG=$(TAG)  MODEL_SUFFIX=$(MODEL_SUFFIX)  ALSO_LATEST=$(ALSO_LATEST)"
+	@echo "  TAG_LIST=$(TAG_LIST)"
 	@echo "  BASE_IMAGE=$(BASE_IMAGE)"
 	@echo "  VLLM_COMMIT=$(VLLM_COMMIT)"
 	@echo "  PIP_INDEX_URL=$(PIP_INDEX_URL)"
@@ -74,8 +84,8 @@ build:
 		$(DOCKER_BUILD_FLAGS) \
 		$(TAG_ARGS) \
 		.
-	@$(DOCKER) images --format "table {{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Size}}" | head -n 1
-	@for t in $(ALL_TAGS); do \
+	@set -e; \
+	for t in $(ALL_TAGS); do \
 		$(DOCKER) image inspect "$$t" --format "{{.Id}}  $$t  ({{.Architecture}})" | sed 's/^sha256://'; \
 	done
 
@@ -113,6 +123,24 @@ print(f\"[verify] OK: torch={torch.__version__} vllm={vllm.__version__} direct_k
 		       /workspace/vllm-gaudi/build/hpu/libvllm_qwen4_tpc_bundle.so \
 		       /workspace/vllm-gaudi/build/hpu/vllm_qwen4_tpc_bridge.so; \
 	'
+
+push-staging:
+	@if [ -z "$(strip $(STAGING_TAGS))" ]; then \
+		echo "[Makefile] ERROR: STAGING_IMAGE is empty. Pass STAGING_IMAGE=<registry/repo> or set it in .make.env." >&2; \
+		exit 1; \
+	fi
+	@set -e; \
+	for t in $(STAGING_TAGS); do \
+		echo "[Makefile] Pushing staging $$t ..."; \
+		$(DOCKER) push "$$t"; \
+	done
+
+push-public:
+	@set -e; \
+	for t in $(PUBLIC_TAGS); do \
+		echo "[Makefile] Pushing public $$t ..."; \
+		$(DOCKER) push "$$t"; \
+	done
 
 docker-push: push
 push:
