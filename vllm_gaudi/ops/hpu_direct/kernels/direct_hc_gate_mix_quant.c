@@ -268,15 +268,26 @@ void main(tensor s_up_raw, tensor s_down_sc, tensor w_up_sc, tensor s_xn_bf16,
                 v_f32_st_tnsr_partial((int5){gt, 0, 0, 0, 0}, out_sc, sc, 0, 0);
                 float64 inv_s = d_recip_fast(sc);
                 bfloat128 inv_b = v_convert_f32_to_bf16_all_b((float128){inv_s, inv_s}, SW_RHNE, z_bf, 1, 0);
-                const int f8_sw = (native_f8 != 0) ? SW_RHNE : (SW_RHNE | SW_LINEAR);
-                #pragma loop_unroll(1)
-                for (int j = 0; j < 16; j += 4) {
-                    bfloat128 q0 = v_bf16_mul_b(hmq_mix_vlm[j + 0], inv_b, 0, z_bf, 1, 0);
-                    bfloat128 q1 = v_bf16_mul_b(hmq_mix_vlm[j + 1], inv_b, 0, z_bf, 1, 0);
-                    bfloat128 q2 = v_bf16_mul_b(hmq_mix_vlm[j + 2], inv_b, 0, z_bf, 1, 0);
-                    bfloat128 q3 = v_bf16_mul_b(hmq_mix_vlm[j + 3], inv_b, 0, z_bf, 1, 0);
-                    v_f8_st_tnsr((int5){(j + 0) << 7, gt, 0, 0, 0}, out_fp8, v_convert_bf16_to_f8_all_b((bfloat256){q0, q1}, f8_sw, z_f8, 1, 0));
-                    v_f8_st_tnsr((int5){(j + 2) << 7, gt, 0, 0, 0}, out_fp8, v_convert_bf16_to_f8_all_b((bfloat256){q2, q3}, f8_sw, z_f8, 1, 0));
+                if (native_f8 != 0) {
+                    #pragma loop_unroll(1)
+                    for (int j = 0; j < 16; j += 4) {
+                        bfloat128 q0 = v_bf16_mul_b(hmq_mix_vlm[j + 0], inv_b, 0, z_bf, 1, 0);
+                        bfloat128 q1 = v_bf16_mul_b(hmq_mix_vlm[j + 1], inv_b, 0, z_bf, 1, 0);
+                        bfloat128 q2 = v_bf16_mul_b(hmq_mix_vlm[j + 2], inv_b, 0, z_bf, 1, 0);
+                        bfloat128 q3 = v_bf16_mul_b(hmq_mix_vlm[j + 3], inv_b, 0, z_bf, 1, 0);
+                        v_f8_st_tnsr((int5){(j + 0) << 7, gt, 0, 0, 0}, out_fp8, v_convert_bf16_to_f8_all_b((bfloat256){q0, q1}, SW_RHNE, z_f8, 1, 0));
+                        v_f8_st_tnsr((int5){(j + 2) << 7, gt, 0, 0, 0}, out_fp8, v_convert_bf16_to_f8_all_b((bfloat256){q2, q3}, SW_RHNE, z_f8, 1, 0));
+                    }
+                } else {
+                    #pragma loop_unroll(1)
+                    for (int j = 0; j < 16; j += 4) {
+                        bfloat128 q0 = v_bf16_mul_b(hmq_mix_vlm[j + 0], inv_b, 0, z_bf, 1, 0);
+                        bfloat128 q1 = v_bf16_mul_b(hmq_mix_vlm[j + 1], inv_b, 0, z_bf, 1, 0);
+                        bfloat128 q2 = v_bf16_mul_b(hmq_mix_vlm[j + 2], inv_b, 0, z_bf, 1, 0);
+                        bfloat128 q3 = v_bf16_mul_b(hmq_mix_vlm[j + 3], inv_b, 0, z_bf, 1, 0);
+                        v_f8_st_tnsr((int5){(j + 0) << 7, gt, 0, 0, 0}, out_fp8, v_convert_bf16_to_f8_all_b((bfloat256){q0, q1}, SW_RHNE | SW_LINEAR, z_f8, 1, 0));
+                        v_f8_st_tnsr((int5){(j + 2) << 7, gt, 0, 0, 0}, out_fp8, v_convert_bf16_to_f8_all_b((bfloat256){q2, q3}, SW_RHNE | SW_LINEAR, z_f8, 1, 0));
+                    }
                 }
             }
         }

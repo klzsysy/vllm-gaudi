@@ -22,4 +22,6 @@ models/
 cache/
 .env
 .qwen4.env
+.make.env
+Makefile
 .DS_Store

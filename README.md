@@ -374,19 +374,24 @@ docker run --rm -it \
   vllm serve /models/local --host 0.0.0.0 --port 8000
 ```
 
-### 6.4 从源码自行构建镜像
+### 6.4 从源码自行构建镜像（支持 `Makefile` 一键打包）
 
 ```bash
-docker build -f Dockerfile.gaudi2 \
-  -t docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 \
-  .
+# 一键构建（默认打标 docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 与 :latest）
+make build
+
+# 容器内离线自检（验证插件挂载点、Direct 3-Engine 与 27 核 TPC-C 产物）
+make verify
+
+# 一键构建 + 自检 + 推送（可附带 EXTRA_IMAGES 同步推送私有镜像仓，或写入被忽略的 .make.env）
+make release
+# 示例：make release EXTRA_IMAGES=my.registry.example/gaudi/vllm-gaudi
 
 # 如需测试更新的上游 vLLM commit：
-docker build -f Dockerfile.gaudi2 \
-  --build-arg VLLM_COMMIT=<new-commit-sha> \
-  -t docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 \
-  .
+make build VLLM_COMMIT=<new-commit-sha>
 ```
+
+> 也可直接使用原生 `docker build -f Dockerfile.gaudi2 -t docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 .`。
 
 ---
 

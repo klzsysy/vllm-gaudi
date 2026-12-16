@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Intel Gaudi2 (Habana 1.24.2 + PyTorch 2.13.0) image for vllm-gaudi with
-# native Qwen4-35B-A3B VLM + MTP support and 27 precompiled Gaudi2 TPC-C kernels.
+# native Qwen4-35B-A3B VLM + MTP support, Direct 3-Engine runtime (64 Direct
+# TPC-C kernels), and 27 precompiled Stage 0 Gaudi2 TPC-C kernels.
 #
 # Build example:
 #   docker build -f Dockerfile.gaudi2 -t docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2 .
@@ -15,7 +16,7 @@ ARG BASE_IMAGE=intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.0
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="vllm-gaudi (Intel Gaudi2)" \
-      org.opencontainers.image.description="vLLM HPU plugin for Intel Gaudi2 (Habana 1.24.2 / PyTorch 2.13) with native Qwen4-35B-A3B support and 27 precompiled TPC-C kernels." \
+      org.opencontainers.image.description="vLLM HPU plugin for Intel Gaudi2 (Habana 1.24.2 / PyTorch 2.13) with native Qwen4-35B-A3B Direct 3-Engine and TPC-C kernels." \
       org.opencontainers.image.source="https://github.com/klzsysy/vllm-gaudi" \
       org.opencontainers.image.licenses="Apache-2.0"
 
@@ -91,9 +92,11 @@ RUN set -euo pipefail \
                /workspace/vllm-gaudi/build/hpu/build.ninja; \
        fi
 
-# Verify plugin entry points and core imports.
+# Verify plugin entry points, core imports, and prebuilt Direct/TPC artifacts.
 RUN python3 - <<'PY'
 import importlib.metadata as md
+import os
+from pathlib import Path
 import torch
 import habana_frameworks.torch  # noqa: F401
 import vllm
@@ -103,6 +106,19 @@ pp = {ep.name: ep.value for ep in md.entry_points(group="vllm.platform_plugins")
 gp = sorted(ep.name for ep in md.entry_points(group="vllm.general_plugins") if "hpu" in ep.name)
 assert pp.get("hpu") == "vllm_gaudi:register", f"Missing hpu platform plugin: {pp}"
 assert len(gp) == 4, f"Expected 4 HPU general plugins, got: {gp}"
+if os.environ.get("BUILD_QWEN4_TPC", "1") == "1":
+    bdir = Path("/workspace/vllm-gaudi/build/hpu")
+    for rel in (
+        "libvllm_qwen4_tpc_bundle.so",
+        "vllm_qwen4_tpc_bridge.so",
+        "_vllm_qwen4_direct.so",
+        "vllm_mme_desc_gen",
+    ):
+        p = bdir / rel
+        assert p.is_file() and p.stat().st_size > 0, f"Missing build artifact: {p}"
+    dk = sorted((bdir / "direct_kernels").glob("*.o"))
+    assert len(dk) >= 60, f"Expected >=60 Direct TPC-C .o kernels, got {len(dk)}"
+    print(f"OK: Direct artifacts verified ({len(dk)} direct_kernels/*.o)")
 print(f"OK: torch={torch.__version__} vllm={vllm.__version__} vllm_gaudi={md.version('vllm_gaudi')}")
 print(f"OK: platform_plugins={pp}")
 print(f"OK: hpu general_plugins={gp}")
@@ -117,6 +133,7 @@ ENV PT_HPU_LAZY_MODE=0 \
     GC_KERNEL_PATH=/workspace/vllm-gaudi/build/hpu/libvllm_qwen4_tpc_bundle.so \
     VLLM_QWEN4_DIRECT_ENGINE=1 \
     VLLM_QWEN4_DIRECT_PREFILL=1 \
+    VLLM_QWEN4_MME_DESC_CACHE=/cache/vllm-gaudi-qwen4/mme_descs \
     SCAL_CFG_FILE_PATH=/workspace/vllm-gaudi/vllm_gaudi/ops/hpu_direct/scal_vllm_direct.json \
     SCAL_CONFIG_FILE_PATH=/workspace/vllm-gaudi/vllm_gaudi/ops/hpu_direct/scal_vllm_direct.json \
     VLLM_QWEN4_MOE_TRANSPOSED=1 \
@@ -132,7 +149,7 @@ ENV PT_HPU_LAZY_MODE=0 \
     HOST=0.0.0.0 \
     PORT=8000
 
-RUN mkdir -p /models /cache/vllm-gaudi-qwen4/recipes /cache/vllm-gaudi-qwen4/vllm /root/.cache/huggingface
+RUN mkdir -p /models /cache/vllm-gaudi-qwen4/recipes /cache/vllm-gaudi-qwen4/vllm /cache/vllm-gaudi-qwen4/mme_descs /root/.cache/huggingface
 
 EXPOSE 8000
 
