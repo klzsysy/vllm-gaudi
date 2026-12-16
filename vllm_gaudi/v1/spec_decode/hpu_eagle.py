@@ -489,12 +489,16 @@ class HpuEagleProposer(EagleProposer):
 
         qsa_block_table_device = None
         qsa_logical_positions_device = None
+        qsa_max_active_blks_cpu = None
         if is_qwen4:
             qsa_blk_bucket = max(16, int(block_table_cpu_tensor.shape[1]))
             qsa_bt_cpu = torch.zeros((batch_size, qsa_blk_bucket), dtype=torch.int32)
+            max_act = 1
             for row_i, bt in enumerate(block_tables_list[:batch_size]):
                 if bt:
                     n_copy = min(len(bt), qsa_blk_bucket)
+                    if n_copy > max_act:
+                        max_act = n_copy
                     qsa_bt_cpu[row_i, :n_copy] = torch.tensor(
                         [max(0, int(b)) for b in bt[:n_copy]], dtype=torch.int32)
             qsa_pos_cpu = clamped_positions.to(torch.int32).clone()
@@ -502,6 +506,7 @@ class HpuEagleProposer(EagleProposer):
                 qsa_pos_cpu[num_seq:] = -1
             qsa_block_table_device = async_h2d_copy(qsa_bt_cpu, dtype=torch.int32, device=self.device)
             qsa_logical_positions_device = async_h2d_copy(qsa_pos_cpu, dtype=torch.int32, device=self.device)
+            qsa_max_active_blks_cpu = torch.tensor([max_act], dtype=torch.int32, device="cpu")
 
         common_attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
             block_list=block_list_device,
@@ -520,6 +525,7 @@ class HpuEagleProposer(EagleProposer):
             store_indices_tensor=store_indices_tensor,
             qsa_block_table=qsa_block_table_device,
             qsa_logical_positions=qsa_logical_positions_device,
+            qsa_max_active_blks_cpu=qsa_max_active_blks_cpu,
         )
 
         return common_attn_metadata

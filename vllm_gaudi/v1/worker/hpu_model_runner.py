@@ -736,6 +736,86 @@ class AsyncHPUModelRunnerOutput(AsyncModelRunnerOutput):
         return self._model_runner_output.kv_connector_output
 
 
+class _DirectAsyncCopyEvent:
+    """Drop-in event for Direct 3-Engine Host PMMU async output (zero torch.hpu.Event / D2H ops!)."""
+
+    def __init__(
+        self,
+        decode_engine,
+        ticket,
+        num_decodes: int,
+        width: int,
+        keep_alive_tensors: tuple,
+    ):
+        self._decode_engine = decode_engine
+        self._ticket = ticket
+        self._num_decodes = num_decodes
+        self._width = width
+        self._keep_alive_tensors: Optional[tuple] = keep_alive_tensors
+        with torch.inference_mode(False):
+            self.sampled_cpu = torch.empty((num_decodes, width), dtype=torch.int32)
+        self.num_valid_list: Optional[list[int]] = None
+        self._done = False
+
+    def synchronize(self) -> None:
+        if self._done:
+            return
+        res = self._decode_engine.wait_fused_greedy_async(self._ticket)
+        n_elem = self._num_decodes * self._width
+        self.sampled_cpu.numpy().reshape(-1)[:] = res.sampled[:n_elem]
+        self.num_valid_list = list(res.num_valid[:self._num_decodes])
+        self._keep_alive_tensors = None
+        self._done = True
+
+
+class AsyncDirectModelRunnerOutput(AsyncModelRunnerOutput):
+    """Zero-PyTorch-D2H async output wrapper for pipelined Direct 3-Engine Fused Greedy Decode."""
+
+    def __init__(
+        self,
+        model_runner_output: ModelRunnerOutput,
+        decode_engine,
+        ticket,
+        num_decodes: int,
+        width: int,
+        invalid_req_indices: list[int],
+        keep_alive_tensors: tuple,
+        on_output: Optional[Callable[[list[list[int]], Optional[list[int]]], None]] = None,
+        want_resume: bool = False,
+    ):
+        self._model_runner_output = model_runner_output
+        self._invalid_req_indices = invalid_req_indices
+        self._on_output = on_output
+        self._want_resume = want_resume
+        self._async_copy_ready_event = _DirectAsyncCopyEvent(
+            decode_engine=decode_engine,
+            ticket=ticket,
+            num_decodes=num_decodes,
+            width=width,
+            keep_alive_tensors=keep_alive_tensors,
+        )
+        self._sampled_token_ids_cpu = self._async_copy_ready_event.sampled_cpu
+
+    def get_output(self) -> ModelRunnerOutput:
+        self._async_copy_ready_event.synchronize()
+        valid_sampled_token_ids = [
+            [t for t in row if t != PLACEHOLDER_TOKEN_ID]
+            for row in self._sampled_token_ids_cpu.tolist()
+        ]
+        for i in self._invalid_req_indices:
+            if i < len(valid_sampled_token_ids):
+                valid_sampled_token_ids[i].clear()
+        if self._on_output is not None:
+            resume = self._async_copy_ready_event.num_valid_list if self._want_resume else None
+            self._on_output(valid_sampled_token_ids, resume)
+        output = self._model_runner_output
+        output.sampled_token_ids[:len(valid_sampled_token_ids)] = valid_sampled_token_ids
+        return output
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self._model_runner_output.kv_connector_output
+
+
 @dataclass
 class PromptDecodeInfo:
     prompt_req_ids: list[str]
@@ -1448,8 +1528,9 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
         'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets', 'num_real_input_reqs',
         'qsa_block_table', 'qsa_logical_positions', 'qsa_seq_lens', 'qsa_max_vis_grp_cpu', 'qsa_max_phys_blk_cpu',
-        'qsa_shadow_block_table', 'qsa_shadow_slot_mapping', 'qsa_shadow_valid_cpu', 'ple_token_ids_cpu',
-        'ple_query_lens_cpu', 'ple_load_slots_cpu', 'ple_store_slots_cpu', 'ple_has_init_cpu'
+        'qsa_shadow_block_table', 'qsa_shadow_slot_mapping', 'qsa_shadow_valid_cpu', 'qsa_context_lens_cpu',
+        'qsa_max_active_blks_cpu', 'ple_token_ids_cpu', 'ple_query_lens_cpu', 'ple_load_slots_cpu',
+        'ple_store_slots_cpu', 'ple_has_init_cpu'
     ])
     return attention_metadata
 
@@ -2325,6 +2406,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 src_cols.append(self._mamba_state_col[req_id])
         if not rows:
             return num_valid
+        if getattr(self, "_qwen4_direct_adapter", None) is not None:
+            self._qwen4_direct_adapter.decode_engine.wait_all_async()
 
         # The plan of every pair, on the host; pair p = delta * width + valid - 1.
         width = spread + 1
@@ -2629,18 +2712,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             p_rv = prev_resume_valid_all.index_select(0, safe_prev)
             resume_valid = torch.where(in_prev, p_rv, host_nv)
 
-            delta_rows = delta.view(B, 1).expand(B, S).reshape(BS)
-            positions_dev = (pos_raw - delta_rows).clamp(min=0).view(BS, 1).long()
+            delta_2d = delta.view(B, 1)
+            # Avoid Gaudi2 Synapse stride-0 expand(1, S).reshape(S) miscompile at B=1:
+            # use 2D broadcasting (B, S) - (B, 1) and materialize delta_rows with repeat(1, S).
+            positions_i32 = (pos_raw.view(B, S) - delta_2d).clamp(min=0).reshape(BS, 1)
+            positions_dev = positions_i32.long()
             qsa_pos_dev = torch.where(
                 qsa_pos_raw >= 0,
-                (qsa_pos_raw - delta.view(B, 1)).clamp(min=0),
+                (qsa_pos_raw - delta_2d).clamp(min=0),
                 qsa_pos_raw,
             )
-            slot_map_dev = slot_vars.gather(0, delta_rows.long().view(1, BS)).view(BS, 1).long()
+            delta_rows = delta_2d.repeat(1, S).reshape(1, BS).long()
+            slot_map_i32 = slot_vars.gather(0, delta_rows).view(BS, 1)
+            slot_map_dev = slot_map_i32.long()
 
             offsets = (resume_valid - 1).clamp(min=0)
             mamba_spec_load = mamba_cands.gather(
-                2, offsets.long().view(1, B, 1).expand(G, B, 1)
+                2, offsets.long().view(1, B, 1).repeat(G, 1, 1)
             ).squeeze(2)
             mamba_conv_off = offsets.to(torch.int32)
 
@@ -2674,6 +2762,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 tgt_idx,
                 bon_idx,
                 log_idx,
+                positions_i32,
+                slot_map_i32,
             )
 
         if torch.device(self.device).type == "hpu" and not getattr(self.vllm_config.model_config, "enforce_eager", False):
@@ -4605,6 +4695,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         qsa_shadow_block_table_t = None
         qsa_shadow_slot_mapping_t = None
         qsa_shadow_valid_cpu = None
+        qsa_context_lens_cpu = None
         ple_token_ids_cpu = None
         ple_query_lens_cpu = None
         ple_load_slots_cpu = None
@@ -4647,6 +4738,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 qsa_shadow_block_table_t = async_h2d_copy(sh_bt_cpu, dtype=torch.int32)
                 qsa_shadow_slot_mapping_t = async_h2d_copy(sh_slots_cpu, dtype=torch.int64)
                 qsa_shadow_valid_cpu = torch.tensor([1 if sh_valid else 0], dtype=torch.int32, device='cpu')
+            qsa_context_lens_cpu = torch.tensor(context_lens, dtype=torch.int32, device='cpu')
             ple_token_ids_cpu = torch.tensor(token_ids, dtype=torch.int32, device='cpu')
             ple_query_lens_cpu = torch.tensor(query_lens, dtype=torch.int32, device='cpu')
             if self.num_mamba_like_layers > 0:
@@ -4709,6 +4801,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_shadow_block_table=qsa_shadow_block_table_t,
             qsa_shadow_slot_mapping=qsa_shadow_slot_mapping_t,
             qsa_shadow_valid_cpu=qsa_shadow_valid_cpu,
+            qsa_context_lens_cpu=qsa_context_lens_cpu,
             ple_token_ids_cpu=ple_token_ids_cpu,
             ple_query_lens_cpu=ple_query_lens_cpu,
             ple_load_slots_cpu=ple_load_slots_cpu,
@@ -4975,25 +5068,54 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 if num_tokens_per_req[req_i] < S:
                     qsa_pos_cpu[req_i, num_tokens_per_req[req_i]:] = -1
 
-            # 2. Shifted slot_mapping variants on CPU.
-            real_tokens = torch.zeros((B, S), dtype=torch.bool)
-            real_tokens[:num_decodes] = (
-                torch.arange(S)[None, :] < torch.tensor(num_tokens_per_req[:num_decodes])[:, None]
+            # 2. Vectorized shifted slot_mapping variants on CPU (single broadcast gather, ~5x faster than loop!).
+            real_tokens = (
+                torch.arange(S)[None, :] < torch.tensor(num_tokens_per_req, dtype=torch.int64)[:, None]
             )
-            slot_variants_cpu = torch.stack(
-                [slot_mapping] + [
-                    self._shifted_slot_mapping(
-                        slot_mapping, padded_index, real_tokens, block_table_cpu_tensor,
-                        num_decodes, shift, decode_block_size
-                    )
-                    for shift in range(1, NS)
-                ],
-                dim=0,
-            ).reshape(NS * BS).to(torch.int32)
+            if num_decodes < B:
+                real_tokens[num_decodes:] = False
+            if NS > 1:
+                shifts = torch.arange(1, NS, dtype=padded_index.dtype)[:, None, None]
+                sh_pos = (padded_index[None, :num_decodes, :] - shifts).clamp(min=0)
+                sh_blk = torch.gather(
+                    block_table_cpu_tensor[:num_decodes].unsqueeze(0).expand(NS - 1, -1, -1),
+                    dim=2,
+                    index=(sh_pos // decode_block_size).long(),
+                )
+                if defrag_active:
+                    sh_blk.apply_(self._resolve_block)
+                sh_slots_real = sh_blk * decode_block_size + (sh_pos % decode_block_size)
+                sh_variants = slot_mapping.unsqueeze(0).expand(NS - 1, B, S).clone()
+                real_dec = real_tokens[:num_decodes].unsqueeze(0)
+                sh_variants[:, :num_decodes, :] = torch.where(
+                    real_dec, sh_slots_real.to(slot_mapping.dtype), sh_variants[:, :num_decodes, :]
+                )
+                slot_variants_cpu = torch.cat([slot_mapping.unsqueeze(0), sh_variants], dim=0).reshape(NS * BS).to(torch.int32)
+            else:
+                slot_variants_cpu = slot_mapping.reshape(BS).to(torch.int32)
 
-            # 3. Mamba / GDN state indices & candidate slots on CPU (reuse slots when prefix caching is off).
+            # 3. Mamba / GDN state indices & candidate slots on CPU (O(1) compact fast path when prefix caching is off!).
             groups_m = self._mamba_spec_group_ids
-            if self.use_prefix_caching:
+            num_kv_groups = len(self.input_batch.block_table.block_tables)
+            if (not self.use_prefix_caching and self._compact_gdn_group_ids
+                    and all(gid in self._compact_gdn_group_ids for gid in groups_m)):
+                spec_w = self._compact_gdn_spec_width
+                n_gdn_g = self._num_gdn_groups
+                pad_id = self._MAMBA_PAD_BLOCK_ID
+                mamba_cands_cpu = torch.full((num_kv_groups, B, NS), pad_id, dtype=torch.int32)
+                base_slots = torch.tensor([self._gdn_req_to_base_slot[rid] for rid in req_ids_dec], dtype=torch.int32)
+                cols_t = torch.arange(NS, dtype=torch.int32).clamp(max=max(0, spec_w - 1))
+                for g_id in groups_m:
+                    g_off = self._compact_gdn_group_offset[g_id]
+                    if spec_w > 1:
+                        mamba_cands_cpu[g_id, :num_decodes, :] = (
+                            (base_slots[:, None] * spec_w + cols_t[None, :]) * n_gdn_g + g_off + 1
+                        )
+                    else:
+                        mamba_cands_cpu[g_id, :num_decodes, :] = (base_slots * n_gdn_g + g_off + 1)[:, None]
+                spec_store_cpu = mamba_cands_cpu
+                load_state_indices_cpu = store_state_indices_cpu = mamba_cands_cpu[:, :, 0]
+            elif self.use_prefix_caching:
                 spec_window_cols = self._mamba_spec_window_cols(req_indices, context_lens, num_scheduled_tokens)
                 prev_cols_m, curr_cols_m = spec_window_cols
                 mamba_cands_cpu = torch.stack(
@@ -5013,7 +5135,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 load_state_indices_cpu = mamba_cands_cpu[:, :, 0]
                 store_state_indices_cpu = spec_store_cpu[:, :, 0]
             else:
-                # Without prefix caching, prev_cols == curr_cols == [0]*num_decodes -> build ONCE!
                 zeros_r = [0] * num_decodes
                 mamba_cands_cpu = torch.stack(
                     [
@@ -5082,7 +5203,244 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     target_idx_list.extend([-1] * pad_t)
             logits_indices_cpu = torch.tensor(logits_idx_list, dtype=torch.int32)
 
-            # 5. Pack ALL metadata into ONE contiguous int32 tensor -> ONE H2D DMA -> ONE compiled HPU graph!
+            # 5. Fast check for Pure Direct Fused Greedy Decode (skips PyTorch _prep_hpu_impl graph completely!).
+            is_identity_logits = all(int(n_tok) == S for n_tok in num_sampled_tokens_np)
+            direct_adapter = getattr(self, "_qwen4_direct_adapter", None)
+            ib = self.input_batch
+            _, _, _, _direct_scratch_base = self._get_qwen4_direct_gids()
+            from vllm_gaudi.v1.sample.hpu_rejection_sampler import (
+                has_active_non_argmax_logitsprocs as _has_active_non_argmax_lp,
+            )
+            _no_active_non_argmax_lp = not _has_active_non_argmax_lp(ib.logitsprocs)
+            _direct_use_topkp = False
+            _direct_temps: list[float] = []
+            _direct_topks: list[int] = []
+            _direct_topps: list[float] = []
+            if ib.all_greedy:
+                _direct_sampling_ok = True
+            elif (
+                os.environ.get("VLLM_QWEN4_DIRECT_FUSED_NONGREEDY", "1") != "0"
+                and not ib.generators
+                and direct_adapter is not None
+                and (int(direct_adapter.cfg.vocab_size) % 128) == 0
+                and int(direct_adapter.cfg.vocab_size) <= 524288
+            ):
+                _direct_sampling_ok = True
+                for rid in req_ids_dec:
+                    sp = self.requests[rid].sampling_params
+                    t_val = float(sp.temperature)
+                    if t_val < 1e-5:
+                        _direct_temps.append(0.0)
+                        _direct_topks.append(1)
+                        _direct_topps.append(1.0)
+                    else:
+                        tk_val = int(sp.top_k)
+                        tp_val = float(sp.top_p)
+                        mp_val = float(getattr(sp, "min_p", 0.0) or 0.0)
+                        if not (1 <= tk_val <= 64) or not (0.0 < tp_val <= 1.0) or mp_val > 0.0:
+                            _direct_sampling_ok = False
+                            break
+                        _direct_temps.append(t_val)
+                        _direct_topks.append(tk_val)
+                        _direct_topps.append(tp_val)
+                if _direct_sampling_ok:
+                    while len(_direct_temps) < B:
+                        _direct_temps.append(0.0)
+                        _direct_topks.append(1)
+                        _direct_topps.append(1.0)
+                    _direct_use_topkp = True
+            else:
+                _direct_sampling_ok = False
+            can_direct_fused_greedy = (
+                is_identity_logits
+                and direct_adapter is not None
+                and direct_adapter.cfg.mtp.enabled
+                and direct_adapter._lm_head_f8 is not None
+                and hasattr(direct_adapter.decode_engine, "run_fused_greedy_decode")
+                and os.environ.get("VLLM_QWEN4_DIRECT_FUSED_GREEDY", "1") != "0"
+                and not self.warmup_mode
+                and not self.lora_config
+                and not defrag_active
+                and 1 <= B <= 16
+                and 1 <= S <= 4
+                and 1 <= BS <= 64
+                and S == K + 1
+                and 1 <= G <= 4
+                and get_tensor_model_parallel_world_size() == 1
+                and get_pp_group().is_first_rank
+                and get_pp_group().is_last_rank
+                and _direct_sampling_ok
+                and ib.no_penalties
+                and ib.no_allowed_token_ids
+                and not ib.bad_words_token_ids
+                and ib.max_num_logprobs is None
+                and not ib.logprob_token_ids
+                and _no_active_non_argmax_lp
+                and (ib.thinking_budget_state_holder is None
+                     or not ib.thinking_budget_state_holder.has_tracked_requests())
+                and not getattr(scheduler_output, "structured_output_request_ids", None)
+                and not any(
+                    getattr(self.requests[rid].sampling_params, "structured_outputs", None) is not None
+                    for rid in req_ids_dec
+                )
+                and _direct_scratch_base > 0
+            )
+            if (not can_direct_fused_greedy
+                    and os.environ.get("VLLM_QWEN4_DIRECT_PROFILE", "0") == "1"
+                    and not getattr(self, "_qwen4_direct_miss_logged", False)):
+                self._qwen4_direct_miss_logged = True
+                logger.info(
+                    "[DIRECT_PROF] FusedGreedy miss: id_logits=%s adapter=%s greedy=%s nopen=%s "
+                    "noallow=%s nobad=%s maxlp=%s lptok=%s argmax_inv=%s think=%s scratch=%d B=%d S=%d K=%d G=%d",
+                    is_identity_logits, direct_adapter is not None, ib.all_greedy, ib.no_penalties,
+                    ib.no_allowed_token_ids, not ib.bad_words_token_ids, ib.max_num_logprobs,
+                    bool(ib.logprob_token_ids), _no_active_non_argmax_lp,
+                    ib.thinking_budget_state_holder is None
+                    or not ib.thinking_budget_state_holder.has_tracked_requests(),
+                    _direct_scratch_base, B, S, K, G,
+                )
+            if can_direct_fused_greedy:
+                # 5A. QSA block table on HPU (reused when unchanged, 99% of steps -> zero H2D!)
+                bt_obj = self.input_batch.block_table[self._get_attention_group_id_for_hybrid()]
+                max_cols = int(block_table_cpu_tensor.shape[1])
+                fixed_qsa_blks = max(16, max_cols)
+                nb_per_row = bt_obj.num_blocks_per_row
+                n_list = [
+                    max(1, min(max(int(nb_per_row[r]) if r < len(nb_per_row) else 0,
+                                   int(num_blocks[r]) if r < len(num_blocks) else 1), max_cols))
+                    for r in range(num_decodes)
+                ]
+                bt_sig = (
+                    B,
+                    fixed_qsa_blks,
+                    tuple(req_ids_dec),
+                    tuple(n_list),
+                    tuple(int(block_table_cpu_tensor[r, 0]) for r in range(num_decodes)),
+                    tuple(int(block_table_cpu_tensor[r, n_list[r] - 1]) for r in range(num_decodes)),
+                )
+                qsa_bt_copied = False
+                if (bt_sig == getattr(self, "_qsa_bt_hpu_sig", None)
+                        and getattr(self, "_qsa_bt_hpu_tensor", None) is not None):
+                    qsa_block_table_t = self._qsa_bt_hpu_tensor
+                else:
+                    qsa_buf_cache = getattr(self, "_qsa_bt_cpu_cache", None)
+                    if qsa_buf_cache is None:
+                        qsa_buf_cache = {}
+                        self._qsa_bt_cpu_cache = qsa_buf_cache
+                    buf_key = (B, fixed_qsa_blks)
+                    qsa_bt_cpu = qsa_buf_cache.get(buf_key)
+                    if qsa_bt_cpu is None:
+                        qsa_bt_cpu = torch.zeros(buf_key, dtype=torch.int32)
+                        qsa_buf_cache[buf_key] = qsa_bt_cpu
+                    else:
+                        qsa_bt_cpu.zero_()
+                    for req_i, n_i in enumerate(n_list):
+                        qsa_bt_cpu[req_i, :n_i] = block_table_cpu_tensor[req_i, :n_i]
+                    qsa_bt_cpu[:num_decodes].clamp_(min=0)
+                    qsa_block_table_t = async_h2d_copy(qsa_bt_cpu, dtype=torch.int32)
+                    self._qsa_bt_hpu_sig = bt_sig
+                    self._qsa_bt_hpu_tensor = qsa_block_table_t
+                    qsa_bt_copied = True
+
+                direct_packed_cpu = torch.cat([
+                    prev_rows_cpu,
+                    prev_nd_cpu,
+                    host_nv_cpu,
+                    pos_flat_cpu,
+                    qsa_pos_cpu.reshape(BS),
+                    slot_variants_cpu,
+                    mamba_cands_cpu.reshape(G * B * NS),
+                    spec_store_cpu.reshape(G * B * S),
+                    token_ids_2d_cpu.reshape(BS).to(torch.int32),
+                    draft_mask_cpu.reshape(BK),
+                ], dim=0).contiguous()
+
+                prev_sampled = self.input_batch.prev_sampled_token_ids
+                assert prev_sampled is not None
+                prev_nv_hpu = self._async_spec_prev_num_valid
+                prev_rv_hpu = (
+                    self._async_spec_prev_resume_valid
+                    if self._async_spec_prev_resume_valid is not None
+                    else prev_nv_hpu
+                )
+                active_blks = max(n_list, default=1)
+                max_lpos_p = int(padded_index[:num_decodes, -1].max().item()) if num_decodes > 0 else 0
+                need_extra_blk = ((max_lpos_p + K + 1) // decode_block_size + 1) > active_blks
+                mtp_eff_blks = max(1, min(active_blks + (1 if need_extra_blk else 0), fixed_qsa_blks))
+
+                attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
+                    block_list=None,
+                    block_usage=None,
+                    block_groups=None,
+                    input_positions=None,
+                    slot_mapping=None,
+                    block_size=decode_block_size,
+                    window_block_list=None,
+                    window_block_usage=None,
+                    window_block_groups=None,
+                    chunked_block_list=None,
+                    chunked_block_usage=None,
+                    chunked_block_groups=None,
+                    qsa_block_table=qsa_block_table_t,
+                    qsa_max_active_blks_cpu=torch.tensor([active_blks], dtype=torch.int32, device='cpu'),
+                )
+                if _direct_use_topkp:
+                    _rng = getattr(self, "_qwen4_direct_rng", None)
+                    if _rng is None:
+                        _rng = np.random.default_rng()
+                        self._qwen4_direct_rng = _rng
+                    _u_acc = _rng.uniform(1e-7, 1.0 - 1e-7, size=BS).astype(np.float32).tolist()
+                    _u_samp = _rng.uniform(1e-7, 1.0 - 1e-7, size=BS).astype(np.float32).tolist()
+                else:
+                    _u_acc = []
+                    _u_samp = []
+                attn_metadata.qwen4_identity_logits_indices = True
+                attn_metadata._qwen4_direct_greedy_bundle = {
+                    "B": B,
+                    "V": S,
+                    "K": K,
+                    "G": G,
+                    "max_blks": active_blks,
+                    "mtp_eff_blks": mtp_eff_blks,
+                    "bt_stride": fixed_qsa_blks,
+                    "block_size": int(decode_block_size),
+                    "packed_cpu": direct_packed_cpu,
+                    "prev_sampled": prev_sampled,
+                    "prev_nv": prev_nv_hpu,
+                    "prev_rv": prev_rv_hpu,
+                    "prev_drafts": drafts_hpu,
+                    "has_drafts": has_drafts_hpu,
+                    "qsa_bt": qsa_block_table_t,
+                    "qsa_bt_copied": qsa_bt_copied,
+                    "num_draft_tokens": num_draft_tokens_np.tolist(),
+                    "use_topkp": _direct_use_topkp,
+                    "temp": _direct_temps,
+                    "top_k": _direct_topks,
+                    "top_p": _direct_topps,
+                    "rand_u_acc": _u_acc,
+                    "rand_u_samp": _u_samp,
+                }
+                spec_decode_metadata = SpecDecodeMetadata(
+                    draft_token_ids=None,
+                    num_draft_tokens=num_draft_tokens_np.tolist(),
+                    cu_num_draft_tokens=None,
+                    cu_num_sampled_tokens=None,
+                    target_logits_indices=None,
+                    bonus_logits_indices=None,
+                    logits_indices=logits_indices_cpu,
+                )
+                return DecodeInputData(
+                    num_decodes=num_decodes,
+                    token_ids=direct_packed_cpu[:BS].view(BS, 1),
+                    position_ids=direct_packed_cpu[:BS].view(BS, 1),
+                    logits_indices=logits_indices_cpu,
+                    attn_metadata=attn_metadata,
+                    spec_decode_metadata=spec_decode_metadata,
+                )
+
+            # 5B. Pack ALL metadata into ONE contiguous int32 tensor -> ONE H2D DMA -> ONE compiled HPU graph!
+            if direct_adapter is not None:
+                direct_adapter.decode_engine.wait_all_async()
             packed_cpu = torch.cat([
                 prev_rows_cpu,
                 prev_nd_cpu,
@@ -5146,6 +5504,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 target_logits_indices_device,
                 bonus_logits_indices_device,
                 logits_indices_device,
+                positions_i32_device,
+                slot_map_i32_device,
             ) = prep_fn(packed_hpu, prev_sampled_pad, prev_nv_pad, prev_rv_pad, drafts_pad)
             self._async_spec_delta = delta
 
@@ -5204,6 +5564,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
             ple_has_init_cpu = torch.zeros(B, dtype=torch.bool, device='cpu')
             ple_has_init_cpu[:num_decodes] = True
+            qsa_max_active_blks_cpu = torch.tensor(
+                [max(n_list, default=1)], dtype=torch.int32, device='cpu'
+            )
             attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
                 block_list=None,
                 block_usage=None,
@@ -5230,12 +5593,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 qsa_logical_positions=qsa_logical_positions_t,
                 qsa_seq_lens=None,
                 qsa_max_vis_grp_cpu=None,
+                qsa_max_active_blks_cpu=qsa_max_active_blks_cpu,
                 ple_token_ids_cpu=token_ids_2d_cpu.to(torch.int32),
                 ple_query_lens_cpu=torch.tensor(num_tokens_per_req, dtype=torch.int32, device='cpu'),
                 ple_load_slots_cpu=load_state_indices_cpu,
                 ple_store_slots_cpu=spec_store_cpu,
                 ple_has_init_cpu=ple_has_init_cpu,
             )
+            attn_metadata.qwen4_positions_i32 = positions_i32_device
+            attn_metadata.qwen4_slot_mapping_i32 = slot_map_i32_device
+            if is_identity_logits:
+                attn_metadata.qwen4_identity_logits_indices = True
             return DecodeInputData(
                 num_decodes=num_decodes,
                 token_ids=token_ids_device,
@@ -5252,7 +5620,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             delta, num_valid_prev, resume_valid_prev = self._async_spec_shift(self.input_batch.req_ids[:num_decodes],
                                                                               padded_batch_size)
             self._async_spec_delta = delta
-            delta_rows = delta.view(-1, 1).expand(-1, num_tokens).reshape(-1)
+            delta_rows = delta.view(-1, 1).repeat(1, num_tokens).reshape(-1)
             real_tokens = torch.zeros((padded_batch_size, num_tokens), dtype=torch.bool)
             real_tokens[:num_decodes] = (torch.arange(num_tokens)[None, :]
                                          < torch.tensor(num_tokens_per_req[:num_decodes])[:, None])
@@ -5537,6 +5905,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         qsa_seq_lens_t = None
         qsa_max_vis_grp_cpu = None
         qsa_max_phys_blk_cpu = None
+        qsa_shadow_block_table_t = None
+        qsa_shadow_slot_mapping_t = None
+        qsa_shadow_valid_cpu = None
+        qsa_max_active_blks_cpu = None
         ple_token_ids_cpu = None
         ple_query_lens_cpu = None
         ple_load_slots_cpu = None
@@ -5561,13 +5933,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             else:
                 qsa_bt_cpu.zero_()
             nb_per_row = bt_obj.num_blocks_per_row
+            max_active_blks = 1
             for req_i in range(num_decodes):
                 n_alloc = int(nb_per_row[req_i]) if req_i < len(nb_per_row) else 0
                 n_need = int(num_blocks[req_i]) if req_i < len(num_blocks) else 1
                 n_i = max(1, min(max(n_alloc, n_need), max_cols))
+                if n_i > max_active_blks:
+                    max_active_blks = n_i
                 qsa_bt_cpu[req_i, :n_i] = block_table_cpu_tensor[req_i, :n_i]
                 if defrag_active:
                     qsa_bt_cpu[req_i, :n_i].apply_(self._resolve_block)
+            qsa_max_active_blks_cpu = torch.tensor([max_active_blks], dtype=torch.int32, device='cpu')
             qsa_bt_cpu[:num_decodes].clamp_(min=0)
             qsa_block_table_t = async_h2d_copy(qsa_bt_cpu, dtype=torch.int32)
 
@@ -5629,12 +6005,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_shadow_block_table=qsa_shadow_block_table_t,
             qsa_shadow_slot_mapping=qsa_shadow_slot_mapping_t,
             qsa_shadow_valid_cpu=qsa_shadow_valid_cpu,
+            qsa_max_active_blks_cpu=qsa_max_active_blks_cpu,
             ple_token_ids_cpu=ple_token_ids_cpu,
             ple_query_lens_cpu=ple_query_lens_cpu,
             ple_load_slots_cpu=ple_load_slots_cpu,
             ple_store_slots_cpu=ple_store_slots_cpu,
             ple_has_init_cpu=ple_has_init_cpu,
         )
+        if (
+            self.is_qwen4
+            and num_tokens == 1
+            and num_decodes == padded_batch_size
+            and spec_decode_metadata is None
+        ):
+            attn_metadata.qwen4_identity_logits_indices = True
 
         return DecodeInputData(num_decodes=num_decodes,
                                token_ids=token_ids_device,
@@ -5962,8 +6346,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             non_flattened_hidden_states = hidden_states
             aux_hidden_states = None
 
-        hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
-        hidden_states = hidden_states[logits_indices]
+        if hidden_states.ndim != 2:
+            hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+        if not getattr(attn_metadata, "qwen4_identity_logits_indices", False):
+            hidden_states = hidden_states[logits_indices]
         LoraMask.setLoraMask(lora_logits_mask)
         with self.profiler.record_event('internal', ('compute_logits'
                                                      f'{batch_size}_'
@@ -6769,6 +7155,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         ######################### PREFILLS #########################
         if num_prefills > 0:
+            if getattr(self, "_qwen4_direct_adapter", None) is not None:
+                self._qwen4_direct_adapter.decode_engine.wait_all_async()
             htorch.core.mark_step()
             for idx, (req_id, prompt_len, token_ids, position_ids, attn_metadata, logits_indices,
                       logits_requests) in enumerate(zip(*shallow_tuple(prefill_data))):
@@ -6883,117 +7271,279 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         ######################### DECODES #########################
         # Decodes run as one single batch with [padded_decode_bs, 1]
+        direct_fused_num_valid_hpu: Optional[torch.Tensor] = None
+        direct_async_ticket = None
+        direct_async_keep_alive: Optional[tuple] = None
+        direct_async_width = 0
+        step_was_direct_pure = False
         if num_decodes > 0:
             assert decode_data is not None
-            lora_mask, lora_logits_mask = self._configure_lora(decode_data.token_ids, self.requests,
-                                                               pd_info.decode_req_ids, False)
-            self.event_start = self.profiler.get_timestamp_us()
-            self.profiler.start("internal", "decode")
-            htorch.core.mark_step()
-            non_flattened_hidden_states, aux_hidden_states, \
-                sample_hidden_states, logits_device = \
-                    self._execute_model_generic(
-                decode_data.token_ids,
-                decode_data.position_ids,
-                decode_data.attn_metadata,
-                decode_data.logits_indices,
-                self.kv_caches,
-                lora_logits_mask,
-                lora_mask,
-                warmup_mode=warmup_mode)
-            htorch.core.mark_step()
+            direct_greedy_bundle = getattr(decode_data.attn_metadata, "_qwen4_direct_greedy_bundle", None)
+            if (direct_greedy_bundle is not None and grammar_output is None
+                    and getattr(self, "_qwen4_direct_adapter", None) is not None):
+                from vllm_gaudi.ops.hpu_direct import tensor_device_ptr as _hpu_ptr
 
-            if not self.is_last_pp_rank:
-                pass  # The forward pass went on to the next PP rank, which samples.
-            elif self.use_structured_output and decode_data.spec_decode_metadata is None:
-                logits_decode.append(logits_device[:num_decodes])
-                decode_sampled_requests.extend(self.input_batch.req_ids[:num_decodes])
-                structured_decode_req_ids = list(self.input_batch.req_ids[:num_decodes])
-            else:
-                with self.profiler.record_event('internal', "sampler"):
-                    ##### Sampling Start #####
-                    spec_decode_metadata = decode_data.spec_decode_metadata
-                    if spec_decode_metadata is None:
-                        sampler_output, sampling_metadata = self._run_sampling(batch_changed, logits_device,
-                                                                               pd_info.decode_req_ids,
-                                                                               logits_device.shape[0])
-                        decode_sampled_token_ids.append(sampler_output.sampled_token_ids.flatten())
-                        logprobs_segments.append((list(pd_info.decode_req_ids), sampler_output.logprobs_tensors))
-                    else:
-                        # The rejection sampler samples the bonus tokens itself,
-                        # so its metadata needs one row per request, not per
-                        # token row.
-                        htorch.core.mark_step()
-                        self.input_batch.update_async_output_token_ids(self._async_spec_prev_num_slots())
-                        sampling_metadata = self._prepare_sampling(batch_changed,
-                                                                   pd_info.decode_req_ids,
-                                                                   len(spec_decode_metadata.bonus_logits_indices),
-                                                                   spec_decode=True)
-                        if (not sampling_metadata.no_penalties or sampling_metadata.bad_words_token_ids
-                                or sampling_metadata.thinking_budget_state_holder is not None):
-                            # Penalties and bad words count the drafts before a
-                            # row, and all of them before the bonus token; the
-                            # thinking budget counts them to place the end marker.
-                            sampling_metadata = replace(sampling_metadata,
-                                                        spec_token_ids=self._spec_token_ids(spec_decode_metadata))
-                        if grammar_output is not None:
-                            # Each draft row and the bonus row get the mask of
-                            # their position, so the verification and the
-                            # tokens it keeps follow the grammar.
-                            self.apply_grammar_bitmask(
-                                grammar_output, logits_device,
-                                self._spec_decode_logits_rows(pd_info.decode_req_ids, spec_decode_metadata))
-                        # Handling spec decode sampling.
-                        sampler_output = self.rejection_sampler(
-                            spec_decode_metadata,
-                            None,  # draft_probs
-                            logits_device,
-                            sampling_metadata,
-                        )
-                        sampled_token_ids = sampler_output.sampled_token_ids
-                        if sampler_output.logprobs_tensors is not None:
-                            spec_logprobs = (list(pd_info.decode_req_ids), sampler_output.logprobs_tensors,
-                                             sampled_token_ids)
-                        if self.use_async_spec_decode:
-                            # [padded_batch, K + 1], -1 after the valid tokens.
-                            # Stays on the device: the next step reads it there
-                            # and the scheduler gets it with the async output.
-                            decode_sampled_token_ids = [sampled_token_ids]
-                        else:
-                            decode_sampled_token_ids = \
-                                self.rejection_sampler.parse_output(
-                                    sampled_token_ids,
-                                    self.input_batch.vocab_size,
+                adapter = self._qwen4_direct_adapter
+                b_d = direct_greedy_bundle
+                B = int(b_d["B"])
+                V = int(b_d["V"])
+                K = int(b_d["K"])
+                G = int(b_d["G"])
+                device = self.device
+
+                # Resolve GIDs & MTP scratch base via cached unwrapped helper
+                qsa_gid, ple_gid, mtp_gid, scratch_base = self._get_qwen4_direct_gids()
+
+                need_sync = (not getattr(self, "_qwen4_prev_step_direct_pure", False)
+                             or num_prefills > 0
+                             or bool(b_d["qsa_bt_copied"]))
+
+                def _ensure_i32_hpu(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+                    nonlocal need_sync
+                    if t is None:
+                        return None
+                    if t.dtype != torch.int32 or not t.is_contiguous():
+                        t = t.to(torch.int32).contiguous()
+                        need_sync = True
+                    return t
+
+                prev_sampled_t = _ensure_i32_hpu(b_d["prev_sampled"])
+                prev_nv_t = _ensure_i32_hpu(b_d["prev_nv"])
+                prev_rv_t = _ensure_i32_hpu(b_d["prev_rv"])
+                prev_drafts_t = _ensure_i32_hpu(b_d["prev_drafts"]) if b_d["has_drafts"] else None
+                qsa_bt_t = _ensure_i32_hpu(b_d["qsa_bt"])
+                assert prev_sampled_t is not None and prev_nv_t is not None and prev_rv_t is not None and qsa_bt_t is not None
+
+                sampled_out = torch.empty((B, V), dtype=torch.int32, device=device)
+                num_valid_out = torch.empty((B,), dtype=torch.int32, device=device)
+                draft_ids_out = torch.empty((B, K), dtype=torch.int32, device=device)
+                delta_out = torch.empty((B,), dtype=torch.int32, device=device) if self.use_prefix_caching else None
+
+                packed_cpu = b_d["packed_cpu"]
+                fargs = adapter.ext.DirectFusedGreedyDecodeArgs()
+                fargs.B = B
+                fargs.V = V
+                fargs.K = K
+                fargs.G = G
+                fargs.max_blks = int(b_d["max_blks"])
+                fargs.mtp_eff_blks = int(b_d["mtp_eff_blks"])
+                fargs.qsa_bt_stride = int(b_d["bt_stride"])
+                fargs.block_size = int(b_d["block_size"])
+                fargs.max_model_len = int(self.max_model_len)
+                fargs.pad_slot_id = int(self._PAD_SLOT_ID)
+                fargs.qsa_gid = qsa_gid
+                fargs.ple_gid = ple_gid
+                fargs.mtp_gid = mtp_gid
+                fargs.run_prep = True
+                fargs.run_mtp = True
+                fargs.skip_extra_drafts = False
+                fargs.is_mrope3 = False
+                fargs.packed_cpu_ptr = int(packed_cpu.data_ptr())
+                fargs.packed_num_i32 = int(packed_cpu.numel())
+                fargs.prev_sampled = int(_hpu_ptr(prev_sampled_t))
+                fargs.prev_nv = int(_hpu_ptr(prev_nv_t))
+                fargs.prev_rv = int(_hpu_ptr(prev_rv_t))
+                fargs.prev_rows_cap = int(prev_sampled_t.shape[0])
+                fargs.prev_cols = int(prev_sampled_t.shape[1]) if prev_sampled_t.ndim >= 2 else 1
+                fargs.has_drafts = bool(prev_drafts_t is not None and prev_drafts_t.shape[0] > 0)
+                if fargs.has_drafts:
+                    assert prev_drafts_t is not None
+                    fargs.prev_drafts = int(_hpu_ptr(prev_drafts_t))
+                    fargs.prev_drafts_rows = int(prev_drafts_t.shape[0])
+                fargs.qsa_bt = int(_hpu_ptr(qsa_bt_t))
+                fargs.draft_scratch_base = scratch_base
+                fargs.num_draft_tokens = b_d["num_draft_tokens"]
+                if b_d.get("use_topkp", False):
+                    fargs.use_topkp = True
+                    fargs.temp = b_d["temp"]
+                    fargs.top_k = b_d["top_k"]
+                    fargs.top_p = b_d["top_p"]
+                    fargs.rand_u_acc = b_d["rand_u_acc"]
+                    fargs.rand_u_samp = b_d["rand_u_samp"]
+                fargs.sampled_out = int(_hpu_ptr(sampled_out))
+                fargs.num_valid_out = int(_hpu_ptr(num_valid_out))
+                fargs.draft_ids_out = int(_hpu_ptr(draft_ids_out))
+                fargs.delta_out = int(_hpu_ptr(delta_out)) if delta_out is not None else 0
+
+                self.input_batch.update_async_output_token_ids(self._async_spec_prev_num_slots())
+                use_async_pipe = (
+                    self.use_async_scheduling
+                    and self.use_async_spec_decode
+                    and num_prefills == 0
+                    and os.environ.get("VLLM_QWEN4_DIRECT_ASYNC_PIPE", "1") != "0"
+                    and hasattr(adapter.decode_engine, "run_fused_greedy_decode_async")
+                )
+                prof_on = (os.environ.get("VLLM_QWEN4_DIRECT_PROFILE", "0") == "1")
+                t_fgd0 = time.perf_counter() if prof_on else 0.0
+                if need_sync:
+                    adapter.decode_engine.wait_all_async()
+                    htorch.core.mark_step()
+                    torch.hpu.synchronize()
+                t_fgd1 = time.perf_counter() if prof_on else 0.0
+                if use_async_pipe:
+                    direct_async_ticket = adapter.decode_engine.run_fused_greedy_decode_async(fargs)
+                    direct_async_width = V
+                    direct_async_keep_alive = (
+                        prev_sampled_t,
+                        prev_nv_t,
+                        prev_rv_t,
+                        prev_drafts_t,
+                        qsa_bt_t,
+                        sampled_out,
+                        num_valid_out,
+                        draft_ids_out,
+                        delta_out,
+                    )
+                    if prof_on:
+                        pcnt = getattr(self, "_qwen4_fgd_prof_cnt", 0) + 1
+                        self._qwen4_fgd_prof_cnt = pcnt
+                        if pcnt <= 5 or (pcnt % 50) == 0:
+                            logger.info(
+                                "[DIRECT_PROF] FusedGreedyAsync #%d B=%d V=%d K=%d sync=%d(%.2fms) "
+                                "submit=%.2fms nplans=%d hit=%s slot=%d",
+                                pcnt, B, V, K, int(need_sync), (t_fgd1 - t_fgd0) * 1000.0,
+                                direct_async_ticket.submit_us / 1000.0,
+                                direct_async_ticket.num_plans, direct_async_ticket.cache_hit,
+                                direct_async_ticket.slot,
                             )
-                            if isinstance(decode_sampled_token_ids, tuple):
-                                decode_sampled_token_ids, _ = decode_sampled_token_ids
-                            # Trim output in case of dummy padding
-                            decode_sampled_token_ids = decode_sampled_token_ids[:num_decodes]
-                            # convert decode_sampled_token_ids as list of tensor
-                            spec_decode_num_tokens = [len(v) for v in decode_sampled_token_ids]
-                            decode_sampled_token_ids = [
-                                torch.tensor(v, device="cpu").int() for v in decode_sampled_token_ids
-                            ]
-                        decode_sampled_token_ids_device = \
-                            sampled_token_ids.to("hpu", non_blocking=True)
-                    decode_sampled_requests.extend(self.input_batch.req_ids[:num_decodes])
-                    ##### Sampling End #####
+                else:
+                    fgd_stats = adapter.decode_engine.run_fused_greedy_decode(fargs)
+                    if prof_on:
+                        t_fgd2 = time.perf_counter()
+                        pcnt = getattr(self, "_qwen4_fgd_prof_cnt", 0) + 1
+                        self._qwen4_fgd_prof_cnt = pcnt
+                        if pcnt <= 5 or (pcnt % 50) == 0:
+                            logger.info(
+                                "[DIRECT_PROF] FusedGreedy #%d B=%d V=%d K=%d sync=%d(%.2fms) "
+                                "copy=%.2fms exec=%.2fms tot=%.2fms nplans=%d hit=%s",
+                                pcnt, B, V, K, int(need_sync), (t_fgd1 - t_fgd0) * 1000.0,
+                                fgd_stats.copy_us / 1000.0, fgd_stats.exec_us / 1000.0,
+                                (t_fgd2 - t_fgd0) * 1000.0, fgd_stats.num_plans, fgd_stats.cache_hit,
+                            )
 
-            if self.is_driver_worker and self.profiler.enabled:
-                # Stop recording 'execute_model' event
-                self.profiler.end()
-                event_end = self.profiler.get_timestamp_us()
-                counters = self.profiler_counter_helper.get_counter_dict(
-                    cache_config=self.cache_config,
-                    duration=event_end - self.event_start,
-                    seq_len=self._seq_len(decode_data.attn_metadata),
-                    ctx_blocks=self._num_blocks(decode_data.attn_metadata),
-                    batch_size_padded= \
-                        decode_data.token_ids.size(0), # type: ignore
-                    real_batch_size=decode_data.num_decodes,
-                    prompt_batch_idx=None,
-                    is_prompt=False)
-                self.profiler.record_counter(self.event_start, counters)
+                if delta_out is not None:
+                    self._async_spec_delta = delta_out
+                decode_data.attn_metadata._direct_fused_draft_ids = draft_ids_out
+                non_flattened_hidden_states = None
+                aux_hidden_states = None
+                sample_hidden_states = None
+                decode_sampled_token_ids = [sampled_out]
+                decode_sampled_token_ids_device = sampled_out
+                decode_sampled_requests.extend(pd_info.decode_req_ids)
+                direct_fused_num_valid_hpu = num_valid_out
+                step_was_direct_pure = (num_prefills == 0)
+            else:
+                if getattr(self, "_qwen4_direct_adapter", None) is not None:
+                    self._qwen4_direct_adapter.decode_engine.wait_all_async()
+                lora_mask, lora_logits_mask = self._configure_lora(decode_data.token_ids, self.requests,
+                                                                   pd_info.decode_req_ids, False)
+                self.event_start = self.profiler.get_timestamp_us()
+                self.profiler.start("internal", "decode")
+                htorch.core.mark_step()
+                non_flattened_hidden_states, aux_hidden_states, \
+                    sample_hidden_states, logits_device = \
+                        self._execute_model_generic(
+                    decode_data.token_ids,
+                    decode_data.position_ids,
+                    decode_data.attn_metadata,
+                    decode_data.logits_indices,
+                    self.kv_caches,
+                    lora_logits_mask,
+                    lora_mask,
+                    warmup_mode=warmup_mode)
+                htorch.core.mark_step()
+
+                if not self.is_last_pp_rank:
+                    pass  # The forward pass went on to the next PP rank, which samples.
+                elif self.use_structured_output and decode_data.spec_decode_metadata is None:
+                    logits_decode.append(logits_device[:num_decodes])
+                    decode_sampled_requests.extend(self.input_batch.req_ids[:num_decodes])
+                    structured_decode_req_ids = list(self.input_batch.req_ids[:num_decodes])
+                else:
+                    with self.profiler.record_event('internal', "sampler"):
+                        ##### Sampling Start #####
+                        spec_decode_metadata = decode_data.spec_decode_metadata
+                        if spec_decode_metadata is None:
+                            sampler_output, sampling_metadata = self._run_sampling(batch_changed, logits_device,
+                                                                                   pd_info.decode_req_ids,
+                                                                                   logits_device.shape[0])
+                            decode_sampled_token_ids.append(sampler_output.sampled_token_ids.flatten())
+                            logprobs_segments.append((list(pd_info.decode_req_ids), sampler_output.logprobs_tensors))
+                        else:
+                            # The rejection sampler samples the bonus tokens itself,
+                            # so its metadata needs one row per request, not per
+                            # token row.
+                            htorch.core.mark_step()
+                            self.input_batch.update_async_output_token_ids(self._async_spec_prev_num_slots())
+                            sampling_metadata = self._prepare_sampling(batch_changed,
+                                                                       pd_info.decode_req_ids,
+                                                                       len(spec_decode_metadata.bonus_logits_indices),
+                                                                       spec_decode=True)
+                            if (not sampling_metadata.no_penalties or sampling_metadata.bad_words_token_ids
+                                    or sampling_metadata.thinking_budget_state_holder is not None):
+                                # Penalties and bad words count the drafts before a
+                                # row, and all of them before the bonus token; the
+                                # thinking budget counts them to place the end marker.
+                                sampling_metadata = replace(sampling_metadata,
+                                                            spec_token_ids=self._spec_token_ids(spec_decode_metadata))
+                            if grammar_output is not None:
+                                # Each draft row and the bonus row get the mask of
+                                # their position, so the verification and the
+                                # tokens it keeps follow the grammar.
+                                self.apply_grammar_bitmask(
+                                    grammar_output, logits_device,
+                                    self._spec_decode_logits_rows(pd_info.decode_req_ids, spec_decode_metadata))
+                            # Handling spec decode sampling.
+                            sampler_output = self.rejection_sampler(
+                                spec_decode_metadata,
+                                None,  # draft_probs
+                                logits_device,
+                                sampling_metadata,
+                            )
+                            sampled_token_ids = sampler_output.sampled_token_ids
+                            if sampler_output.logprobs_tensors is not None:
+                                spec_logprobs = (list(pd_info.decode_req_ids), sampler_output.logprobs_tensors,
+                                                 sampled_token_ids)
+                            if self.use_async_spec_decode:
+                                # [padded_batch, K + 1], -1 after the valid tokens.
+                                # Stays on the device: the next step reads it there
+                                # and the scheduler gets it with the async output.
+                                decode_sampled_token_ids = [sampled_token_ids]
+                            else:
+                                decode_sampled_token_ids = \
+                                    self.rejection_sampler.parse_output(
+                                        sampled_token_ids,
+                                        self.input_batch.vocab_size,
+                                )
+                                if isinstance(decode_sampled_token_ids, tuple):
+                                    decode_sampled_token_ids, _ = decode_sampled_token_ids
+                                # Trim output in case of dummy padding
+                                decode_sampled_token_ids = decode_sampled_token_ids[:num_decodes]
+                                # convert decode_sampled_token_ids as list of tensor
+                                spec_decode_num_tokens = [len(v) for v in decode_sampled_token_ids]
+                                decode_sampled_token_ids = [
+                                    torch.tensor(v, device="cpu").int() for v in decode_sampled_token_ids
+                                ]
+                            decode_sampled_token_ids_device = \
+                                sampled_token_ids.to("hpu", non_blocking=True)
+                        decode_sampled_requests.extend(self.input_batch.req_ids[:num_decodes])
+                        ##### Sampling End #####
+
+                if self.is_driver_worker and self.profiler.enabled:
+                    # Stop recording 'execute_model' event
+                    self.profiler.end()
+                    event_end = self.profiler.get_timestamp_us()
+                    counters = self.profiler_counter_helper.get_counter_dict(
+                        cache_config=self.cache_config,
+                        duration=event_end - self.event_start,
+                        seq_len=self._seq_len(decode_data.attn_metadata),
+                        ctx_blocks=self._num_blocks(decode_data.attn_metadata),
+                        batch_size_padded= \
+                            decode_data.token_ids.size(0), # type: ignore
+                        real_batch_size=decode_data.num_decodes,
+                        prompt_batch_idx=None,
+                        is_prompt=False)
+                    self.profiler.record_counter(self.event_start, counters)
 
         elif dummy_decode_input_data_across_dp is not None:
             htorch.core.mark_step()
@@ -7036,8 +7586,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 width = 1 + self.speculative_config.num_speculative_tokens
                 rows = [self._as_spec_rows(tensor, num_decodes, width) for tensor in decode_sampled_token_ids]
                 rows += [self._as_spec_rows(tensor, tensor.numel(), width) for tensor in prefill_sampled_token_ids]
-                sampled_token_ids = torch.cat(rows) if rows else torch.empty(
-                    (0, width), dtype=torch.int32, device=self.device)
+                if len(rows) == 1:
+                    sampled_token_ids = rows[0]
+                elif rows:
+                    sampled_token_ids = torch.cat(rows)
+                else:
+                    sampled_token_ids = torch.empty((0, width), dtype=torch.int32, device=self.device)
             elif decode_sampled_token_ids or prefill_sampled_token_ids:
                 decode_sampled_token_ids = [tensor[:num_decodes] for tensor in decode_sampled_token_ids]
                 # Note: this will cause an issue with the current spec decode impl, as they are on different devices
@@ -7072,12 +7626,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # drafts accepted (_async_spec_shift); the next step's own
                 # placeholders come with the scheduler's counts (_update_states).
                 self.input_batch.prev_sampled_token_ids = sampled_token_ids
-                self._async_spec_prev_num_valid = (sampled_token_ids != PLACEHOLDER_TOKEN_ID).sum(dim=1,
-                                                                                                  dtype=torch.int32)
+                if direct_fused_num_valid_hpu is not None and num_prefills == 0:
+                    self._async_spec_prev_num_valid = direct_fused_num_valid_hpu[:num_decodes]
+                else:
+                    self._async_spec_prev_num_valid = (sampled_token_ids != PLACEHOLDER_TOKEN_ID).sum(dim=1,
+                                                                                                      dtype=torch.int32)
+                    step_was_direct_pure = False
                 self._async_spec_prev_resume_valid = self._async_spec_prev_num_valid
                 if self._mamba_spec_decode and self.use_prefix_caching and num_decodes > 0 and not warmup_mode:
                     self._async_spec_prev_resume_valid = self._copy_mamba_spec_boundary_states_async(
                         scheduler_output, num_decodes, self._async_spec_prev_num_valid)
+                    if self._async_spec_prev_resume_valid is not self._async_spec_prev_num_valid:
+                        step_was_direct_pure = False
                 self._async_spec_prev_num_drafts = np.array([
                     len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ()))
                     for req_id in self.input_batch.req_ids
@@ -7199,6 +7759,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                              aux_hidden_states_prefills, num_decodes,
                                              prefill_data if num_prefills > 0 else None,
                                              decode_data if num_decodes > 0 else None))
+        self._qwen4_prev_step_direct_pure = bool(
+            step_was_direct_pure and not getattr(self, "_qwen4_suffix_hit_this_step", False)
+        )
+        self._qwen4_suffix_hit_this_step = False
         ################## Spec Decode end ##################
 
         # Create output.
@@ -7235,19 +7799,38 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if self.use_async_spec_decode and self._suffix_draft_cache is not None and not warmup_mode:
                 self._suffix_step_counter += 1
                 suffix_step_id = self._suffix_step_counter
-            async_output = AsyncHPUModelRunnerOutput(
-                model_runner_output=model_runner_output,
-                sampled_token_ids=sampled_token_ids,
-                invalid_req_indices=self.invalid_req_indices,
-                async_output_copy_stream=self.async_output_copy_stream,
-                on_output=self._async_spec_accepted_recorder(
+            on_output_cb = (
+                self._async_spec_accepted_recorder(
                     self.input_batch.prev_req_id_to_index or {},
                     suffix_step_id=suffix_step_id,
                 )
-                if self.use_async_spec_decode and (self._mamba_spec_decode or suffix_step_id > 0) else None,
-                resume_valid=self._async_spec_prev_resume_valid
-                if self.use_async_spec_decode and self._mamba_spec_decode and self.use_prefix_caching else None,
+                if self.use_async_spec_decode and (self._mamba_spec_decode or suffix_step_id > 0) else None
             )
+            want_resume = bool(self.use_async_spec_decode and self._mamba_spec_decode and self.use_prefix_caching)
+            if direct_async_ticket is not None and self._qwen4_prev_step_direct_pure:
+                assert direct_async_keep_alive is not None
+                async_output = AsyncDirectModelRunnerOutput(
+                    model_runner_output=model_runner_output,
+                    decode_engine=self._qwen4_direct_adapter.decode_engine,
+                    ticket=direct_async_ticket,
+                    num_decodes=num_decodes,
+                    width=direct_async_width,
+                    invalid_req_indices=self.invalid_req_indices,
+                    keep_alive_tensors=direct_async_keep_alive,
+                    on_output=on_output_cb,
+                    want_resume=want_resume,
+                )
+            else:
+                if direct_async_ticket is not None:
+                    self._qwen4_direct_adapter.decode_engine.wait_all_async()
+                async_output = AsyncHPUModelRunnerOutput(
+                    model_runner_output=model_runner_output,
+                    sampled_token_ids=sampled_token_ids,
+                    invalid_req_indices=self.invalid_req_indices,
+                    async_output_copy_stream=self.async_output_copy_stream,
+                    on_output=on_output_cb,
+                    resume_valid=self._async_spec_prev_resume_valid if want_resume else None,
+                )
             # Hand the async CPU copy + ready event to the input batch for the
             # next step's placeholder splice (see update_async_output_token_ids).
             self.input_batch.set_async_sampled_token_ids(
@@ -7598,7 +8181,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if getattr(drafter.model, "hyper_connection_mixer", None) is not None:
                 self._compile_region(drafter.model, "hyper_connection_mixer", drafter.model.hyper_connection_mixer)
             if getattr(drafter, "compute_logits", None) is not None:
-                self._compile_region(drafter, "compute_logits", drafter.compute_logits)
+                from vllm_gaudi.ops import hpu_direct as _hpu_direct
+                if not (gaudi_envs.VLLM_QWEN4_DIRECT_ENGINE and _hpu_direct.is_available()):
+                    self._compile_region(drafter, "compute_logits", drafter.compute_logits)
         if isinstance(getattr(drafter.model, "embed_tokens", None), VocabParallelEmbedding):
             self._compile_region(drafter.model, "embed_tokens", drafter.model.embed_tokens)
 
@@ -7612,6 +8197,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             '_rotary_prepare_cos_sin',
             'compute_logits',
         ]
+        if self.is_qwen4 and gaudi_envs.VLLM_QWEN4_DIRECT_ENGINE:
+            from vllm_gaudi.ops import hpu_direct as _hpu_direct
+            if _hpu_direct.is_available():
+                compiled_methods = [m for m in compiled_methods if m != 'compute_logits']
         for method_name in compiled_methods:
             method = getattr_nested(self.model, method_name, None)
             if method is not None:
@@ -9734,8 +10323,151 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         if isinstance(mod, HpuQwen4MoeQSAAttention):
                             mod.set_gdn_state_group(gdn_cg, gdn_cg_int, gdn_ref)
                 prepare_qwen4_caches(self.drafter.model, block_size=self.attn_block_size)
+            self._init_qwen4_direct_adapter()
 
         htorch.hpu.synchronize()
+
+    def _init_qwen4_direct_adapter(self) -> None:
+        """Initialize the Gaudi2 Direct 3-Engine adapter for Qwen4-35B-A3B if enabled."""
+        if os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() in ("0", "false"):
+            return
+        try:
+            from vllm_gaudi.ops import hpu_direct as _hpu_direct
+            if not _hpu_direct.is_available():
+                return
+            from vllm_gaudi.ops.hpu_direct.qwen4_direct_adapter import Qwen4DirectAdapter
+            from vllm_gaudi.models.qwen4_moe import (
+                HpuQwen4MoeForCausalLM,
+                HpuQwen4MoeForConditionalGeneration,
+                HpuQwen4MoeMTP,
+                HpuQwen4MoeModel,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Qwen4 Direct 3-Engine unavailable (%s); using Stage 0 PyTorch/TPC-C path.",
+                exc,
+            )
+            return
+
+        root = self.model.model if isinstance(self.model, HpuModelAdapter) else self.model
+        vlm_mod = root if isinstance(root, HpuQwen4MoeForConditionalGeneration) else None
+        causal_lm = root.language_model if vlm_mod is not None else (
+            root if isinstance(root, HpuQwen4MoeForCausalLM) else None
+        )
+        if causal_lm is None or not isinstance(getattr(causal_lm, "model", None), HpuQwen4MoeModel):
+            return
+        target_lm = causal_lm.model
+        lm_head = getattr(causal_lm, "lm_head", None)
+
+        drafter_mtp = None
+        if hasattr(self, "drafter") and hasattr(self.drafter, "model"):
+            d_root = (
+                self.drafter.model.model
+                if isinstance(self.drafter.model, HpuModelAdapter)
+                else self.drafter.model
+            )
+            if isinstance(d_root, HpuQwen4MoeMTP):
+                drafter_mtp = d_root
+
+        ple_thp_va = None
+        ple_mode_str = "none"
+        for ple_mod in getattr(target_lm, "_ple_refs", {}).values():
+            emb = getattr(ple_mod, "ple_embedding", None)
+            if emb is not None:
+                ple_mode_str = str(getattr(emb, "ple_mode", "unknown"))
+                thp_buf = getattr(emb, "_thp_ple_buf", None)
+                if thp_buf is not None and getattr(thp_buf, "dev_va", 0):
+                    ple_thp_va = int(thp_buf.dev_va)
+                elif getattr(emb, "hbm_weight", None) is None:
+                    logger.warning(
+                        "Qwen4 Direct 3-Engine requires PLE table in THP or HBM (got ple_mode=%s); "
+                        "falling back to Stage 0 PyTorch/TPC-C path.",
+                        ple_mode_str,
+                    )
+                    return
+                break
+
+        enable_prefill = os.environ.get(
+            "VLLM_QWEN4_DIRECT_PREFILL", "1"
+        ).strip().lower() not in ("0", "false")
+        max_pf_toks = max(
+            128,
+            min(8192, int(os.environ.get("VLLM_HPU_PREFILL_CHUNK_CAP", "8192") or 8192)),
+        )
+        try:
+            adapter = Qwen4DirectAdapter(
+                target_lm,
+                lm_head=lm_head,
+                mtp_model=drafter_mtp,
+                ple_thp_va=ple_thp_va,
+                prewarm=True,
+                enable_prefill=enable_prefill,
+                max_prefill_tokens=max_pf_toks,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Qwen4DirectAdapter initialization failed (%s); falling back to Stage 0 PyTorch/TPC-C path.",
+                exc,
+                exc_info=True,
+            )
+            return
+
+        self._qwen4_direct_adapter = adapter
+        qsa_gid = int(target_lm._layer_gdn_gid[0]) if getattr(target_lm, "_layer_gdn_gid", None) else 0
+        ple_refs = getattr(target_lm, "_ple_refs", None)
+        ple_gid = int(next(iter(ple_refs.values())).gdn_cache_group_id_cpu) if ple_refs else qsa_gid
+        mtp_inner = getattr(drafter_mtp, "model", None) if drafter_mtp is not None else None
+        mtp_gid = int(getattr(mtp_inner, "_gdn_cache_group_id_cpu", 0)) if mtp_inner is not None else 0
+        scratch_base = int(getattr(mtp_inner, "_draft_ring_scratch_base", 0)) if mtp_inner is not None else 0
+        self._qwen4_direct_gids_cache = (qsa_gid, ple_gid, mtp_gid, scratch_base)
+        target_lm._direct_adapter = adapter
+        causal_lm._direct_adapter = adapter
+        if vlm_mod is not None:
+            vlm_mod._direct_adapter = adapter
+        if drafter_mtp is not None:
+            drafter_mtp._direct_adapter = adapter
+            if hasattr(drafter_mtp, "model"):
+                drafter_mtp.model._direct_adapter = adapter
+        logger.info(
+            "Qwen4 Direct 3-Engine ready in %.1f ms (decode=on, prefill=%s[max_T=%d], "
+            "mtp=%s, ple=%s, pinned_sram=%.2f MiB, gids=%d/%d/%d, scratch=%d)",
+            adapter.init_ms,
+            "on" if adapter.prefill_engine is not None else "off",
+            adapter.max_prefill_tokens,
+            "on" if adapter.cfg.mtp.enabled else "off",
+            ple_mode_str,
+            adapter.decode_engine.pinned_sram_bytes() / (1024 * 1024),
+            qsa_gid,
+            ple_gid,
+            mtp_gid,
+            scratch_base,
+        )
+
+    def _get_qwen4_direct_gids(self) -> tuple[int, int, int, int]:
+        """Return cached (qsa_gid, ple_gid, mtp_gid, draft_scratch_base) for Direct Fused Greedy Decode."""
+        cached = getattr(self, "_qwen4_direct_gids_cache", None)
+        if cached is not None:
+            return cached
+        raw_m = getattr(self.model, "_orig_mod", self.model)
+        if isinstance(raw_m, HpuModelAdapter):
+            raw_m = raw_m.model
+        if hasattr(raw_m, "language_model"):
+            raw_m = raw_m.language_model
+        if hasattr(raw_m, "model"):
+            raw_m = raw_m.model
+        qsa_gid = int(raw_m._layer_gdn_gid[0]) if getattr(raw_m, "_layer_gdn_gid", None) else 0
+        ple_refs = getattr(raw_m, "_ple_refs", None)
+        ple_gid = int(next(iter(ple_refs.values())).gdn_cache_group_id_cpu) if ple_refs else qsa_gid
+        d_m = getattr(getattr(self, "drafter", None), "model", None)
+        if isinstance(d_m, HpuModelAdapter):
+            d_m = d_m.model
+        if d_m is not None and not hasattr(d_m, "_draft_ring_scratch_base") and hasattr(d_m, "model"):
+            d_m = d_m.model
+        mtp_gid = int(getattr(d_m, "_gdn_cache_group_id_cpu", 0)) if d_m is not None else 0
+        scratch_base = int(getattr(d_m, "_draft_ring_scratch_base", 0)) if d_m is not None else 0
+        if scratch_base > 0:
+            self._qwen4_direct_gids_cache = (qsa_gid, ple_gid, mtp_gid, scratch_base)
+        return (qsa_gid, ple_gid, mtp_gid, scratch_base)
 
     def _init_qsa_shadow_pool(self, shadow_blks: int, num_kv_blocks: int = 16384) -> None:
         """Initialize the virtual phys_blk -> FP8 shadow_blk mapper."""
@@ -10146,54 +10878,52 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                dtype=torch.int64,
                                device=self.device)
 
-        assert decode_data.position_ids is not None
-
-        # The input batch block table include both decodes and prefills
-        # Decodes are the first num_decodes requests.
-        # Prefill are the next num_reqs - num_decodes requests.
-        # Note: sampled_token_ids includes both decode and prefill sampled tokens
-        block_table_cpu_tensor = self.input_batch.block_table[
-            self._get_attention_group_id_for_hybrid()].get_cpu_tensor()
-        decode_block_table = block_table_cpu_tensor[:num_decodes]
-
         common_attn_metadata = decode_data.attn_metadata
-        if hasattr(self.drafter, "prepare_decode_tensors"):
-            common_attn_metadata, target_token_ids, target_positions, target_hidden_states, last_token_indices = (
-                self.drafter.prepare_decode_tensors(
-                    common_attn_metadata,
-                    decode_data.spec_decode_metadata,
-                    decode_sampled_token_ids_tensor,
-                    decode_data.position_ids,
-                    hidden_states,
-                    aux_hidden_states=aux_hidden_states,
-                    use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
-                )
-            )
+        direct_fused_drafts = getattr(common_attn_metadata, "_direct_fused_draft_ids", None)
+        if direct_fused_drafts is not None:
+            draft_token_ids = direct_fused_drafts[:num_decodes]
         else:
-            common_attn_metadata, hidden_states_indices, last_token_indices = \
-                self.drafter.prepare_inputs(common_attn_metadata,
-                                            decode_data.spec_decode_metadata,
-                                            decode_sampled_token_ids_tensor)
-
-            target_token_ids = decode_sampled_token_ids_tensor.reshape(-1, 1)[hidden_states_indices]
-            if (decode_data.position_ids.ndim == 2 and decode_data.position_ids.shape[0] == 3
-                    and decode_data.position_ids.shape[1] != 1):
-                target_positions = decode_data.position_ids[:, hidden_states_indices]
+            assert decode_data.position_ids is not None
+            block_table_cpu_tensor = self.input_batch.block_table[
+                self._get_attention_group_id_for_hybrid()].get_cpu_tensor()
+            decode_block_table = block_table_cpu_tensor[:num_decodes]
+            if hasattr(self.drafter, "prepare_decode_tensors"):
+                common_attn_metadata, target_token_ids, target_positions, target_hidden_states, last_token_indices = (
+                    self.drafter.prepare_decode_tensors(
+                        common_attn_metadata,
+                        decode_data.spec_decode_metadata,
+                        decode_sampled_token_ids_tensor,
+                        decode_data.position_ids,
+                        hidden_states,
+                        aux_hidden_states=aux_hidden_states,
+                        use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
+                    )
+                )
             else:
-                target_positions = decode_data.position_ids[hidden_states_indices]
+                common_attn_metadata, hidden_states_indices, last_token_indices = \
+                    self.drafter.prepare_inputs(common_attn_metadata,
+                                                decode_data.spec_decode_metadata,
+                                                decode_sampled_token_ids_tensor)
 
-            if self.use_aux_hidden_state_outputs and \
-                    aux_hidden_states is not None:
-                target_hidden_states = torch.cat([h[hidden_states_indices] for h in aux_hidden_states], dim=-1)
-            else:
-                target_hidden_states = hidden_states[hidden_states_indices]
+                target_token_ids = decode_sampled_token_ids_tensor.reshape(-1, 1)[hidden_states_indices]
+                if (decode_data.position_ids.ndim == 2 and decode_data.position_ids.shape[0] == 3
+                        and decode_data.position_ids.shape[1] != 1):
+                    target_positions = decode_data.position_ids[:, hidden_states_indices]
+                else:
+                    target_positions = decode_data.position_ids[hidden_states_indices]
 
-            if target_hidden_states.dim() == 2:
-                target_hidden_states = target_hidden_states.unsqueeze(1)
-        draft_token_ids = self.drafter.propose(target_token_ids, target_positions, target_hidden_states,
-                                               last_token_indices, common_attn_metadata, decode_block_table, self)
+                if self.use_aux_hidden_state_outputs and \
+                        aux_hidden_states is not None:
+                    target_hidden_states = torch.cat([h[hidden_states_indices] for h in aux_hidden_states], dim=-1)
+                else:
+                    target_hidden_states = hidden_states[hidden_states_indices]
 
-        draft_token_ids = draft_token_ids[:num_decodes]
+                if target_hidden_states.dim() == 2:
+                    target_hidden_states = target_hidden_states.unsqueeze(1)
+            draft_token_ids = self.drafter.propose(target_token_ids, target_positions, target_hidden_states,
+                                                   last_token_indices, common_attn_metadata, decode_block_table, self)
+
+            draft_token_ids = draft_token_ids[:num_decodes]
         if (
             self._suffix_draft_cache is not None
             and not self.warmup_mode
@@ -10207,6 +10937,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     decode_req_ids, num_spec
                 )
                 if any_hit:
+                    self._qwen4_suffix_hit_this_step = True
                     draft_token_ids = apply_sync_suffix_override(draft_token_ids, cand_rows, hit_mask)
             else:
                 if (
@@ -10226,6 +10957,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         decode_req_ids, num_spec
                     )
                     if any_hit:
+                        self._qwen4_suffix_hit_this_step = True
                         draft_token_ids = apply_async_suffix_override(
                             draft_token_ids,
                             decode_sampled_token_ids_tensor,

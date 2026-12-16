@@ -79,13 +79,14 @@ RUN set -euo pipefail \
     && test "${BASE_TORCH}" = "${CUR_TORCH}" \
     && rm -f /tmp/base_torch_version.txt
 
-# Precompile all 27 Intel Gaudi2 Qwen4 TPC-C kernels + single-file delegating bundle.
+# Precompile all 27 Stage 0 Qwen4 TPC-C kernels + Direct 3-Engine runtime & kernels.
+# Note: keep build/hpu/*.o and build/hpu/direct_kernels/*.o (loaded by Direct 3-Engine at runtime).
 RUN set -euo pipefail \
     && if [ "${BUILD_QWEN4_TPC}" = "1" ]; then \
          MAX_JOBS="${MAX_JOBS}" python3 /workspace/vllm-gaudi/tools/build_qwen4_tpc.py --force; \
          python3 /workspace/vllm-gaudi/tools/build_qwen4_tpc.py --check; \
-         rm -f /workspace/vllm-gaudi/build/hpu/*.o \
-               /workspace/vllm-gaudi/build/hpu/*.d \
+         python3 /workspace/vllm-gaudi/tools/build_qwen4_direct.py --force; \
+         rm -f /workspace/vllm-gaudi/build/hpu/*.d \
                /workspace/vllm-gaudi/build/hpu/*.S \
                /workspace/vllm-gaudi/build/hpu/build.ninja; \
        fi
@@ -114,6 +115,10 @@ ENV PT_HPU_LAZY_MODE=0 \
     VLLM_WORKER_MULTIPROC_METHOD=spawn \
     VLLM_QWEN4_TPC_BUILD_DIR=/workspace/vllm-gaudi/build/hpu \
     GC_KERNEL_PATH=/workspace/vllm-gaudi/build/hpu/libvllm_qwen4_tpc_bundle.so \
+    VLLM_QWEN4_DIRECT_ENGINE=1 \
+    VLLM_QWEN4_DIRECT_PREFILL=1 \
+    SCAL_CFG_FILE_PATH=/workspace/vllm-gaudi/vllm_gaudi/ops/hpu_direct/scal_vllm_direct.json \
+    SCAL_CONFIG_FILE_PATH=/workspace/vllm-gaudi/vllm_gaudi/ops/hpu_direct/scal_vllm_direct.json \
     VLLM_QWEN4_MOE_TRANSPOSED=1 \
     VLLM_QWEN4_QSA_PREFILL_MODE=tilemax \
     VLLM_QWEN4_QSA_TILEMAX_QTILE=128 \

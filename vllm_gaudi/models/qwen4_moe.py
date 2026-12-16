@@ -1493,18 +1493,43 @@ class HpuQwen4MoeNGramEmbedding(nn.Module):
         self.params_dtype = params_dtype
         self.use_gaudi2_fp8_ple = bool(use_gaudi2_fp8_ple)
         self._table_dtype = torch.float8_e4m3fn if self.use_gaudi2_fp8_ple else params_dtype
+        direct_enabled = os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() not in (
+            "0",
+            "false",
+        )
+        direct_avail = False
+        if direct_enabled and self.use_gaudi2_fp8_ple:
+            try:
+                from vllm_gaudi.ops import hpu_direct as _hpu_direct
+                direct_avail = bool(_hpu_direct.is_available())
+            except Exception:
+                direct_avail = False
         raw_mode = (ple_mode or os.environ.get("VLLM_QWEN4_PLE_MODE", "auto")).strip().lower()
         if raw_mode in ("", "auto"):
-            self.ple_mode = "hbm" if self.use_gaudi2_fp8_ple else "cpu"
+            if self.use_gaudi2_fp8_ple and direct_avail:
+                self.ple_mode = "thp"
+            else:
+                self.ple_mode = "hbm" if self.use_gaudi2_fp8_ple else "cpu"
+        elif raw_mode == "thp":
+            if self.use_gaudi2_fp8_ple and direct_avail:
+                self.ple_mode = "thp"
+            else:
+                fb = "hbm" if self.use_gaudi2_fp8_ple else "cpu"
+                logger.warning(
+                    "VLLM_QWEN4_PLE_MODE=thp requested without Direct 3-Engine FP8 PLE; falling back to %s",
+                    fb,
+                )
+                self.ple_mode = fb
         elif raw_mode in ("cpu", "hbm"):
             self.ple_mode = raw_mode
         else:
+            fb = "thp" if (self.use_gaudi2_fp8_ple and direct_avail) else ("hbm" if self.use_gaudi2_fp8_ple else "cpu")
             logger.warning(
                 "Unsupported VLLM_QWEN4_PLE_MODE=%s; falling back to %s",
                 raw_mode,
-                "hbm" if self.use_gaudi2_fp8_ple else "cpu",
+                fb,
             )
-            self.ple_mode = "hbm" if self.use_gaudi2_fp8_ple else "cpu"
+            self.ple_mode = fb
 
         multipliers = self._make_layer_multipliers(
             ngram_size=self.ngram_size,
@@ -1549,8 +1574,9 @@ class HpuQwen4MoeNGramEmbedding(nn.Module):
             + 2
         )
 
-        # Unregistered CPU table (never moved to HPU by .to()) or HBM parameter.
+        # Unregistered CPU / 2 MiB THP Host PMMU table (0 HBM) or HBM parameter.
         self._cpu_weight: torch.Tensor | None = None
+        self._thp_ple_buf: Any = None
         self.hbm_weight: nn.Parameter | None = None
         self.register_buffer(
             "shard_scales",
@@ -1593,19 +1619,28 @@ class HpuQwen4MoeNGramEmbedding(nn.Module):
         return v if v < 0x80000000 else v - 0x100000000
 
     def prepare_hpu_ple(self, num_slots: int, device: torch.device) -> bool:
-        """Prepare on-device Gaudi2 TPC-C FP8 PLE buffers (enables async_scheduling)."""
+        """Prepare on-device Gaudi2 TPC-C / Direct 2 MiB THP FP8 PLE buffers (enables async_scheduling)."""
         self._sync_hash_buffers_cpu()
         if (
-            self.ple_mode != "hbm"
+            self.ple_mode not in ("hbm", "thp")
             or not self.use_gaudi2_fp8_ple
-            or self.hbm_weight is None
-            or self.hbm_weight.device.type != "hpu"
             or device.type != "hpu"
-            or not qtpc.available
             or self.ngram_size != 3
             or self.head_dim != 128
             or int(self._sizes_cpu.max().item()) >= (1 << 24)
             or os.environ.get("VLLM_QWEN4_DISABLE_TPC_PLE", "0") == "1"
+        ):
+            self._use_hpu_tpc_ple = False
+            return False
+        if self.ple_mode == "hbm" and (
+            self.hbm_weight is None
+            or self.hbm_weight.device.type != "hpu"
+            or not qtpc.available
+        ):
+            self._use_hpu_tpc_ple = False
+            return False
+        if self.ple_mode == "thp" and (
+            self._thp_ple_buf is None or not getattr(self._thp_ple_buf, "dev_va", 0)
         ):
             self._use_hpu_tpc_ple = False
             return False
@@ -1641,7 +1676,9 @@ class HpuQwen4MoeNGramEmbedding(nn.Module):
         self._shard_recip_i32 = (
             self._u32_to_i32((1 << 32) // self.shard_size) if self.shard_size > 1 else 0
         )
-        self._use_hpu_tpc_ple = True
+        # In "thp" mode, Direct 3-Engine reads _thp_ple_buf.dev_va directly over PCIe PMMU,
+        # while rare PyTorch fallback steps (e.g. VLM deepstack) gather zero-copy from _cpu_weight.
+        self._use_hpu_tpc_ple = (self.ple_mode == "hbm")
         return True
 
     def lookup_hpu_tpc(
@@ -1709,7 +1746,32 @@ class HpuQwen4MoeNGramEmbedding(nn.Module):
         self._history_hpu.index_copy_(0, safe_store, new_hist)
         return emb
 
+    def _ensure_thp_table(self) -> torch.Tensor:
+        if self._thp_ple_buf is None:
+            from vllm_gaudi.ops import hpu_direct as _hpu_direct
+
+            # Ensure PyTorch HPU has acquired the device before DirectRuntime attaches.
+            if hasattr(torch, "hpu") and torch.hpu.is_available():
+                _ = torch.empty((1,), device="hpu")
+                torch.hpu.synchronize()
+            rt = _hpu_direct.get_runtime(scratch_bytes=0)
+            logger.info(
+                "Allocating Qwen4 PLE table in 2 MiB THP Host PMMU (0 HBM): shape=(%d, %d), dtype=%s (%.2f GiB)",
+                self.org_vocab_size,
+                self.head_dim,
+                self._table_dtype,
+                self.org_vocab_size * self.head_dim * self._table_dtype.itemsize / (1024**3),
+            )
+            self._thp_ple_buf = _hpu_direct.ThpHostBuffer(
+                rt, (self.org_vocab_size, self.head_dim), self._table_dtype
+            )
+            self._cpu_weight = self._thp_ple_buf.tensor
+        assert self._cpu_weight is not None
+        return self._cpu_weight
+
     def _ensure_cpu_table(self) -> torch.Tensor:
+        if self.ple_mode == "thp":
+            return self._ensure_thp_table()
         if self._cpu_weight is None:
             logger.info(
                 "Allocating Qwen4 PLE table in Host RAM: shape=(%d, %d), dtype=%s (%.2f GiB)",
@@ -1903,8 +1965,26 @@ class HpuQwen4MoeNGramEmbedding(nn.Module):
         num_slots: int,
     ) -> torch.Tensor:
         """Return ``[T, embedding_dim]`` embeddings on ``target_device``."""
-        if self.ple_mode == "cpu":
-            if self._pending_future is not None:
+        if self.ple_mode in ("cpu", "thp"):
+            if self.ple_mode == "thp" and self._history_hpu is not None:
+                # Sync live HPU PLE history <-> CPU before/after fallback so VLM/fallback
+                # steps hand off bit-exact n-gram history to Direct Decode!
+                n_h = int(self._history_hpu.shape[0])
+                h_cpu = self._ensure_history(max(num_slots, n_h))
+                h_cpu[:n_h].copy_(self._history_hpu.detach().to(device="cpu", dtype=torch.int64))
+                ids = self.compute_ngram_ids_cpu(
+                    token_ids_cpu=token_ids_cpu,
+                    query_lens_cpu=query_lens_cpu,
+                    load_slots_cpu=load_slots_cpu,
+                    store_slots_cpu=store_slots_cpu,
+                    has_init_cpu=has_init_cpu,
+                    num_slots=max(num_slots, n_h),
+                )
+                self._history_hpu.copy_(
+                    h_cpu[:n_h].to(device=self._history_hpu.device, dtype=torch.int32)
+                )
+                emb_cpu = self._gather_cpu(ids)
+            elif self._pending_future is not None:
                 emb_cpu = self._pending_future.result()
                 self._pending_future = None
             else:
@@ -1986,7 +2066,16 @@ class HpuQwen4MoeNGramEmbedding(nn.Module):
                 start = shard_idx * self.shard_size
                 rows = loaded_weight.shape[0]
                 end = start + rows
-                if self.ple_mode == "cpu":
+                if self.ple_mode == "thp":
+                    table = self._ensure_thp_table()
+                    clamped_end = min(end, table.shape[0])
+                    copy_rows = clamped_end - start
+                    if copy_rows > 0:
+                        with torch.no_grad():
+                            table[start:clamped_end].copy_(
+                                loaded_weight[:copy_rows].to(device="cpu", dtype=table.dtype)
+                            )
+                elif self.ple_mode == "cpu":
                     table = self._ensure_cpu_table()
                     if end > table.shape[0]:
                         # Grow table if checkpoint shard count rounds slightly above estimate.
@@ -2016,11 +2105,12 @@ class HpuQwen4MoeNGramEmbedding(nn.Module):
                 loaded.add(name)
                 continue
             if name == "ngram_embedding.weight":
-                if self.ple_mode == "cpu":
+                if self.ple_mode in ("cpu", "thp"):
                     table = self._ensure_cpu_table()
+                    copy_rows = min(loaded_weight.shape[0], table.shape[0])
                     with torch.no_grad():
-                        table[: loaded_weight.shape[0]].copy_(
-                            loaded_weight.to(device="cpu", dtype=table.dtype)
+                        table[:copy_rows].copy_(
+                            loaded_weight[:copy_rows].to(device="cpu", dtype=table.dtype)
                         )
                 else:
                     assert self.hbm_weight is not None
@@ -6449,6 +6539,9 @@ class HpuQwen4MoeModel(nn.Module):
         self._ple_refs: dict[int, HpuQwen4MoePLELayer] = {}
         self._qsa_rotary_ref: nn.Module | None = None
         self._compiled_rope_cs128: Any = None
+        self._direct_adapter: Any = None
+        self._direct_ple_const_cache: dict[tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._last_direct_decode_logits: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def _compute_rope_cs128(self, positions: torch.Tensor, num_tokens: int) -> torch.Tensor | None:
         rotary_ref = self._qsa_rotary_ref
@@ -6607,6 +6700,328 @@ class HpuQwen4MoeModel(nn.Module):
 
         return gdn_metas, qsa_meta, ple_metas
 
+    @torch._dynamo.disable
+    def _try_direct_forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        deepstack_input_embeds: IntermediateTensors | None,
+        attn_metadata: Any,
+        num_tokens: int,
+        device: torch.device,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]] | None:
+        """Fast 3-engine (5xEDMA || 2xMME || 24xTPC + 48 MiB SRAM) path for Decode & Prefill."""
+        self._last_direct_decode_logits = None
+        adapter = self._direct_adapter
+        if (
+            adapter is None
+            or deepstack_input_embeds is not None
+            or attn_metadata is None
+            or device.type != "hpu"
+            or not (get_pp_group().is_first_rank and get_pp_group().is_last_rank)
+        ):
+            return None
+
+        qsa_bt = getattr(attn_metadata, "qsa_block_table", None)
+        qsa_pos = getattr(attn_metadata, "qsa_logical_positions", None)
+        slot_map = getattr(attn_metadata, "slot_mapping", None)
+        if qsa_bt is None or qsa_pos is None or slot_map is None:
+            return None
+
+        from vllm_gaudi.ops.hpu_direct import tensor_device_ptr as _hpu_ptr
+
+        is_prompt = bool(getattr(attn_metadata, "is_prompt", False))
+        use_embeds = inputs_embeds is not None
+        ids_src = input_ids if input_ids is not None else getattr(attn_metadata, "ple_token_ids_hpu", None)
+        if ids_src is None:
+            # Direct PLE hashing requires int32 token_ids on HPU; fall back cleanly if absent.
+            if self._ple_refs:
+                return None
+            ids_src = torch.zeros((num_tokens,), dtype=torch.int32, device=device)
+
+        is_mrope3 = (
+            positions.ndim == 2
+            and positions.shape[0] == 3
+            and positions.shape[1] == num_tokens
+        )
+
+        # ---- 1. Direct 40L Decode fast path (B=1..16, V=1..4, M<=64, ctx<=1M) ----
+        if not is_prompt:
+            bsz, v_toks = int(qsa_pos.shape[0]), int(qsa_pos.shape[1])
+            m_tot = bsz * v_toks
+            if not (1 <= bsz <= 16 and 1 <= v_toks <= 4 and 1 <= m_tot <= 64 and num_tokens == m_tot):
+                return None
+            bt_stride = int(qsa_bt.shape[1])
+            act_blks_t = getattr(attn_metadata, "qsa_max_active_blks_cpu", None)
+            active_blks = int(act_blks_t.item()) if act_blks_t is not None else bt_stride
+            active_blks = max(1, min(active_blks, bt_stride))
+            if active_blks > 8192:
+                return None
+
+            spec_load = getattr(attn_metadata, "mamba_spec_load_indices", None)
+            load_all = spec_load if spec_load is not None else getattr(attn_metadata, "load_indices_tensor", None)
+            spec_store = getattr(attn_metadata, "mamba_spec_store_indices", None)
+            store_all = (
+                spec_store
+                if spec_store is not None
+                else getattr(attn_metadata, "store_indices_tensor", None)
+            )
+            if store_all is None:
+                store_all = load_all
+            if load_all is None or store_all is None:
+                return None
+
+            def _i32c(t: torch.Tensor) -> torch.Tensor:
+                if t.dtype != torch.int32:
+                    t = t.to(torch.int32)
+                return t if t.is_contiguous() else t.contiguous()
+
+            if load_all.ndim == 1:
+                ng = 1
+                gdn_load_t = _i32c(load_all[:bsz].reshape(1, bsz))
+            else:
+                ng = max(1, min(4, int(load_all.shape[0])))
+                gdn_load_t = _i32c(load_all[:ng, :bsz])
+
+            if store_all.ndim == 3:
+                gdn_store_t = _i32c(store_all[:ng, :bsz, :v_toks].reshape(ng, m_tot))
+            elif store_all.ndim == 2:
+                if v_toks == 1:
+                    gdn_store_t = _i32c(store_all[:ng, :bsz].reshape(ng, m_tot))
+                else:
+                    gdn_store_t = _i32c(store_all[:bsz, :v_toks].reshape(1, m_tot))
+            else:
+                gdn_store_t = _i32c(store_all[:m_tot].reshape(1, m_tot))
+
+            qsa_gid = self._layer_gdn_gid[0] if self._layer_gdn_gid else 0
+            qsa_gid = min(qsa_gid, ng - 1)
+            qsa_load_t = _i32c(gdn_load_t[qsa_gid])
+            qsa_store_t = _i32c(gdn_store_t[min(qsa_gid, int(gdn_store_t.shape[0]) - 1)])
+
+            ple_gid = (
+                next(iter(self._ple_refs.values())).gdn_cache_group_id_cpu
+                if self._ple_refs
+                else qsa_gid
+            )
+            ple_gid = min(ple_gid, ng - 1)
+            ple_load_t = _i32c(gdn_load_t[ple_gid])
+            ple_store_t = _i32c(gdn_store_t[min(ple_gid, int(gdn_store_t.shape[0]) - 1)])
+
+            const_key = (bsz, v_toks, device)
+            const_pair = self._direct_ple_const_cache.get(const_key)
+            if const_pair is None:
+                const_pair = (
+                    torch.ones((bsz,), dtype=torch.int32, device=device),
+                    torch.full((bsz,), v_toks, dtype=torch.int32, device=device),
+                )
+                self._direct_ple_const_cache[const_key] = const_pair
+            ple_has_init_t, ple_act_lens_t = const_pair
+
+            ids_i32 = _i32c(ids_src.reshape(m_tot))
+            pos_pre = getattr(attn_metadata, "qwen4_positions_i32", None)
+            if pos_pre is not None and not is_mrope3:
+                pos_i32 = _i32c(pos_pre.reshape(m_tot))
+            else:
+                pos_i32 = _i32c(positions if is_mrope3 else positions.reshape(m_tot))
+            slot_pre = getattr(attn_metadata, "qwen4_slot_mapping_i32", None)
+            slot_i32 = _i32c(slot_pre.reshape(m_tot)) if slot_pre is not None else _i32c(slot_map.reshape(m_tot))
+            bt_i32 = _i32c(qsa_bt)
+            lpos_i32 = _i32c(qsa_pos.reshape(m_tot))
+            emb_bf16 = (
+                (inputs_embeds if (inputs_embeds.dtype == torch.bfloat16 and inputs_embeds.is_contiguous())
+                 else inputs_embeds.to(torch.bfloat16).contiguous())
+                if use_embeds
+                else None
+            )
+
+            sample_out = torch.empty((m_tot, self.config.hidden_size), dtype=torch.bfloat16, device=device)
+            multi_out = (
+                torch.empty(
+                    (m_tot, self.config.hc_count * self.config.hidden_size),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                if self._return_mtp_multi_hidden
+                else None
+            )
+            fuse_lm_head = (
+                adapter._lm_head_f8 is not None
+                and get_tensor_model_parallel_world_size() == 1
+                and os.environ.get("VLLM_QWEN4_DIRECT_NO_FUSE_LM_HEAD", "0") != "1"
+            )
+            logits_out = (
+                torch.empty((m_tot, int(adapter._lm_head_f8.shape[0])), dtype=torch.bfloat16, device=device)
+                if fuse_lm_head
+                else None
+            )
+
+            dargs = adapter.ext.DirectDecodeStepArgs()
+            dargs.B = bsz
+            dargs.V = v_toks
+            dargs.max_blks = active_blks
+            dargs.qsa_bt_stride = bt_stride
+            dargs.num_gdn_groups = int(gdn_store_t.shape[0])
+            dargs.is_mrope3 = is_mrope3
+            dargs.use_inputs_embeds = use_embeds
+            dargs.return_multi_hidden = self._return_mtp_multi_hidden
+            dargs.input_ids = int(_hpu_ptr(ids_i32))
+            dargs.inputs_embeds = int(_hpu_ptr(emb_bf16)) if emb_bf16 is not None else 0
+            dargs.positions = int(_hpu_ptr(pos_i32))
+            dargs.slot_mapping = int(_hpu_ptr(slot_i32))
+            dargs.qsa_bt = int(_hpu_ptr(bt_i32))
+            dargs.qsa_lpos = int(_hpu_ptr(lpos_i32))
+            dargs.gdn_load_slots = int(_hpu_ptr(gdn_load_t))
+            dargs.gdn_store_slots = int(_hpu_ptr(gdn_store_t))
+            dargs.qsa_load_slots = int(_hpu_ptr(qsa_load_t))
+            dargs.qsa_store_slots = int(_hpu_ptr(qsa_store_t))
+            dargs.ple_load_slots = int(_hpu_ptr(ple_load_t))
+            dargs.ple_store_slots = int(_hpu_ptr(ple_store_t))
+            dargs.ple_has_init = int(_hpu_ptr(ple_has_init_t))
+            dargs.ple_actual_lens = int(_hpu_ptr(ple_act_lens_t))
+            dargs.sample_hidden_out = int(_hpu_ptr(sample_out))
+            dargs.multi_hidden_out = int(_hpu_ptr(multi_out)) if multi_out is not None else 0
+            dargs.logits_out = int(_hpu_ptr(logits_out)) if logits_out is not None else 0
+
+            torch.hpu.synchronize()
+            adapter.decode_engine.run_target_step(dargs)
+            if logits_out is not None:
+                self._last_direct_decode_logits = (sample_out, logits_out)
+            if self._return_mtp_multi_hidden:
+                assert multi_out is not None
+                return sample_out, (multi_out,)
+            return sample_out
+
+        # ---- 2. Direct 40L Prefill fast path (T=1..8192, ctx<=512K shadow) ----
+        if adapter.prefill_engine is None or not (1 <= num_tokens <= adapter.max_prefill_tokens):
+            return None
+        sh_valid_cpu = getattr(attn_metadata, "qsa_shadow_valid_cpu", None)
+        sh_bt = getattr(attn_metadata, "qsa_shadow_block_table", None)
+        sh_slots = getattr(attn_metadata, "qsa_shadow_slot_mapping", None)
+        q_lens_cpu = getattr(attn_metadata, "ple_query_lens_cpu", None)
+        ctx_lens_cpu = getattr(attn_metadata, "qsa_context_lens_cpu", None)
+        if (
+            sh_valid_cpu is None
+            or int(sh_valid_cpu.item()) != 1
+            or sh_bt is None
+            or sh_slots is None
+            or q_lens_cpu is None
+            or ctx_lens_cpu is None
+        ):
+            return None
+
+        bsz, target_seq = int(qsa_pos.shape[0]), int(qsa_pos.shape[1])
+        if bsz * target_seq != num_tokens:
+            return None
+        q_lens_list = q_lens_cpu.reshape(-1).tolist()
+        ctx_lens_list = ctx_lens_cpu.reshape(-1).tolist()
+        if len(q_lens_list) < bsz or len(ctx_lens_list) < bsz:
+            return None
+
+        ld_cpu = getattr(attn_metadata, "ple_load_slots_cpu", None)
+        st_cpu = getattr(attn_metadata, "ple_store_slots_cpu", None)
+        hi_cpu = getattr(attn_metadata, "ple_has_init_cpu", None)
+        if ld_cpu is None:
+            return None
+        if st_cpu is None:
+            st_cpu = ld_cpu
+
+        bt_i32 = qsa_bt.to(torch.int32).contiguous()
+        sh_bt_i32 = sh_bt.to(torch.int32).contiguous()
+        bt_ptr = int(_hpu_ptr(bt_i32))
+        sh_bt_ptr = int(_hpu_ptr(sh_bt_i32))
+        max_blks = int(bt_i32.shape[1])
+        qsa_gid = self._layer_gdn_gid[0] if self._layer_gdn_gid else 0
+        ple_gid = (
+            next(iter(self._ple_refs.values())).gdn_cache_group_id_cpu
+            if self._ple_refs
+            else qsa_gid
+        )
+
+        def _get_slot(arr: torch.Tensor, g: int, bi: int) -> int:
+            if arr.ndim > 1:
+                gg = g if g < arr.shape[0] else 0
+                v = int(arr[gg, bi].item())
+            else:
+                v = int(arr[bi].item())
+            return v if v > 0 else 0
+
+        seqs = []
+        for bi in range(bsz):
+            ql = int(q_lens_list[bi])
+            if ql <= 0:
+                continue
+            cl = int(ctx_lens_list[bi])
+            s = adapter.ext.DirectPrefillSeq()
+            s.tok_offset = bi * target_seq
+            s.tok_len = ql
+            s.lpos_start = cl
+            s.has_init = (
+                bool(hi_cpu[bi].item())
+                if (hi_cpu is not None and bi < hi_cpu.numel())
+                else (cl > 0)
+            )
+            s.max_blks = max_blks
+            s.active_blks = max(1, (cl + ql + 127) // 128)
+            s.qsa_bt_row = bt_ptr + bi * max_blks * 4
+            s.shadow_bt_row = sh_bt_ptr + bi * max_blks * 4
+            gdn_ld = [_get_slot(ld_cpu, g, bi) for g in range(4)]
+            gdn_st = [_get_slot(st_cpu, g, bi) for g in range(4)]
+            s.gdn_load_slots = gdn_ld
+            s.gdn_store_slots = gdn_st
+            s.qsa_load_slot = gdn_ld[min(qsa_gid, 3)]
+            s.qsa_store_slot = gdn_st[min(qsa_gid, 3)]
+            s.ple_load_slot = gdn_ld[min(ple_gid, 3)]
+            s.ple_store_slot = gdn_st[min(ple_gid, 3)]
+            s.ple_has_init = s.has_init
+            seqs.append(s)
+
+        if not seqs:
+            return None
+
+        # When a single real sequence sits at offset 0, unpad trailing bucket tokens!
+        run_t = int(seqs[0].tok_len) if (len(seqs) == 1 and seqs[0].tok_offset == 0) else int(num_tokens)
+        ids_i32 = ids_src.reshape(-1)[:run_t].to(torch.int32).contiguous()
+        pos_i32 = (
+            positions[:, :run_t] if is_mrope3 else positions.reshape(-1)[:run_t]
+        ).to(torch.int32).contiguous()
+        slot_i32 = slot_map.reshape(-1)[:run_t].to(torch.int32).contiguous()
+        sh_slot_i32 = sh_slots.reshape(-1)[:run_t].to(torch.int32).contiguous()
+        emb_bf16 = inputs_embeds[:run_t].to(torch.bfloat16).contiguous() if use_embeds else None
+
+        alloc_fn = torch.zeros if run_t < num_tokens else torch.empty
+        sample_out = alloc_fn((num_tokens, self.config.hidden_size), dtype=torch.bfloat16, device=device)
+        multi_out = (
+            alloc_fn(
+                (num_tokens, self.config.hc_count * self.config.hidden_size),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            if self._return_mtp_multi_hidden
+            else None
+        )
+
+        pargs = adapter.ext.DirectPrefillStepArgs()
+        pargs.T = run_t
+        pargs.is_mrope3 = is_mrope3
+        pargs.use_inputs_embeds = use_embeds
+        pargs.return_multi_hidden = self._return_mtp_multi_hidden
+        pargs.input_ids = int(_hpu_ptr(ids_i32))
+        pargs.inputs_embeds = int(_hpu_ptr(emb_bf16)) if emb_bf16 is not None else 0
+        pargs.positions = int(_hpu_ptr(pos_i32))
+        pargs.slot_mapping = int(_hpu_ptr(slot_i32))
+        pargs.fp8_slot_mapping = int(_hpu_ptr(sh_slot_i32))
+        pargs.sample_hidden_out = int(_hpu_ptr(sample_out))
+        pargs.multi_hidden_out = int(_hpu_ptr(multi_out)) if multi_out is not None else 0
+        pargs.seqs = seqs
+
+        torch.hpu.synchronize()
+        adapter.run_prefill_step(pargs)
+        if self._return_mtp_multi_hidden:
+            assert multi_out is not None
+            return sample_out, (multi_out,)
+        return sample_out
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -6615,6 +7030,38 @@ class HpuQwen4MoeModel(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        attn_metadata = get_forward_context().attn_metadata
+        if (
+            self._direct_adapter is not None
+            and intermediate_tensors is None
+            and deepstack_input_embeds is None
+            and attn_metadata is not None
+        ):
+            if inputs_embeds is not None:
+                nt_direct = int(inputs_embeds.shape[0])
+                dev_direct = inputs_embeds.device
+            elif input_ids is not None:
+                nt_direct = int(input_ids.numel())
+                dev_direct = input_ids.device
+            else:
+                nt_direct = 0
+                dev_direct = positions.device
+            if nt_direct > 0:
+                direct_out = self._try_direct_forward(
+                    input_ids=input_ids,
+                    positions=positions,
+                    inputs_embeds=inputs_embeds,
+                    deepstack_input_embeds=deepstack_input_embeds,
+                    attn_metadata=attn_metadata,
+                    num_tokens=nt_direct,
+                    device=dev_direct,
+                )
+                if direct_out is not None:
+                    return direct_out
+        if self._direct_adapter is not None:
+            # PyTorch fallback overwrites scratch SRAM; mark Decode pinned SRAM weights dirty.
+            self._direct_adapter.decode_engine.mark_sram_weights_dirty()
+
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -6628,7 +7075,6 @@ class HpuQwen4MoeModel(nn.Module):
                 raise ValueError("pipeline stage requires intermediate_tensors")
             hidden_states = intermediate_tensors["hidden_states"]
 
-        attn_metadata = get_forward_context().attn_metadata
         num_tokens = hidden_states.shape[0]
         gdn_metas, qsa_meta, ple_metas = self._build_step_metas(
             attn_metadata, num_tokens, hidden_states.device, positions=positions, input_ids=input_ids
@@ -6855,7 +7301,39 @@ class HpuQwen4MoeForCausalLM(
             inputs_embeds=inputs_embeds,
         )
 
+    @torch._dynamo.disable
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        cached = getattr(self.model, "_last_direct_decode_logits", None)
+        self.model._last_direct_decode_logits = None
+        if (
+            cached is not None
+            and cached[0].shape == hidden_states.shape
+            and hidden_states.is_contiguous()
+            and (cached[0] is hidden_states or cached[0].data_ptr() == hidden_states.data_ptr())
+            and getattr(self.logits_processor, "soft_cap", None) is None
+            and float(getattr(self.logits_processor, "scale", 1.0)) == 1.0
+        ):
+            return cached[1]
+        adapter = getattr(self, "_direct_adapter", None)
+        if (
+            adapter is not None
+            and adapter._lm_head_f8 is not None
+            and hidden_states.device.type == "hpu"
+            and hidden_states.ndim == 2
+            and 1 <= int(hidden_states.shape[0]) <= 64
+            and get_tensor_model_parallel_world_size() == 1
+            and getattr(self.logits_processor, "soft_cap", None) is None
+            and float(getattr(self.logits_processor, "scale", 1.0)) == 1.0
+        ):
+            h_bf = (
+                hidden_states
+                if (hidden_states.dtype == torch.bfloat16 and hidden_states.is_contiguous())
+                else hidden_states.to(torch.bfloat16).contiguous()
+            )
+            torch.hpu.synchronize()
+            return adapter.run_lm_head(h_bf)
+        if adapter is not None:
+            adapter.decode_engine.mark_sram_weights_dirty()
         return self.logits_processor(self.lm_head, hidden_states)
 
     def get_mrope_input_positions(
@@ -7061,6 +7539,9 @@ class HpuQwen4MoeForConditionalGeneration(
         )
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
             return inputs_embeds
+        adapter = getattr(self, "_direct_adapter", None)
+        if adapter is not None:
+            adapter.decode_engine.mark_sram_weights_dirty()
         if self.language_model_only:
             raise ValueError(
                 "HpuQwen4Moe language_model_only does not accept multimodal embeddings"
@@ -7896,6 +8377,9 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
             int(block_size),
         )
         num_reqs = h_last.shape[0]
+        adapter = getattr(self, "_direct_adapter", None)
+        if adapter is not None:
+            adapter.decode_engine.mark_sram_weights_dirty()
         if skip_extra_drafts:
             return (
                 torch.zeros(
@@ -7969,8 +8453,162 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
         )
         mlp_out = orig_layer0.mlp(mlp_in)
         multi_hidden_last, sample_hidden_last, _ = orig_hc_mixer(h_mlp, mlp_out, mlp_inj)
+        if adapter is not None:
+            adapter.decode_engine.mark_sram_weights_dirty()
         return sample_hidden_last, multi_hidden_last
 
+    @torch._dynamo.disable
+    def _try_direct_mtp_step(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        prev_multi_hidden: torch.Tensor,
+        qsa_bt: torch.Tensor,
+        qsa_pos: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        q_load: torch.Tensor,
+        q_store: torch.Tensor,
+        active_blks: int,
+        logits_out: torch.Tensor | None = None,
+        ids_nonneg: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        adapter = getattr(self, "_direct_adapter", None)
+        if adapter is None or not adapter.cfg.mtp.enabled:
+            return None
+        device = prev_multi_hidden.device
+        if device.type != "hpu":
+            return None
+        bsz, v_toks = int(qsa_pos.shape[0]), int(qsa_pos.shape[1])
+        m_tot = bsz * v_toks
+        bt_stride = int(qsa_bt.shape[1])
+        eff_blks = max(1, min(int(active_blks), bt_stride))
+        if not (1 <= bsz <= 16 and 1 <= v_toks <= 4 and 1 <= m_tot <= 64 and eff_blks <= 8192):
+            return None
+
+        from vllm_gaudi.ops.hpu_direct import tensor_device_ptr as _hpu_ptr
+
+        def _i32c(t: torch.Tensor) -> torch.Tensor:
+            if t.dtype != torch.int32:
+                t = t.to(torch.int32)
+            return t if t.is_contiguous() else t.contiguous()
+
+        is_mrope3 = (
+            positions.ndim == 2
+            and positions.shape[0] == 3
+            and positions.shape[1] == m_tot
+        )
+        ids_flat = input_ids.reshape(m_tot)
+        ids_i32 = _i32c(ids_flat if ids_nonneg else ids_flat.clamp_min(0))
+        pos_i32 = _i32c(positions if is_mrope3 else positions.reshape(m_tot))
+        slot_i32 = _i32c(slot_mapping.reshape(m_tot))
+        bt_i32 = _i32c(qsa_bt)
+        lpos_i32 = _i32c(qsa_pos.reshape(m_tot))
+        ql_i32 = _i32c(q_load.reshape(bsz))
+        qs_i32 = _i32c(q_store.reshape(m_tot))
+        prev_h = prev_multi_hidden.reshape(m_tot, -1)
+        if prev_h.dtype != torch.bfloat16:
+            prev_h = prev_h.to(torch.bfloat16)
+        if not prev_h.is_contiguous():
+            prev_h = prev_h.contiguous()
+
+        sample_out = torch.empty((m_tot, self.model.hidden_size), dtype=torch.bfloat16, device=device)
+        multi_out = torch.empty(
+            (m_tot, self.model.hc_count * self.model.hidden_size),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+
+        margs = adapter.ext.DirectDecodeStepArgs()
+        margs.B = bsz
+        margs.V = v_toks
+        margs.max_blks = eff_blks
+        margs.qsa_bt_stride = bt_stride
+        margs.is_mrope3 = is_mrope3
+        margs.use_inputs_embeds = False
+        margs.return_multi_hidden = True
+        margs.input_ids = int(_hpu_ptr(ids_i32))
+        margs.positions = int(_hpu_ptr(pos_i32))
+        margs.slot_mapping = int(_hpu_ptr(slot_i32))
+        margs.qsa_bt = int(_hpu_ptr(bt_i32))
+        margs.qsa_lpos = int(_hpu_ptr(lpos_i32))
+        margs.qsa_load_slots = int(_hpu_ptr(ql_i32))
+        margs.qsa_store_slots = int(_hpu_ptr(qs_i32))
+        margs.sample_hidden_out = int(_hpu_ptr(sample_out))
+        margs.multi_hidden_out = int(_hpu_ptr(multi_out))
+
+        torch.hpu.synchronize()
+        adapter.decode_engine.run_mtp_step(
+            margs,
+            int(_hpu_ptr(prev_h)),
+            int(_hpu_ptr(logits_out)) if logits_out is not None else 0,
+        )
+        return sample_out, multi_out
+
+    def _get_direct_mtp_advance_fn(
+        self,
+        bsz: int,
+        bt_cols: int,
+        block_size: int,
+        max_model_len: int,
+        pad_slot_id: int,
+        device: torch.device,
+    ):
+        """Compiled single-graph MTP step advance (argmax + next pos/slot/qsa_pos)."""
+        cache = getattr(self, "_direct_mtp_adv_cache", None)
+        if cache is None:
+            cache = {}
+            self._direct_mtp_adv_cache = cache
+        key = (bsz, bt_cols, block_size, max_model_len, pad_slot_id)
+        fn = cache.get(key)
+        if fn is not None:
+            return fn
+
+        def _adv_impl(
+            logits_b: torch.Tensor,
+            cur_pos: torch.Tensor,
+            cur_qsa_pos: torch.Tensor,
+            qsa_bt0: torch.Tensor,
+        ):
+            cur_tok = logits_b.argmax(dim=-1).to(torch.int32)
+            next_pos = cur_pos + 1
+            clamped_pos = torch.where(next_pos >= max_model_len, torch.zeros_like(next_pos), next_pos)
+            valid_row = cur_qsa_pos >= 0
+            next_qsa_pos = torch.where(valid_row, cur_qsa_pos + 1, cur_qsa_pos)
+            in_range = valid_row & (next_qsa_pos < max_model_len)
+            safe_qsa_p = torch.where(in_range, next_qsa_pos.clamp_min(0), torch.zeros_like(next_qsa_pos))
+            blk_col = torch.div(safe_qsa_p, block_size, rounding_mode="floor").clamp(0, bt_cols - 1).long()
+            phys_blk = qsa_bt0.gather(1, blk_col.view(bsz, 1)).squeeze(1)
+            has_blk = in_range & (phys_blk > 0)
+            slot_map_i = torch.where(
+                has_blk,
+                (phys_blk * block_size + torch.remainder(safe_qsa_p, block_size)).to(torch.int32),
+                torch.full_like(safe_qsa_p, pad_slot_id, dtype=torch.int32),
+            )
+            qsa_pos_2d = torch.where(
+                has_blk,
+                next_qsa_pos,
+                torch.full_like(next_qsa_pos, -1),
+            ).view(bsz, 1).to(torch.int32)
+            return cur_tok, next_pos, clamped_pos, next_qsa_pos, qsa_pos_2d, slot_map_i
+
+        if device.type == "hpu":
+            import types
+
+            uname = f"_q4_dmtp_adv_b{bsz}_c{bt_cols}"
+            uimpl = types.FunctionType(
+                _adv_impl.__code__.replace(co_name=uname),
+                _adv_impl.__globals__,
+                name=uname,
+                argdefs=_adv_impl.__defaults__,
+                closure=_adv_impl.__closure__,
+            )
+            fn = torch.compile(uimpl, backend="hpu_backend", dynamic=False)
+        else:
+            fn = _adv_impl
+        cache[key] = fn
+        return fn
+
+    @torch._dynamo.disable
     def propose_qwen4_decode_fused(
         self,
         target_token_ids: torch.Tensor,
@@ -7985,15 +8623,208 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
         prepare_attn_metadata_fn: Any,
         skip_extra_drafts: bool = False,
     ) -> torch.Tensor | None:
-        """Fast single-graph-per-step Qwen4 MTP decode proposal (100% on-device, zero host sync)."""
+        """Fast single-graph-per-step (or Direct 3-Engine zero-compile) Qwen4 MTP decode proposal."""
         if getattr(common_attn_metadata, "is_prompt", False):
-            return None
-        if not self._ensure_fused_draft_graphs():
             return None
         qsa_meta0 = self.model._build_qsa_step_meta(common_attn_metadata, target_hidden_states.device)
         if qsa_meta0 is None:
             return None
         qsa_bt0, qsa_pos0, slot_map0, q_load0, q_store0, _has_init0, _is_p0, block_size = qsa_meta0
+
+        # Direct 3-Engine zero-compile MTP K=1..3 fast path!
+        adapter = getattr(self, "_direct_adapter", None)
+        if (
+            adapter is not None
+            and adapter.cfg.mtp.enabled
+            and adapter._lm_head_f8 is not None
+            and get_tensor_model_parallel_world_size() == 1
+        ):
+            bsz, v_toks = int(qsa_pos0.shape[0]), int(qsa_pos0.shape[1])
+            m_tot = bsz * v_toks
+            bt_cols = int(qsa_bt0.shape[1])
+            act_blks_t = getattr(common_attn_metadata, "qsa_max_active_blks_cpu", None)
+            active_blks = int(act_blks_t.item()) if act_blks_t is not None else bt_cols
+            # Include +1 block lookahead margin so K=2..3 crossing a 128-token boundary is covered.
+            eff_blks = max(1, min(active_blks + 1, bt_cols))
+            if 1 <= bsz <= 16 and 1 <= v_toks <= 4 and 1 <= m_tot <= 64 and eff_blks <= 8192:
+                device = target_hidden_states.device
+                if (
+                    1 <= num_speculative_tokens <= 4
+                    and os.environ.get("VLLM_QWEN4_DIRECT_MTP_MULTI", "1") != "0"
+                    and hasattr(adapter.decode_engine, "run_mtp_multi_step")
+                ):
+                    from vllm_gaudi.ops.hpu_direct import tensor_device_ptr as _hpu_ptr
+
+                    def _i32c(t: torch.Tensor) -> torch.Tensor:
+                        if t.dtype != torch.int32:
+                            t = t.to(torch.int32)
+                        return t if t.is_contiguous() else t.contiguous()
+
+                    is_mrope3 = (
+                        target_positions.ndim == 2
+                        and target_positions.shape[0] == 3
+                        and target_positions.shape[1] == m_tot
+                    )
+                    ids_i32 = _i32c(target_token_ids.reshape(m_tot))
+                    pos_i32 = _i32c(target_positions if is_mrope3 else target_positions.reshape(m_tot))
+                    slot_pre = getattr(common_attn_metadata, "qwen4_slot_mapping_i32", None)
+                    slot_i32 = _i32c(slot_pre.reshape(m_tot)) if slot_pre is not None else _i32c(slot_map0.reshape(m_tot))
+                    bt_i32 = _i32c(qsa_bt0)
+                    lpos_i32 = _i32c(qsa_pos0.reshape(m_tot))
+                    ql_i32 = _i32c(q_load0.reshape(bsz))
+                    qs_i32 = _i32c(q_store0.reshape(m_tot))
+                    li_i32 = _i32c(last_token_indices.reshape(bsz))
+                    prev_h = target_hidden_states.reshape(m_tot, -1)
+                    if prev_h.dtype != torch.bfloat16:
+                        prev_h = prev_h.to(torch.bfloat16)
+                    if not prev_h.is_contiguous():
+                        prev_h = prev_h.contiguous()
+
+                    scratch_base = int(self.model._draft_ring_scratch_base)
+                    draft_qsa_scratch = (
+                        self._get_scratch_slots(bsz, device)
+                        if scratch_base > 0
+                        else ql_i32
+                    )
+                    sc_i32 = _i32c(draft_qsa_scratch.reshape(bsz))
+                    draft_out = torch.empty(
+                        (bsz, num_speculative_tokens), dtype=torch.int32, device=device
+                    )
+
+                    mm = adapter.ext.DirectMtpMultiStepArgs()
+                    mm.B = bsz
+                    mm.V = v_toks
+                    mm.num_spec_tokens = int(num_speculative_tokens)
+                    mm.max_blks = eff_blks
+                    mm.qsa_bt_stride = bt_cols
+                    mm.block_size = int(block_size)
+                    mm.max_model_len = int(max_model_len)
+                    mm.pad_slot_id = int(model_runner._PAD_SLOT_ID)
+                    mm.is_mrope3 = is_mrope3
+                    mm.skip_extra_drafts = bool(skip_extra_drafts)
+                    mm.input_ids = int(_hpu_ptr(ids_i32))
+                    mm.positions = int(_hpu_ptr(pos_i32))
+                    mm.prev_multi_hidden = int(_hpu_ptr(prev_h))
+                    mm.last_token_indices = int(_hpu_ptr(li_i32))
+                    mm.qsa_bt = int(_hpu_ptr(bt_i32))
+                    mm.qsa_lpos = int(_hpu_ptr(lpos_i32))
+                    mm.slot_mapping = int(_hpu_ptr(slot_i32))
+                    mm.qsa_load_slots = int(_hpu_ptr(ql_i32))
+                    mm.qsa_store_slots = int(_hpu_ptr(qs_i32))
+                    mm.draft_scratch_slots = int(_hpu_ptr(sc_i32))
+                    mm.draft_ids_out = int(_hpu_ptr(draft_out))
+
+                    prof_m = (os.environ.get("VLLM_QWEN4_DIRECT_PROFILE", "0") == "1")
+                    if prof_m:
+                        import time as _time
+                        t_m0 = _time.perf_counter()
+                    else:
+                        t_m0 = 0.0
+                    torch.hpu.synchronize()
+                    t_m1 = _time.perf_counter() if prof_m else 0.0
+                    m_st = adapter.decode_engine.run_mtp_multi_step(mm)
+                    if prof_m:
+                        mcnt = getattr(self, "_qwen4_mtp_prof_cnt", 0) + 1
+                        self._qwen4_mtp_prof_cnt = mcnt
+                        if mcnt <= 3 or (mcnt % 50) == 0:
+                            logger.info(
+                                "[DIRECT_PROF] MtpMulti #%d B=%d V=%d K=%d sync=%.2fms copy=%.2fms exec=%.2fms nplans=%d",
+                                mcnt, bsz, v_toks, num_speculative_tokens,
+                                (t_m1 - t_m0) * 1000.0, m_st.copy_us / 1000.0, m_st.exec_us / 1000.0, m_st.num_plans,
+                            )
+                    return draft_out
+
+                vocab_size = int(adapter._lm_head_f8.shape[0])
+                fuse_step0_lm = (m_tot <= 8)
+                logits0_all = (
+                    torch.empty((m_tot, vocab_size), dtype=torch.bfloat16, device=device)
+                    if fuse_step0_lm
+                    else None
+                )
+                step0_res = self._try_direct_mtp_step(
+                    target_token_ids,
+                    target_positions,
+                    target_hidden_states,
+                    qsa_bt0,
+                    qsa_pos0,
+                    slot_map0,
+                    q_load0,
+                    q_store0,
+                    eff_blks,
+                    logits_out=logits0_all,
+                )
+                if step0_res is not None:
+                    sample_h0, multi_h0 = step0_res
+                    last_idx = last_token_indices.clamp(0, m_tot - 1).long()
+                    if logits0_all is not None:
+                        logits0 = logits0_all.index_select(0, last_idx)
+                    else:
+                        sample_last = sample_h0.index_select(0, last_idx).contiguous()
+                        torch.hpu.synchronize()
+                        logits0 = adapter.run_lm_head(sample_last)
+                    if num_speculative_tokens == 1:
+                        return logits0.argmax(dim=-1).to(torch.int64).view(-1, 1)
+                    if skip_extra_drafts:
+                        return logits0.argmax(dim=-1).to(torch.int64).view(-1, 1).expand(-1, num_speculative_tokens).contiguous()
+
+                    cur_hidden = multi_h0.index_select(0, last_idx).contiguous()
+                    is_mrope3 = (
+                        target_positions.ndim == 2
+                        and target_positions.shape[0] == 3
+                        and target_positions.shape[1] == m_tot
+                    )
+                    pos_1d = target_positions[0].reshape(-1) if is_mrope3 else target_positions.reshape(-1)
+                    cur_pos = pos_1d.index_select(0, last_idx).to(torch.int32)
+                    cur_qsa_pos = qsa_pos0.reshape(-1).index_select(0, last_idx).to(torch.int32)
+                    q_store_flat = q_store0.reshape(-1)
+                    draft_qsa_load = q_store_flat.index_select(
+                        0, last_idx.clamp(0, q_store_flat.shape[0] - 1)
+                    ).to(torch.int32)
+                    batch_size = int(last_token_indices.shape[0])
+                    scratch_base = int(self.model._draft_ring_scratch_base)
+                    draft_qsa_scratch = (
+                        self._get_scratch_slots(batch_size, device)
+                        if scratch_base > 0
+                        else q_load0
+                    )
+                    pad_slot_id = int(model_runner._PAD_SLOT_ID)
+                    adv_fn = self._get_direct_mtp_advance_fn(
+                        batch_size, bt_cols, int(block_size), int(max_model_len), pad_slot_id, device
+                    )
+                    cur_tok, cur_pos, clamped_pos, cur_qsa_pos, qsa_pos_2d, slot_map_i = adv_fn(
+                        logits0, cur_pos, cur_qsa_pos, qsa_bt0
+                    )
+                    draft_list = [cur_tok]
+                    logits_buf = torch.empty((batch_size, vocab_size), dtype=torch.bfloat16, device=device)
+
+                    for step_i in range(num_speculative_tokens - 1):
+                        step_load = draft_qsa_load if step_i == 0 else draft_qsa_scratch
+                        step_res = self._try_direct_mtp_step(
+                            cur_tok,
+                            clamped_pos,
+                            cur_hidden,
+                            qsa_bt0,
+                            qsa_pos_2d,
+                            slot_map_i,
+                            step_load,
+                            draft_qsa_scratch,
+                            eff_blks,
+                            logits_out=logits_buf,
+                            ids_nonneg=True,
+                        )
+                        assert step_res is not None
+                        _, cur_hidden = step_res
+                        if step_i + 1 < num_speculative_tokens - 1:
+                            cur_tok, cur_pos, clamped_pos, cur_qsa_pos, qsa_pos_2d, slot_map_i = adv_fn(
+                                logits_buf, cur_pos, cur_qsa_pos, qsa_bt0
+                            )
+                        else:
+                            cur_tok = logits_buf.argmax(dim=-1).to(torch.int32)
+                        draft_list.append(cur_tok)
+                    return torch.stack(draft_list, dim=1).to(torch.int64)
+
+        if not self._ensure_fused_draft_graphs():
+            return None
 
         if (
             num_speculative_tokens in (2, 3)
@@ -8079,6 +8910,7 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    @torch._dynamo.disable
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -8090,6 +8922,38 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
         spec_step_idx: int = 0,
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        adapter = getattr(self, "_direct_adapter", None)
+        if (
+            adapter is not None
+            and adapter.cfg.mtp.enabled
+            and input_ids is not None
+            and hidden_states is not None
+            and inputs_embeds is None
+            and intermediate_tensors is None
+            and attn_metadata is not None
+            and not getattr(attn_metadata, "is_prompt", False)
+        ):
+            qsa_meta = self.model._build_qsa_step_meta(attn_metadata, hidden_states.device)
+            if qsa_meta is not None:
+                qsa_bt, qsa_pos, slot_map, q_load, q_store, _hi, _ip, _bs = qsa_meta
+                act_blks_t = getattr(attn_metadata, "qsa_max_active_blks_cpu", None)
+                active_blks = int(act_blks_t.item()) if act_blks_t is not None else int(qsa_bt.shape[1])
+                res = self._try_direct_mtp_step(
+                    input_ids,
+                    positions,
+                    hidden_states,
+                    qsa_bt,
+                    qsa_pos,
+                    slot_map,
+                    q_load,
+                    q_store,
+                    active_blks,
+                    logits_out=None,
+                )
+                if res is not None:
+                    return res
+        if adapter is not None:
+            adapter.decode_engine.mark_sram_weights_dirty()
         return self.model(
             input_ids=input_ids,
             positions=positions,
@@ -8100,9 +8964,26 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
             spec_step_idx=spec_step_idx,
         )
 
+    @torch._dynamo.disable
     def compute_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
     ) -> torch.Tensor | None:
+        adapter = getattr(self, "_direct_adapter", None)
+        if (
+            adapter is not None
+            and adapter._lm_head_f8 is not None
+            and hidden_states.device.type == "hpu"
+            and hidden_states.ndim == 2
+            and 1 <= int(hidden_states.shape[0]) <= 64
+            and get_tensor_model_parallel_world_size() == 1
+            and getattr(self.logits_processor, "soft_cap", None) is None
+            and float(getattr(self.logits_processor, "scale", 1.0)) == 1.0
+        ):
+            h_bf = hidden_states.to(torch.bfloat16).contiguous()
+            torch.hpu.synchronize()
+            return adapter.run_lm_head(h_bf)
+        if adapter is not None:
+            adapter.decode_engine.mark_sram_weights_dirty()
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

@@ -466,13 +466,23 @@ class HpuPlatform(Platform):
         if not fp8_ple:
             return False
         raw_mode = os.environ.get("VLLM_QWEN4_PLE_MODE", "auto").strip().lower()
-        if raw_mode not in ("", "auto", "hbm"):
+        if raw_mode not in ("", "auto", "hbm", "thp"):
             return False
+        direct_enabled = os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() not in ("0", "false")
+        direct_avail = False
+        if direct_enabled:
+            try:
+                from vllm_gaudi.ops import hpu_direct as _hpu_direct
+                direct_avail = bool(_hpu_direct.is_available())
+            except Exception:
+                direct_avail = False
+        if raw_mode == "thp":
+            return direct_avail
         try:
             from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
-            return bool(qtpc.available)
+            return bool(qtpc.available or direct_avail)
         except Exception:
-            return False
+            return direct_avail
 
     @classmethod
     def _async_spec_decode_enabled(cls, vllm_config: VllmConfig) -> bool:

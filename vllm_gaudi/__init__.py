@@ -50,6 +50,18 @@ def _uses_lmcache_connector() -> bool:
 
 def register():
     """Register the HPU platform."""
+    # Configure Direct 3-Engine SCAL JSON BEFORE importing `vllm_gaudi.platform` /
+    # `habana_frameworks.torch` so Synapse/SCAL exposes `vllm_direct0` + SM2 pools
+    # while staying 100% compatible with standard PyTorch HPU models.
+    if os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() not in ("0", "false"):
+        try:
+            from vllm_gaudi.ops import hpu_direct as _hpu_direct
+
+            if _hpu_direct.is_available():
+                _hpu_direct.configure_scal_env()
+        except Exception:
+            pass
+
     # Import lazily so that `import vllm_gaudi` (performed by vLLM's plugin
     # loader to obtain this `register` callable) does not pull in
     # `vllm_gaudi.platform` -> `vllm` at package-import time. Importing `vllm`

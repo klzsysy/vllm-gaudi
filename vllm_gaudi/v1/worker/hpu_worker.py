@@ -758,6 +758,27 @@ class HPUWorker(WorkerBase):
                 )
 
         if getattr(self.model_runner, "is_qwen4", False):
+            # Reserve Direct 3-Engine post-KV HBM overhead (quantized dense FP8 weights +
+            # prefill scratch + Direct runtime scratch) when Direct Engine is enabled.
+            if os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() not in ("0", "false"):
+                try:
+                    from vllm_gaudi.ops import hpu_direct as _hpu_direct
+                    if _hpu_direct.is_available():
+                        direct_pf_on = os.environ.get(
+                            "VLLM_QWEN4_DIRECT_PREFILL", "1"
+                        ).strip().lower() not in ("0", "false")
+                        direct_reserve = int((4.0 if direct_pf_on else 2.9) * (1024**3))
+                        direct_reserve = min(direct_reserve, available)
+                        available = max(0, available - direct_reserve)
+                        logger.info(
+                            "Qwen4 Direct 3-Engine (prefill=%s): reserved %s for FP8 dense weights & scratch, "
+                            "%s remaining for KV.",
+                            direct_pf_on,
+                            format_bytes(direct_reserve),
+                            format_bytes(available),
+                        )
+                except Exception:
+                    pass
             # Reserve 3.5% of Attention KV budget for QSA compressed indexer caches
             # ([num_kv_blocks+1, 32, 128] BF16 per QSA layer = ~3.125% of QSA KV).
             qsa_comp_bytes = int(available * 0.035)

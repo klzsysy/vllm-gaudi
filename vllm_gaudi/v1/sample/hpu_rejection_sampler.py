@@ -5,7 +5,10 @@ import torch
 import types
 from typing import Callable, Optional
 from vllm.v1.outputs import LogprobsTensors, SamplerOutput
-from vllm_gaudi.v1._vendored.sample.logits_processor.builtin import MinTokensLogitsProcessor
+from vllm_gaudi.v1._vendored.sample.logits_processor.builtin import (
+    LogitBiasLogitsProcessor,
+    MinTokensLogitsProcessor,
+)
 from vllm_gaudi.v1._vendored.sample.metadata import SamplingMetadata
 from vllm_gaudi.v1._vendored.sample.ops.bad_words import apply_bad_words_with_drafts
 from vllm_gaudi.v1._vendored.sample.ops.topk_topp_sampler import apply_top_k_top_p
@@ -531,6 +534,21 @@ def _get_num_drafts_tensor(num_draft_tokens: list[int], device: torch.device) ->
 _orig_rejection_sampler_forward = rejection_sampler.RejectionSampler.forward
 
 
+def has_active_non_argmax_logitsprocs(logitsprocs) -> bool:
+    """Return True if any non-argmax-invariant logits processor has active per-request state."""
+    for proc in getattr(logitsprocs, "non_argmax_invariant", ()):
+        raw = getattr(proc, "processor", proc)
+        if isinstance(raw, MinTokensLogitsProcessor):
+            if getattr(raw, "min_toks", None):
+                return True
+        elif isinstance(raw, LogitBiasLogitsProcessor):
+            if getattr(raw, "biases", None):
+                return True
+        else:
+            return True
+    return False
+
+
 def _hpu_rejection_sampler_forward(
     self: rejection_sampler.RejectionSampler,
     metadata: SpecDecodeMetadata,
@@ -546,7 +564,7 @@ def _hpu_rejection_sampler_forward(
         and not sampling_metadata.bad_words_token_ids
         and sampling_metadata.allowed_token_ids_mask is None
         and sampling_metadata.max_num_logprobs is None
-        and not sampling_metadata.logitsprocs.non_argmax_invariant
+        and not has_active_non_argmax_logitsprocs(sampling_metadata.logitsprocs)
         and (
             sampling_metadata.thinking_budget_state_holder is None
             or not sampling_metadata.thinking_budget_state_holder.has_tracked_requests()

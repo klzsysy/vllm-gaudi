@@ -206,6 +206,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # acceptance on verbatim copy-edit while eager HPU suffix overrides add per-step dispatch overhead.
     "VLLM_QWEN4_SUFFIX_DRAFT":
     lambda: os.environ.get("VLLM_QWEN4_SUFFIX_DRAFT", "0").strip().lower() in ("1", "true"),
+
+    # Intel Gaudi2 Direct 3-Engine (5xEDMA || 2xMME || 24xTPC + 48 MiB SRAM + 2 MiB THP Host PMMU PLE)
+    # backend for Qwen4-35B-A3B. Auto-enabled when `_vllm_qwen4_direct.so` is built; set to "0" to
+    # fall back cleanly to the Stage 0 PyTorch/TPC-C path.
+    "VLLM_QWEN4_DIRECT_ENGINE":
+    lambda: os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() not in ("0", "false"),
+    "VLLM_QWEN4_DIRECT_PREFILL":
+    lambda: os.environ.get("VLLM_QWEN4_DIRECT_PREFILL", "1").strip().lower() not in ("0", "false"),
 }
 
 # end-env-vars-definition

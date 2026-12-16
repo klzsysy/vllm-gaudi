@@ -1,15 +1,9 @@
 #!/usr/bin/env bash
 # Portable single-card Intel Gaudi2 launcher for Qwen/Qwen4-35B-A3B
-# (27 Gaudi2 TPC-C Kernels including 2 TB/s transposed [E,K,N] outer-product SW_L0CS
-#  deduplicated FP8 decode MoE (plan256/w13_trans/w2_trans/sum_k),
-#  0-LUT 76 KiB VLM pre-shuffled native-BF16 GDN recurrence+RMSNorm,
-#  fused 3-query QSA decode indexer, 24-core vocab Top-K sampler,
-#  calibrated tilemax (q_tile=128, m_sel=768) & lossless exact QSA long-context prefill,
-#  Zero-Sync Sort-Pigeonhole 3D FP8 Prefill MoE up to T=16384 +
-#  Incremental Paged FP8 KV Shadow (<=512K, ~5 GiB, lossless BF16 persistent KV >= 1M) +
-#  Dual-Precision Scalar-FP8 Prefill Projections + Decode-Priority Concurrent Chunked Prefill +
-#  Fast MTP Prefill + Fused Single-Graph K=2/K=3 MTP Draft + Fixed-Capacity Async Spec Decode Prep +
-#  Per-Shape Compiled Non-Greedy Top-K Rejection Sampler + On-Device HBM FP8 PLE + Native 1M Context).
+# (Direct 3-Engine 5xEDMA || 2xMME || 24xTPC + 48 MiB SRAM + 2 MiB THP Host PMMU PLE +
+#  Double-Buffered Async Pipelined Direct Decode with Zero-Sync Greedy & Top-K/Top-P
+#  Stochastic Rejection + Official 1L MTP K=2 + Direct Streaming Prefill up to 512K+ +
+#  27 Stage 0 fallback TPC-C kernels + Incremental Paged FP8 KV Shadow + Native 1M Context).
 #
 # Convert checkpoint once before serving with Selective FP8 + HBM FP8 PLE (native 1M context):
 #   python examples/convert_qwen4_gaudi2_fp8.py \
@@ -54,7 +48,7 @@ VLLM_HPU_PREFILL_SCHEDULE_INTERVAL="${VLLM_HPU_PREFILL_SCHEDULE_INTERVAL:-48}"
 VLLM_HPU_PREFILL_CHUNK_ALIGN="${VLLM_HPU_PREFILL_CHUNK_ALIGN:-128}"
 LONG_PREFILL_TOKEN_THRESHOLD="${LONG_PREFILL_TOKEN_THRESHOLD:-0}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.88}"
-VLLM_GRAPH_RESERVED_MEM="${VLLM_GRAPH_RESERVED_MEM:-0.05}"
+VLLM_GRAPH_RESERVED_MEM="${VLLM_GRAPH_RESERVED_MEM:-0.02}"
 MTP_TOKENS="${MTP_TOKENS:-2}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
 # Default to compact GDN (prefix caching off) above 256K so 1M native context fits in 96 GiB HBM
@@ -92,6 +86,14 @@ if [[ "${VLLM_QWEN4_DISABLE_TPC:-0}" != "1" ]]; then
   elif [[ -f "${TPC_KERNEL_LIB}" && ":${GC_KERNEL_PATH}:" != *":${TPC_KERNEL_LIB}:"* ]]; then
     export GC_KERNEL_PATH="${GC_KERNEL_PATH}:${TPC_KERNEL_LIB}"
   fi
+fi
+export VLLM_QWEN4_DIRECT_ENGINE="${VLLM_QWEN4_DIRECT_ENGINE:-1}"
+export VLLM_QWEN4_DIRECT_PREFILL="${VLLM_QWEN4_DIRECT_PREFILL:-1}"
+DIRECT_SO="${VLLM_QWEN4_DIRECT_SO:-${TPC_BUILD_DIR}/_vllm_qwen4_direct.so}"
+DIRECT_SCAL_CFG="${SCRIPT_DIR}/../vllm_gaudi/ops/hpu_direct/scal_vllm_direct.json"
+if [[ "${VLLM_QWEN4_DIRECT_ENGINE}" != "0" && "${VLLM_QWEN4_DIRECT_ENGINE}" != "false" && -f "${DIRECT_SO}" && -f "${DIRECT_SCAL_CFG}" ]]; then
+  export SCAL_CFG_FILE_PATH="${SCAL_CFG_FILE_PATH:-${DIRECT_SCAL_CFG}}"
+  export SCAL_CONFIG_FILE_PATH="${SCAL_CONFIG_FILE_PATH:-${SCAL_CFG_FILE_PATH}}"
 fi
 export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-${CACHE_BASE}/vllm}"
 export VLLM_QWEN4_PLE_MODE="${VLLM_QWEN4_PLE_MODE:-auto}"
