@@ -308,7 +308,7 @@ python examples/warmup_qwen4_server.py --base-url http://127.0.0.1:8000
 
 镜像基于 `intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04`（Python 3.12，原生支持 `vLLM 0.33.0`），已内置上游 `vllm@937ab3837e`、`vllm-gaudi` 插件以及**预编译完成的 Direct 3-Engine 运行时（64 枚 Direct 核）与 27 枚 Stage 0 Gaudi 2 TPC-C 内核**。
 
-[`docker-compose.yml`](docker-compose.yml) 默认直接透传 `/dev/accel` 与 `/dev/infiniband`（Habana `1.24.2` 单卡初始化亦需 `ibv`，**无需安装 `habana-container-runtime`**），并自动挂载：
+[`docker-compose.yml`](docker-compose.yml) 默认直接透传 `/dev/accel` 与 `/dev/infiniband`（Habana `1.24.2` 单卡初始化亦需 `ibv`，**无需安装 `habana-container-runtime`**），使用独立容器共享内存 `shm_size: 16gb`（可通过 `SHM_SIZE` 覆盖；避免 `--ipc=host` 将容器内 `root` 属主的 `/dev/shm/mem_usage_accel*` 泄漏到宿主机 `/dev/shm`，导致非 root 宿主机 HPU 服务如 ComfyUI-Gaudi 在 `fs.protected_regular>=1` 下无法向 `hl-smi` 上报真实显存），并自动挂载：
 - `~/.cache/huggingface` → `/root/.cache/huggingface`（HuggingFace 模型与缓存，可通过 `HF_CACHE_DIR` 覆盖）
 - `~/.cache/vllm-gaudi-qwen4` → `/cache/vllm-gaudi-qwen4`（Synapse 持久化 Recipe 缓存，可通过 `CACHE_DIR` 覆盖）
 
@@ -343,6 +343,7 @@ MAX_MODEL_LEN=1048576
 MAX_NUM_SEQS=12
 MTP_TOKENS=2
 # HABANA_VISIBLE_MODULES=6
+# SHM_SIZE=16gb
 # HF_ENDPOINT=https://hf-mirror.com
 # HF_TOKEN=hf_xxx
 ```
@@ -365,7 +366,7 @@ docker compose --profile warmup run --rm warmup
 docker run --rm -it \
   --device=/dev/accel:/dev/accel \
   --device=/dev/infiniband:/dev/infiniband \
-  --ipc=host --cap-add=SYS_NICE --ulimit memlock=-1:-1 \
+  --shm-size=16g --cap-add=SYS_NICE --ulimit memlock=-1:-1 \
   -p 8000:8000 \
   -v /path/to/Your-Other-Model:/models/local:ro \
   -v ~/.cache/huggingface:/root/.cache/huggingface \

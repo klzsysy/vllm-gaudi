@@ -30,7 +30,10 @@ services:
     devices:
       - /dev/accel:/dev/accel
       - /dev/infiniband:/dev/infiniband
-    ipc: host
+    # Isolate container /dev/shm instead of ipc: host so root-owned
+    # /dev/shm/mem_usage_accel* files never leak into host /dev/shm and break
+    # hl-smi memory reporting for non-root host HPU services (fs.protected_regular>=1).
+    shm_size: ${SHM_SIZE:-16gb}
     cap_add:
       - SYS_NICE
     ulimits:
