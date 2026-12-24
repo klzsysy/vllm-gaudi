@@ -162,7 +162,7 @@ void main(tensor raw_k, tensor logical_pos, tensor mrope_pos, tensor qsa_bt,
             }
 
             int st_slot = s_i32_ld_g((__global__ int*)gen_addr((int5){row_base + t, 0, 0, 0, 0}, store_slots));
-            if (st_slot >= 0 && st_slot < num_slots) {
+            if (st_slot > 0 && st_slot < num_slots) {
                 v_bf16_st_tnsr((int5){0, 0, st_slot, 0, 0}, raw_ring, rk0);
                 v_bf16_st_tnsr((int5){0, 1, st_slot, 0, 0}, raw_ring, rk1);
                 v_bf16_st_tnsr((int5){0, 2, st_slot, 0, 0}, raw_ring, rk2);

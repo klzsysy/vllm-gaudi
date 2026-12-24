@@ -458,7 +458,7 @@
         "dccm_buffer_size": 512,
         "name_prefix": "vllm_direct",
         "scheduler": "compute_media_scheduler",
-        "streams_nr": 1
+        "streams_nr": 2
       }
     ],
     "sync": {
@@ -772,7 +772,7 @@
               "enable_isr": false,
               "monitors_pool": "host_fence_counters_monitors",
               "name_prefix": "vllm_direct_fence",
-              "number_of_instances": 1,
+              "number_of_instances": 2,
               "sos_pool": "host_fence_counters_sos"
             }
           ],
@@ -796,10 +796,10 @@
             {
               "base_index": 570,
               "name": "host_fence_counters_monitors",
-              "size": 51
+              "size": 54
             },
             {
-              "base_index": 621,
+              "base_index": 624,
               "name": "vllm_direct_monitors",
               "size": 1408
             }
@@ -824,10 +824,10 @@
             {
               "base_index": 318,
               "name": "host_fence_counters_sos",
-              "size": 17
+              "size": 18
             },
             {
-              "base_index": 335,
+              "base_index": 336,
               "name": "vllm_direct_sos",
               "size": 512
             }

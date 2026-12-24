@@ -123,7 +123,8 @@ DirectGdnRunStats DirectSramGdnPrefill::run(
     uint64_t q_addr, uint64_t k_addr, uint64_t v_addr, uint64_t g_addr,
     uint64_t beta_addr, uint64_t init_st_addr, uint64_t final_st_addr,
     uint64_t out_addr, uint32_t T, bool has_init, float q_scale, uint32_t Hk,
-    uint32_t HV, bool state_is_bf16) {
+    uint32_t HV, bool state_is_bf16, uint32_t snap_chunk,
+    uint64_t snap_st_addr) {
   using Clock = std::chrono::steady_clock;
   auto t0 = Clock::now();
   DirectGdnRunStats stats{};
@@ -136,14 +137,20 @@ DirectGdnRunStats DirectSramGdnPrefill::run(
   const uint32_t num_chunks = (T + 127u) / 128u;
   stats.num_chunks = num_chunks;
   const uint32_t gqa_rep = HV / Hk;
+  const uint32_t eff_snap =
+      (snap_chunk > 0u && snap_chunk < num_chunks && snap_st_addr != 0ull)
+          ? snap_chunk
+          : 0u;
+  const uint64_t eff_snap_addr = eff_snap ? snap_st_addr : 0ull;
 
   if (rt_.hbm_cache_gen() != cache_gen_) {
     plan_cache_.clear();
     cache_gen_ = rt_.hbm_cache_gen();
   }
   CacheKey ck{q_addr, k_addr, v_addr, g_addr, beta_addr,
-              init_st_addr, final_st_addr, out_addr, T,
-              (has_init ? 1u : 0u) | (state_is_bf16 ? 2u : 0u)};
+              init_st_addr, final_st_addr, out_addr, eff_snap_addr, T,
+              (has_init ? 1u : 0u) | (state_is_bf16 ? 2u : 0u),
+              eff_snap};
   auto it = plan_cache_.find(ck);
   if (it != plan_cache_.end()) {
     stats.cache_hit = true;
@@ -475,6 +482,7 @@ DirectGdnRunStats DirectSramGdnPrefill::run(
 
       // Phase 2 micro-step helpers (ZERO EDMA! state_upd_rn fuses S_s -> dead s_R_t[s] inside SRAM!):
       SyncToken tk_prev_su{};
+      SyncToken tk_snap_wave{};
 
       auto emit_p2_rs = [&](uint32_t g, uint32_t s, bool wait_prev,
                             SyncToken tk_rt_wait = SyncToken{}) -> SyncToken {
@@ -512,6 +520,22 @@ DirectGdnRunStats DirectSramGdnPrefill::run(
         l_su.tpc_cmd_flags = 0x0Eu;
         tk_prev_su = plan.add_tpc_grid(l_su, {tk_sr});
         cur_st_slot = nxt;
+        if (eff_snap > 0u && (gr.c0 + s + 1u) == eff_snap) {
+          TpcKernelLaunch l_snap;
+          l_snap.kernel_addr = k_state_io_;
+          l_snap.tensors = {
+              {eff_snap_addr, state_is_bf16 ? TpcDtype::BF16 : TpcDtype::FP32,
+               {128, 128, HV, 1, 1}, {}, 3},
+              {s_st_f32, TpcDtype::FP32, {128, 128, HV, 1, 1}, {}, 3},
+              {s_st_bf[cur_st_slot], TpcDtype::BF16, {128, 128, HV, 1, 1}, {}, 3},
+          };
+          l_snap.srfs = {state_is_bf16 ? 4u : 2u};
+          l_snap.grid_size = {HV * 128u, 1, 1, 1, 1};
+          l_snap.num_cores = 24;
+          l_snap.split_dim = 0;
+          l_snap.tpc_cmd_flags = 0x0Eu;
+          tk_snap_wave = plan.add_tpc_grid(l_snap, {});
+        }
         return tk_prev_su;
       };
 
@@ -747,6 +771,9 @@ DirectGdnRunStats DirectSramGdnPrefill::run(
         l_fini.tpc_cmd_flags = 0x0Eu;
         SyncToken tk_fini = plan.add_tpc_grid(l_fini);
         terms = {tk_fini};
+      }
+      if (tk_snap_wave.valid()) {
+        terms.push_back(tk_snap_wave);
       }
 
       plan.set_terminals(terms);

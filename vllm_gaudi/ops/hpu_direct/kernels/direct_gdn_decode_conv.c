@@ -60,7 +60,7 @@ void main(tensor x, tensor conv_state, tensor conv_w_t, tensor conv_bias,
 
             for (int r = 0; r < seq_len; ++r) {
                 int slot = s_i32_ld_g((__global__ int*)gen_addr((int5){row_base + r, 0, 0, 0, 0}, store_indices));
-                if (slot >= 0 && slot < num_slots) {
+                if (slot > 0 && slot < num_slots) {
                     for (int p = 0; p < st_base; ++p) {
                         v_bf16_st_tnsr((int5){ch, p, slot, 0, 0}, conv_state, zbf);
                     }

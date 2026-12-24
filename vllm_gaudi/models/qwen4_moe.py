@@ -7531,6 +7531,11 @@ class HpuQwen4MoeModel(nn.Module):
 
         tail_cpu = getattr(attn_metadata, "qsa_req_tail_ids_cpu", None)
         tail_list = tail_cpu.reshape(-1).tolist() if tail_cpu is not None else None
+        mid_snaps = getattr(self, "_direct_mid_snaps", None)
+        pf_req_ids = getattr(adapter, "current_prefill_req_ids", None) or getattr(
+            attn_metadata, "_qwen4_prefill_req_ids", None
+        )
+        matched_snap_entries: list[int] = []
         seqs = []
         for bi in range(bsz):
             ql = int(q_lens_list[bi])
@@ -7560,6 +7565,15 @@ class HpuQwen4MoeModel(nn.Module):
             s.ple_store_slot = gdn_st[min(ple_gid, 3)]
             s.ple_has_init = s.has_init
             s.req_tail_id = int(tail_list[bi]) if (tail_list is not None and bi < len(tail_list)) else bi
+            if mid_snaps and pf_req_ids and bi < len(pf_req_ids):
+                snap_info = mid_snaps.get(pf_req_ids[bi])
+                if snap_info is not None:
+                    snap_eid, snap_lpos, snap_addr = snap_info
+                    snap_rel = int(snap_lpos) - cl
+                    if 128 <= snap_rel < ql and (snap_rel & 127) == 0 and int(snap_addr) != 0:
+                        s.snap_tok_len = snap_rel
+                        s.snap_ckpt_base = int(snap_addr)
+                        matched_snap_entries.append(int(snap_eid))
             seqs.append(s)
 
         if not seqs:
@@ -7607,6 +7621,10 @@ class HpuQwen4MoeModel(nn.Module):
 
         torch.hpu.synchronize()
         adapter.run_prefill_step(pargs)
+        if matched_snap_entries:
+            done_set = getattr(self, "_direct_mid_snaps_done", None)
+            if isinstance(done_set, set):
+                done_set.update(matched_snap_entries)
         if self._return_mtp_multi_hidden:
             assert multi_out is not None
             return sample_out, (multi_out,)

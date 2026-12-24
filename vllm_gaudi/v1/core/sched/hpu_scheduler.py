@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import time
 from functools import cached_property
 
 from vllm.logger import init_logger
@@ -23,6 +24,20 @@ class HPUScheduler(Scheduler):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import (
+            is_qwen4_sparse_prefix_connector,
+        )
+
+        if is_qwen4_sparse_prefix_connector(
+            getattr(self.vllm_config, "kv_transfer_config", None)
+        ) and not getattr(self, "defer_async_loads", False):
+            # Qwen4SparsePrefixConnector restores KV synchronously inside Worker
+            # execute_model() -> start_load_kv(), strictly stream-ordered after
+            # prior steps (never out-of-band from the Scheduler). Disabling
+            # defer_block_free prevents stranding freed blocks in deferred_frees
+            # across idle batch_queue boundaries and guarantees immediate 0.0%
+            # idle L1 unpin demotion on kv_cache_manager.free().
+            self.defer_block_free = False
         logger.info(
             "[HPU] Scheduler %s initialized (async=%s, max_prefills_per_step=%d, "
             "prefill_schedule_interval=%d, prefill_chunk_align=%d, "
@@ -238,8 +253,108 @@ class HPUScheduler(Scheduler):
                 and scheduled_prefills > 0):
             return 0
 
+        # 4. Qwen4 Sparse-Checkpoint Prefix Cache boundary alignment:
+        #    - Support up to 2 checkpoints per prefill step (1 mid-chunk snap_lpos +
+        #      1 chunk-end save) across major strides, ChatML message boundaries,
+        #      and tail sub-checkpoints without splitting <=4K single-message prompts.
+        #    - Never split strictly inside a multimodal feature span.
+        conn = getattr(self, "connector", None)
+        if conn is not None and getattr(conn, "is_scheduler_ready", False):
+            next_chunk_fn = getattr(conn, "next_prefill_chunk_tokens", None)
+            if callable(next_chunk_fn):
+                num_new_tokens = int(
+                    next_chunk_fn(request, num_computed_tokens, num_new_tokens)
+                )
+            else:
+                stride = int(getattr(conn, "ckpt_stride", 0) or 0)
+                prompt_len = int(request.num_prompt_tokens)
+                mm_feats = getattr(request, "mm_features", None) or ()
+
+                def _inside_mm(pos: int) -> bool:
+                    for f in mm_feats:
+                        mp = getattr(f, "mm_position", None)
+                        if mp is not None and mp.offset < pos < (mp.offset + mp.length):
+                            return True
+                    return False
+
+                end = num_computed_tokens + num_new_tokens
+                if stride >= 128 and num_computed_tokens < prompt_len:
+                    next_stride = ((num_computed_tokens // stride) + 1) * stride
+                    if (
+                        num_computed_tokens < next_stride < end
+                        and next_stride <= prompt_len
+                        and not _inside_mm(next_stride)
+                    ):
+                        num_new_tokens = next_stride - num_computed_tokens
+
         self._step_prefill_req_ids.add(request.request_id)
         return num_new_tokens
+
+    def _drain_deferred_frees(self) -> None:
+        had_deferred = bool(getattr(self, "deferred_frees", None))
+        super()._drain_deferred_frees()
+        if had_deferred and getattr(self, "connector", None) is not None:
+            demote_fn = getattr(self.connector, "_demote_all_idle_l1_blocks", None)
+            if callable(demote_fn):
+                demote_fn()
+
+    def reset_prefix_cache(
+        self,
+        reset_running_requests: bool = False,
+        reset_connector: bool = False,
+    ) -> bool:
+        """Reset KV prefix cache AND Qwen4SparsePrefixConnector L1/L2 tiers in proper order.
+
+        Upstream ``Scheduler.reset_prefix_cache`` invokes ``kv_cache_manager.reset_prefix_cache()``
+        before ``reset_connector_cache()`` (and defaults ``reset_connector=False``), which fails
+        whenever ``Qwen4SparsePrefixConnector`` holds pinned L1 blocks or leaves L2 populated.
+        """
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import (
+            is_qwen4_sparse_prefix_connector,
+        )
+
+        if not is_qwen4_sparse_prefix_connector(
+            getattr(self.vllm_config, "kv_transfer_config", None)
+        ):
+            return super().reset_prefix_cache(
+                reset_running_requests=reset_running_requests,
+                reset_connector=reset_connector,
+            )
+
+        if reset_running_requests:
+            timestamp = time.monotonic()
+            while self.running:
+                request = self.running.pop()
+                self._preempt_request(request, timestamp, drop_stale_output=True)
+        elif self.running:
+            # Active running requests hold KV blocks: fail cleanly without wiping L1/L2 cache.
+            return super().reset_prefix_cache(
+                reset_running_requests=False,
+                reset_connector=False,
+            )
+
+        deferred_frees = getattr(self, "deferred_frees", None)
+        if deferred_frees:
+            while deferred_frees:
+                _, blocks = deferred_frees.popleft()
+                self.kv_cache_manager.block_pool.free_blocks(list(reversed(blocks)))
+            if getattr(self, "connector", None) is not None:
+                demote_fn = getattr(self.connector, "_demote_all_idle_l1_blocks", None)
+                if callable(demote_fn):
+                    demote_fn()
+
+        conn_ok = self.reset_connector_cache()
+        if not conn_ok:
+            if reset_running_requests:
+                raise RuntimeError(
+                    "Failed to reset Qwen4SparsePrefixConnector cache while transfers are in flight."
+                )
+            return False
+
+        return super().reset_prefix_cache(
+            reset_running_requests=False,
+            reset_connector=False,
+        )
 
     @cached_property
     def _num_mamba_like_layers(self) -> int:

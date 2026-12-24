@@ -163,14 +163,16 @@ uint64_t SramArena::alloc_pinned(uint64_t bytes, uint64_t align) {
 
 std::shared_ptr<DirectRuntime> DirectRuntime::instance() {
   static std::mutex g_mu;
-  static std::weak_ptr<DirectRuntime> g_inst;
+  // Heap-allocated singleton shared_ptr: stays alive across multiple Python object
+  // / test lifetimes in the same process (reusing SCAL hbm_shared/host_shared/CCB
+  // pools without re-allocating) and avoids C++ static-dtor ordering races with
+  // PyTorch HPU's atexit synDestroy().
+  static std::shared_ptr<DirectRuntime>* g_inst = new std::shared_ptr<DirectRuntime>();
   std::lock_guard<std::mutex> lk(g_mu);
-  auto sp = g_inst.lock();
-  if (!sp) {
-    sp = std::make_shared<DirectRuntime>();
-    g_inst = sp;
+  if (!*g_inst) {
+    *g_inst = std::make_shared<DirectRuntime>();
   }
-  return sp;
+  return *g_inst;
 }
 
 DirectRuntime::DirectRuntime() { init(); }
@@ -198,6 +200,7 @@ DirectRuntime::~DirectRuntime() {
     }
     if (hbm_arena_buf_) scal_free_buffer(hbm_arena_buf_);
     if (stage_buf_) scal_free_buffer(stage_buf_);
+    if (bg_ccb_buf_) scal_free_buffer(bg_ccb_buf_);
     if (ccb_buf_) scal_free_buffer(ccb_buf_);
     synDeviceRelease(0);
     synDestroy();
@@ -285,6 +288,31 @@ void DirectRuntime::init() {
       "bind CCB to vllm_direct0");
   chk(scal_stream_get_info(stream_, &stream_info_), "get vllm_direct0 info");
   ccb_pi_bytes_ = stream_info_.current_pi;
+
+  // Optional independent background PDMA D2H stream (vllm_direct1 + vllm_direct_fence1)
+  // so async L2 prefix saves run concurrently on PDMA_RX without touching mu_ or vllm_direct0.
+  if (scal_get_stream_handle_by_name(scal_, "vllm_direct1", &bg_stream_) == SCAL_SUCCESS &&
+      bg_stream_ != nullptr &&
+      scal_get_host_fence_counter_handle_by_name(scal_, "vllm_direct_fence1", &bg_hfc_) == SCAL_SUCCESS &&
+      bg_hfc_ != nullptr) {
+    bg_ccb_size_ = 256u * 1024u;
+    unsigned bg_align = ccb_align;
+    if (scal_stream_get_commands_buffer_alignment(bg_stream_, &bg_align) == SCAL_SUCCESS) {
+      if (bg_align < 256) bg_align = 256;
+    }
+    if (scal_host_fence_counter_get_info(bg_hfc_, &bg_hfc_info_) == SCAL_SUCCESS &&
+        scal_allocate_aligned_buffer(host_pool_, bg_ccb_size_, bg_align, &bg_ccb_buf_) == SCAL_SUCCESS) {
+      scal_buffer_get_info(bg_ccb_buf_, &bg_ccb_info_);
+      std::memset(bg_ccb_info_.host_address, 0, bg_ccb_size_);
+      if (scal_stream_set_commands_buffer(bg_stream_, bg_ccb_buf_) == SCAL_SUCCESS &&
+          scal_stream_get_info(bg_stream_, &bg_stream_info_) == SCAL_SUCCESS) {
+        bg_ccb_pi_bytes_ = bg_stream_info_.current_pi;
+        bg_hfc_expected_ = bg_hfc_info_.ctr ? *bg_hfc_info_.ctr : 0;
+        bg_hfc_submitted_ = bg_hfc_expected_;
+        has_bg_pdma_stream_ = true;
+      }
+    }
+  }
 
   // Allocate 16 MiB host staging buffer for PDMA.
   chk(scal_allocate_aligned_buffer(host_pool_, stage_size_, 4096, &stage_buf_),
@@ -503,6 +531,97 @@ DirectHostBlock DirectRuntime::alloc_host(uint64_t size, uint64_t align) {
   scal_buffer_get_info(buf, &bi);
   extra_host_bufs_.push_back(buf);
   return {bi.host_address, bi.device_address, size};
+}
+
+DirectHostBlock DirectRuntime::acquire_prefix_host_stage(uint64_t target_bytes,
+                                                         uint64_t min_bytes,
+                                                         uint64_t align) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (align < 256ull) align = 256ull;
+  min_bytes = align_up(min_bytes, align);
+  target_bytes = std::max(min_bytes, align_up(target_bytes, align));
+
+  if (prefix_host_stage_.host_ptr != nullptr && prefix_host_stage_.size >= min_bytes) {
+    if (prefix_host_stage_.size >= target_bytes || prefix_host_stage_maxed_) {
+      return prefix_host_stage_;
+    }
+  }
+
+  // Allocate up to max(target_bytes, 32.25 MiB) ONCE as a single atomic contiguous buffer
+  // so failed large attempts allocate 0 bytes and repeated DirectPrefixTransfer constructions
+  // reuse the cached block with 0 B host_shared growth.
+  const uint64_t default_cap = 32ull * 1024ull * 1024ull + 256ull * 1024ull;
+  uint64_t cand = (prefix_host_stage_.host_ptr == nullptr)
+                      ? std::max(target_bytes, align_up(default_cap, align))
+                      : target_bytes;
+  while (cand >= min_bytes) {
+    scal_buffer_handle_t buf = nullptr;
+    int rc = scal_allocate_aligned_buffer(host_pool_, cand, static_cast<unsigned>(align), &buf);
+    if (rc == SCAL_SUCCESS && buf != nullptr) {
+      scal_buffer_info_t bi{};
+      scal_buffer_get_info(buf, &bi);
+      extra_host_bufs_.push_back(buf);
+      prefix_host_stage_ = {bi.host_address, bi.device_address, cand};
+      if (cand < target_bytes) {
+        prefix_host_stage_maxed_ = true;
+      }
+      return prefix_host_stage_;
+    }
+    prefix_host_stage_maxed_ = true;
+    if (cand <= min_bytes) break;
+    uint64_t half = align_up(cand / 2ull, align);
+    cand = (half < cand) ? std::max(min_bytes, half) : min_bytes;
+  }
+  if (prefix_host_stage_.host_ptr != nullptr && prefix_host_stage_.size >= min_bytes) {
+    return prefix_host_stage_;
+  }
+  throw std::runtime_error(
+      "DirectRuntime::acquire_prefix_host_stage: insufficient SCAL host_shared memory (need >= " +
+      std::to_string(min_bytes) + " B)");
+}
+
+std::pair<DirectHbmBlock, DirectHbmBlock> DirectRuntime::acquire_prefix_plan_slots(
+    uint64_t slot_bytes) {
+  std::lock_guard<std::mutex> lk(mu_);
+  slot_bytes = align_up(std::max<uint64_t>(slot_bytes, 4096ull), 256ull);
+  if (prefix_plan_slots_[0].dev_addr != 0 && prefix_plan_slots_[0].size >= slot_bytes &&
+      prefix_plan_slots_[1].dev_addr != 0 && prefix_plan_slots_[1].size >= slot_bytes) {
+    return {prefix_plan_slots_[0], prefix_plan_slots_[1]};
+  }
+  prefix_plan_slots_[0] = alloc_hbm_unlocked(
+      static_cast<uint8_t>(DirectPlan::AllocMode::PERSISTENT), slot_bytes, 256ull);
+  prefix_plan_slots_[1] = alloc_hbm_unlocked(
+      static_cast<uint8_t>(DirectPlan::AllocMode::PERSISTENT), slot_bytes, 256ull);
+  return {prefix_plan_slots_[0], prefix_plan_slots_[1]};
+}
+
+std::pair<DirectHostBlock, DirectHostBlock> DirectRuntime::acquire_prefix_plan_host_slots(
+    uint64_t per_slot_bytes) {
+  std::lock_guard<std::mutex> lk(mu_);
+  per_slot_bytes = align_up(std::max<uint64_t>(per_slot_bytes, 4096ull), 4096ull);
+  if (prefix_plan_host_slots_[0].host_ptr != nullptr &&
+      prefix_plan_host_slots_[0].size >= per_slot_bytes &&
+      prefix_plan_host_slots_[1].host_ptr != nullptr &&
+      prefix_plan_host_slots_[1].size >= per_slot_bytes) {
+    return {prefix_plan_host_slots_[0], prefix_plan_host_slots_[1]};
+  }
+  const uint64_t total_bytes = 2ull * per_slot_bytes;
+  scal_buffer_handle_t buf = nullptr;
+  int rc = scal_allocate_aligned_buffer(host_pool_, total_bytes, 4096u, &buf);
+  if (rc != SCAL_SUCCESS || buf == nullptr) {
+    throw std::runtime_error(
+        "DirectRuntime::acquire_prefix_plan_host_slots: host_shared alloc failed (" +
+        std::to_string(total_bytes) + " B, rc=" + std::to_string(rc) + ")");
+  }
+  scal_buffer_info_t bi{};
+  scal_buffer_get_info(buf, &bi);
+  extra_host_bufs_.push_back(buf);
+  auto* base_host = static_cast<uint8_t*>(bi.host_address);
+  prefix_plan_host_slots_[0] = {base_host, bi.device_address, per_slot_bytes};
+  prefix_plan_host_slots_[1] = {base_host + per_slot_bytes,
+                                bi.device_address + per_slot_bytes,
+                                per_slot_bytes};
+  return {prefix_plan_host_slots_[0], prefix_plan_host_slots_[1]};
 }
 
 DirectHostBlock DirectRuntime::alloc_host_thp(uint64_t size) {
@@ -827,34 +946,211 @@ void DirectRuntime::wait_all_async(uint64_t timeout_us) {
 void DirectRuntime::emit_pdma_batch_to_sob(const std::vector<PdmaAsyncCopy>& items,
                                            bool is_d2h, uint16_t sob_id) {
   if (items.empty()) return;
-  if (items.size() > 8u) {
-    throw std::runtime_error("DirectRuntime::emit_pdma_batch_to_sob: batch_count > 8");
-  }
   __sync_synchronize();
-  const size_t cmd_bytes = sizeof(sched_arc_cmd_pdma_batch_transfer_t) +
-                           items.size() * sizeof(sched_arc_pdma_commands_params_t);
-  emit_ccb_align(cmd_bytes);
-  std::vector<uint8_t> buf(cmd_bytes, 0);
-  sched_arc_cmd_pdma_batch_transfer_t hdr{};
-  hdr.opcode = SCHED_COMPUTE_ARC_CMD_PDMA_BATCH_TRANSFER;
-  hdr.engine_group_type = is_d2h ? SCAL_PDMA_RX_GROUP : SCAL_PDMA_TX_DATA_GROUP;
-  hdr.watch_dog_sig_value = 0;
-  hdr.signal_to_cg = 0;
-  hdr.workload_type = ENG_PDMA_ARC_CMD_BATCH_NO_FRAGMENTATION;
-  hdr.stream_ctxt_id = is_d2h ? PDMA_DIR_DEV2HOST : PDMA_DIR_HOST2DEV;
-  hdr.has_payload = 1;
-  hdr.batch_count = static_cast<uint32_t>(items.size());
-  hdr.pay_data = 0x80000001u;
-  hdr.pay_addr = static_cast<uint32_t>(kGaudi2Sm2Base + uint64_t(sob_id) * 4ull);
-  std::memcpy(buf.data(), &hdr, sizeof(hdr));
-  for (size_t i = 0; i < items.size(); ++i) {
-    sched_arc_pdma_commands_params_t p{};
-    p.transfer_size = items[i].bytes;
-    p.src_addr = items[i].src_dev;
-    p.dst_addr = items[i].dst_dev;
-    std::memcpy(buf.data() + sizeof(hdr) + i * sizeof(p), &p, sizeof(p));
+  constexpr size_t kMaxBatch = SCHED_PDMA_MAX_BATCH_TRANSFER_COUNT;  // 4 on Gaudi2 ARC FW
+  uint8_t buf[sizeof(sched_arc_cmd_pdma_batch_transfer_t) +
+              kMaxBatch * sizeof(sched_arc_pdma_commands_params_t)];
+  for (size_t off = 0; off < items.size(); off += kMaxBatch) {
+    const size_t cnt = std::min(kMaxBatch, items.size() - off);
+    const bool is_last = (off + cnt == items.size());
+    const size_t cmd_bytes = sizeof(sched_arc_cmd_pdma_batch_transfer_t) +
+                             cnt * sizeof(sched_arc_pdma_commands_params_t);
+    emit_ccb_align(cmd_bytes);
+    std::memset(buf, 0, cmd_bytes);
+    sched_arc_cmd_pdma_batch_transfer_t hdr{};
+    hdr.opcode = SCHED_COMPUTE_ARC_CMD_PDMA_BATCH_TRANSFER;
+    hdr.engine_group_type = is_d2h ? SCAL_PDMA_RX_GROUP : SCAL_PDMA_TX_DATA_GROUP;
+    hdr.watch_dog_sig_value = 0;
+    hdr.signal_to_cg = 0;
+    hdr.workload_type = ENG_PDMA_ARC_CMD_BATCH_NO_FRAGMENTATION;
+    hdr.stream_ctxt_id = is_d2h ? PDMA_DIR_DEV2HOST : PDMA_DIR_HOST2DEV;
+    hdr.has_payload = is_last ? 1u : 0u;
+    hdr.batch_count = static_cast<uint32_t>(cnt);
+    hdr.pay_data = is_last ? 0x80000001u : 0u;
+    hdr.pay_addr = is_last
+                       ? static_cast<uint32_t>(kGaudi2Sm2Base + uint64_t(sob_id) * 4ull)
+                       : 0u;
+    std::memcpy(buf, &hdr, sizeof(hdr));
+    for (size_t i = 0; i < cnt; ++i) {
+      sched_arc_pdma_commands_params_t p{};
+      p.transfer_size = items[off + i].bytes;
+      p.src_addr = items[off + i].src_dev;
+      p.dst_addr = items[off + i].dst_dev;
+      std::memcpy(buf + sizeof(hdr) + i * sizeof(p), &p, sizeof(p));
+    }
+    emit_ccb_raw(buf, cmd_bytes);
   }
-  emit_ccb_raw(buf.data(), cmd_bytes);
+}
+
+uint64_t DirectRuntime::submit_bg_pdma_d2h(const std::vector<PdmaAsyncCopy>& items) {
+  if (items.empty()) {
+    std::lock_guard<std::mutex> lk(bg_mu_);
+    return bg_hfc_submitted_;
+  }
+  if (!has_bg_pdma_stream_) {
+    // Fallback if running with a 1-stream custom SCAL config: serialize cleanly under mu_,
+    // chunking to <= 256 items per CCB submit so large D2H batches never exceed the 64 KiB CCB window.
+    constexpr size_t kMaxItemsPerSubmit = 256;
+    std::lock_guard<std::mutex> lk(mu_);
+    wait_all_async_unlocked();
+    for (size_t s_off = 0; s_off < items.size(); s_off += kMaxItemsPerSubmit) {
+      const size_t s_end = std::min(items.size(), s_off + kMaxItemsPerSubmit);
+      std::vector<PdmaAsyncCopy> chunk(items.begin() + s_off, items.begin() + s_end);
+      emit_pdma_batch_to_sob(chunk, /*is_d2h=*/true, static_cast<uint16_t>(hfc_info_.so_index));
+      submit_ccb();
+      wait_fence(1, 10000000ull);
+    }
+    std::lock_guard<std::mutex> blk(bg_mu_);
+    ++bg_hfc_submitted_;
+    bg_hfc_expected_ = bg_hfc_submitted_;
+    return bg_hfc_submitted_;
+  }
+
+  std::lock_guard<std::mutex> lk(bg_mu_);
+  const uint32_t chunk = bg_stream_info_.command_alignment
+                             ? bg_stream_info_.command_alignment
+                             : SCHED_ARC_CCB_STREAM_BUFF_SIZE;
+  const uint32_t sub_align = bg_stream_info_.submission_alignment
+                                 ? bg_stream_info_.submission_alignment
+                                 : 64u;
+  auto emit_bg_raw = [&](const void* data, size_t bytes) {
+    auto* base = static_cast<uint8_t*>(bg_ccb_info_.host_address);
+    uint32_t off = bg_ccb_pi_bytes_ % bg_ccb_size_;
+    if (off + bytes <= bg_ccb_size_) {
+      std::memcpy(base + off, data, bytes);
+    } else {
+      size_t first = bg_ccb_size_ - off;
+      std::memcpy(base + off, data, first);
+      std::memcpy(base, static_cast<const uint8_t*>(data) + first, bytes - first);
+    }
+    bg_ccb_pi_bytes_ += static_cast<uint32_t>(bytes);
+  };
+  auto emit_bg_align = [&](size_t cmd_bytes) {
+    uint32_t rem = chunk - (bg_ccb_pi_bytes_ % chunk);
+    if (cmd_bytes > rem) {
+      uint32_t pad[64] = {};
+      sched_arc_cmd_nop_t nop{};
+      nop.opcode = SCHED_COMPUTE_ARC_CMD_NOP;
+      nop.padding_count = (rem / 4u) - 1u;
+      std::memcpy(pad, &nop, sizeof(nop));
+      emit_bg_raw(pad, rem);
+    }
+  };
+  auto wait_bg_credits = [&](uint64_t credits, uint64_t timeout_us) {
+    if (credits == 0) return;
+    bg_hfc_expected_ += credits;
+    if (bg_hfc_info_.ctr) {
+      auto t0 = std::chrono::steady_clock::now();
+      while (*bg_hfc_info_.ctr < bg_hfc_expected_) {
+        auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+        if (dt > 50) break;  // Brief 50 us poll, then yield to SCAL wait without burning CPU
+        __builtin_ia32_pause();
+      }
+    }
+    int rc = scal_host_fence_counter_wait(bg_hfc_, credits, timeout_us);
+    if (rc != SCAL_SUCCESS) {
+      throw std::runtime_error("DirectRuntime: bg host_fence_counter_wait failed: " +
+                               std::to_string(rc));
+    }
+  };
+
+  // Cap each CCB submission to <= 256 items (64 PDMA_BATCH_TRANSFER commands <= 16 KiB << 64 KiB).
+  constexpr size_t kMaxItemsPerSubmit = 256;
+  constexpr size_t kMaxBatch = SCHED_PDMA_MAX_BATCH_TRANSFER_COUNT;
+  uint8_t buf[sizeof(sched_arc_cmd_pdma_batch_transfer_t) +
+              kMaxBatch * sizeof(sched_arc_pdma_commands_params_t)];
+
+  for (size_t s_off = 0; s_off < items.size(); s_off += kMaxItemsPerSubmit) {
+    // Keep at most 2 submissions in flight so the 256 KiB bg_ccb ring never wraps over live cmds.
+    if (bg_hfc_submitted_ - bg_hfc_expected_ >= 2ull) {
+      wait_bg_credits((bg_hfc_submitted_ - bg_hfc_expected_) - 1ull, 10000000ull);
+    }
+    const size_t s_end = std::min(items.size(), s_off + kMaxItemsPerSubmit);
+    for (size_t off = s_off; off < s_end; off += kMaxBatch) {
+      const size_t cnt = std::min(kMaxBatch, s_end - off);
+      const bool is_last = (off + cnt == s_end);
+      const size_t cmd_bytes = sizeof(sched_arc_cmd_pdma_batch_transfer_t) +
+                               cnt * sizeof(sched_arc_pdma_commands_params_t);
+      emit_bg_align(cmd_bytes);
+      std::memset(buf, 0, cmd_bytes);
+      sched_arc_cmd_pdma_batch_transfer_t hdr{};
+      hdr.opcode = SCHED_COMPUTE_ARC_CMD_PDMA_BATCH_TRANSFER;
+      hdr.engine_group_type = SCAL_PDMA_RX_GROUP;
+      hdr.watch_dog_sig_value = 0;
+      hdr.signal_to_cg = 0;
+      hdr.workload_type = ENG_PDMA_ARC_CMD_BATCH_NO_FRAGMENTATION;
+      hdr.stream_ctxt_id = PDMA_DIR_DEV2HOST;
+      hdr.has_payload = is_last ? 1u : 0u;
+      hdr.batch_count = static_cast<uint32_t>(cnt);
+      hdr.pay_data = is_last ? 0x80000001u : 0u;
+      hdr.pay_addr =
+          is_last
+              ? static_cast<uint32_t>(kGaudi2Sm2Base + uint64_t(bg_hfc_info_.so_index) * 4ull)
+              : 0u;
+      std::memcpy(buf, &hdr, sizeof(hdr));
+      for (size_t i = 0; i < cnt; ++i) {
+        sched_arc_pdma_commands_params_t p{};
+        p.transfer_size = items[off + i].bytes;
+        p.src_addr = items[off + i].src_dev;
+        p.dst_addr = items[off + i].dst_dev;
+        std::memcpy(buf + sizeof(hdr) + i * sizeof(p), &p, sizeof(p));
+      }
+      emit_bg_raw(buf, cmd_bytes);
+    }
+
+    while ((bg_ccb_pi_bytes_ % sub_align) != 0) {
+      uint32_t to_align = sub_align - (bg_ccb_pi_bytes_ % sub_align);
+      uint32_t to_chunk = chunk - (bg_ccb_pi_bytes_ % chunk);
+      uint32_t rem = std::min(to_align, to_chunk);
+      uint32_t pad[64] = {};
+      sched_arc_cmd_nop_t nop{};
+      nop.opcode = SCHED_COMPUTE_ARC_CMD_NOP;
+      nop.padding_count = (rem / 4u) - 1u;
+      std::memcpy(pad, &nop, sizeof(nop));
+      emit_bg_raw(pad, rem);
+    }
+    __sync_synchronize();
+    int rc = scal_stream_submit(bg_stream_, bg_ccb_pi_bytes_ % bg_ccb_size_, sub_align);
+    if (rc != SCAL_SUCCESS) {
+      throw std::runtime_error("DirectRuntime: bg scal_stream_submit failed: " +
+                               std::to_string(rc));
+    }
+    ++bg_hfc_submitted_;
+  }
+  return bg_hfc_submitted_;
+}
+
+void DirectRuntime::wait_bg_pdma_target(uint64_t target, uint64_t timeout_us) {
+  std::lock_guard<std::mutex> lk(bg_mu_);
+  if (!has_bg_pdma_stream_ || target <= bg_hfc_expected_) return;
+  const uint64_t credits = target - bg_hfc_expected_;
+  bg_hfc_expected_ = target;
+  if (bg_hfc_info_.ctr) {
+    auto t0 = std::chrono::steady_clock::now();
+    while (*bg_hfc_info_.ctr < bg_hfc_expected_) {
+      auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count();
+      if (dt > 50) break;
+      __builtin_ia32_pause();
+    }
+  }
+  int rc = scal_host_fence_counter_wait(bg_hfc_, credits, timeout_us);
+  if (rc != SCAL_SUCCESS) {
+    throw std::runtime_error("DirectRuntime: bg host_fence_counter_wait failed: " +
+                             std::to_string(rc));
+  }
+}
+
+void DirectRuntime::wait_all_bg_pdma(uint64_t timeout_us) {
+  uint64_t target = 0;
+  {
+    std::lock_guard<std::mutex> lk(bg_mu_);
+    target = bg_hfc_submitted_;
+  }
+  wait_bg_pdma_target(target, timeout_us);
 }
 
 void DirectRuntime::pdma_h2d_from_stage_unlocked(uint64_t dst_dev, uint64_t bytes) {

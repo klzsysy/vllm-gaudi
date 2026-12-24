@@ -27,6 +27,15 @@ def configure_scal_env(force: bool = False) -> str:
         os.environ["SCAL_CFG_FILE_PATH"] = SCAL_CONFIG_PATH
     if force or not os.environ.get("SCAL_CONFIG_FILE_PATH"):
         os.environ["SCAL_CONFIG_FILE_PATH"] = os.environ["SCAL_CFG_FILE_PATH"]
+    if not os.environ.get("GC_KERNEL_PATH"):
+        repo_root = _DIR.parents[2]
+        for cand in (
+            repo_root / "build" / "hpu" / "libvllm_qwen4_tpc_bundle.so",
+            Path("/usr/lib/habanalabs/libtpc_kernels.so"),
+        ):
+            if cand.is_file():
+                os.environ["GC_KERNEL_PATH"] = str(cand)
+                break
     return os.environ["SCAL_CFG_FILE_PATH"]
 
 

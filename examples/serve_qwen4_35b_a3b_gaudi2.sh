@@ -54,6 +54,17 @@ export VLLM_QWEN4_DIRECT_ENGINE="${VLLM_QWEN4_DIRECT_ENGINE:-1}"
 export VLLM_QWEN4_DIRECT_PREFILL="${VLLM_QWEN4_DIRECT_PREFILL:-1}"
 export VLLM_QWEN4_UNIFIED_FP8_KV="${VLLM_QWEN4_UNIFIED_FP8_KV:-1}"
 export VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS="${VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS:-1}"
+# Phase 13 P1: Configurable L1 HBM + L2 Host RAM Sparse-Checkpoint Prefix Cache
+# (L3 NVMe SSD cold tier is deferred / TODO).
+# VLLM_QWEN4_PREFIX_RAM_LIMIT accepts a percentage/ratio of available Host RAM (default: 50%)
+# or an explicit absolute capacity (e.g. 48G, 32768M, 48), or 0 to disable L2.
+export VLLM_QWEN4_PREFIX_CACHE="${VLLM_QWEN4_PREFIX_CACHE:-1}"
+export VLLM_QWEN4_PREFIX_CKPT_STRIDE="${VLLM_QWEN4_PREFIX_CKPT_STRIDE:-32768}"
+export VLLM_QWEN4_PREFIX_L1_CKPTS="${VLLM_QWEN4_PREFIX_L1_CKPTS:-16}"
+export VLLM_QWEN4_PREFIX_RAM_LIMIT="${VLLM_QWEN4_PREFIX_RAM_LIMIT:-50%}"
+# TODO(Phase13-P1-L3): NVMe SSD L3 cold tier deferred; placeholders reserved.
+export VLLM_QWEN4_PREFIX_SSD_GB="${VLLM_QWEN4_PREFIX_SSD_GB:-0}"
+export VLLM_QWEN4_PREFIX_SSD_DIR="${VLLM_QWEN4_PREFIX_SSD_DIR:-}"
 # In Direct-Native + Unified FP8 mode, all FP8 weights & recipe workspaces are pre-allocated
 # before free_hpu_memory is queried and Direct prefill/decode use static pre-reserved scratch;
 # 0.94 of free_hpu_memory (~58.5 GiB) still leaves ~4.6-5.0 GiB free HBM safety headroom for
@@ -68,10 +79,13 @@ fi
 VLLM_GRAPH_RESERVED_MEM="${VLLM_GRAPH_RESERVED_MEM:-0.02}"
 MTP_TOKENS="${MTP_TOKENS:-2}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
-# Default to compact GDN (prefix caching off) above 256K so 1M native context fits in 96 GiB HBM
-# alongside FP8 PLE in HBM + 1L MTP. Set ENABLE_PREFIX_CACHING=1 explicitly for <=256K multi-turn caching.
+# Default to compact GDN (--no-enable-prefix-caching) whenever Qwen4 Sparse-Checkpoint Prefix
+# Cache (L1 HBM + L2 Host RAM) is enabled or MAX_MODEL_LEN > 256K, keeping full 4.35M-token KV
+# capacity alongside FP8 PLE + 1L MTP. Set ENABLE_PREFIX_CACHING=1 explicitly to force upstream APC.
 if [[ -z "${ENABLE_PREFIX_CACHING+x}" ]]; then
-  if (( MAX_MODEL_LEN > 262144 )); then
+  if [[ "${VLLM_QWEN4_PREFIX_CACHE}" != "0" && "${VLLM_QWEN4_PREFIX_CACHE}" != "false" && "${VLLM_QWEN4_DIRECT_ENGINE}" != "0" && "${VLLM_QWEN4_UNIFIED_FP8_KV}" != "0" ]]; then
+    ENABLE_PREFIX_CACHING=0
+  elif (( MAX_MODEL_LEN > 262144 )); then
     ENABLE_PREFIX_CACHING=0
   else
     ENABLE_PREFIX_CACHING=1

@@ -49,6 +49,41 @@ def _hpu_get_memory_info(device=None) -> tuple[int, int]:
 
 torch.accelerator.get_memory_info = _hpu_get_memory_info
 
+
+# Work around a Habana 1.24.2 FxToJitLowering._get_stack_trace crash on Python 3.12
+# when torch.fx.graph._parse_stack_trace returns None for Dynamo resume frames with
+# a blank code line (raising AttributeError: 'NoneType' object has no attribute 'file').
+def _patch_habana_fx_stack_trace() -> None:
+    try:
+        from habana_frameworks.torch.dynamo._fx_to_jit_lowering import (
+            FxToJitLowering,
+        )
+    except Exception:
+        return
+
+    orig_fn = getattr(FxToJitLowering, "_get_stack_trace", None)
+    if orig_fn is None or getattr(orig_fn, "_vllm_gaudi_none_safe", False):
+        return
+
+    def _safe_get_stack_trace(self, fx_node):
+        try:
+            return orig_fn(self, fx_node)
+        except AttributeError:
+            st = getattr(fx_node, "stack_trace", None)
+            if not st:
+                return None
+            for raw_line in reversed(str(st).splitlines()):
+                line = raw_line.strip()
+                if line.startswith('File "'):
+                    return line
+            return None
+
+    _safe_get_stack_trace._vllm_gaudi_none_safe = True  # type: ignore[attr-defined]
+    FxToJitLowering._get_stack_trace = _safe_get_stack_trace
+
+
+_patch_habana_fx_stack_trace()
+
 QWEN3_5_HYBRID_ARCHS = frozenset({
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
@@ -150,6 +185,21 @@ class HpuPlatform(Platform):
         "VLLM_MOE_CHUNK",
         "VLLM_MOE_TOKEN_BOUNDARY",
         "VLLM_MULTIMODAL_RESOLUTIONS",
+        "VLLM_QWEN4_LIGHT_WARMUP",
+        "VLLM_QWEN4_PREFIX_BOUNDARY_TOKEN_IDS",
+        "VLLM_QWEN4_PREFIX_CACHE",
+        "VLLM_QWEN4_PREFIX_CKPT_STRIDE",
+        "VLLM_QWEN4_PREFIX_MIN_TOKENS",
+        "VLLM_QWEN4_PREFIX_L1_CKPTS",
+        "VLLM_QWEN4_PREFIX_L2_PMMU",
+        "VLLM_QWEN4_PREFIX_MSG_BOUNDARY",
+        "VLLM_QWEN4_PREFIX_RAM_LIMIT",
+        "VLLM_QWEN4_PREFIX_RAM_GB",
+        "VLLM_QWEN4_PREFIX_STAGE_MB",
+        "VLLM_QWEN4_PREFIX_SSD_GB",
+        "VLLM_QWEN4_PREFIX_SSD_DIR",
+        "VLLM_QWEN4_PREFIX_TAIL_SUBSTRIDE",
+        "VLLM_QWEN4_PREFIX_TAIL_WINDOW",
         "VLLM_SKIP_WARMUP",
         "VLLM_WEIGHT_LOAD_FORCE_SYNC",
     )
@@ -410,10 +460,37 @@ class HpuPlatform(Platform):
             logger.info("[HPU] Disabling async scheduling for Qwen4 host/non-TPC PLE so CPU lookup has exact token ids.")
             vllm_config.scheduler_config.async_scheduling = False
         # Runs after the async scheduling decisions above, which it depends on.
+        cls._maybe_enable_qwen4_sparse_prefix_cache(vllm_config)
         cls._maybe_use_hpu_scheduler(vllm_config)
         cls._reject_unsupported_engine_features(vllm_config)
 
         cls._maybe_disable_chunked_mm_input(vllm_config)
+
+    @classmethod
+    def _maybe_enable_qwen4_sparse_prefix_cache(cls, vllm_config: VllmConfig) -> None:
+        """Auto-attach Qwen4SparsePrefixConnector (L1 HBM + L2 Host RAM; L3 NVMe TODO)
+        when VLLM_QWEN4_PREFIX_CACHE=1 and native APC / external KVTransfer are not set."""
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import (
+            QWEN4_SPARSE_PREFIX_CONNECTOR_MODULE,
+            QWEN4_SPARSE_PREFIX_CONNECTOR_NAME,
+            can_enable_qwen4_sparse_prefix_cache,
+        )
+
+        if vllm_config.kv_transfer_config is not None:
+            return
+        if not can_enable_qwen4_sparse_prefix_cache(vllm_config):
+            return
+        from vllm.config.kv_transfer import KVTransferConfig
+
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector=QWEN4_SPARSE_PREFIX_CONNECTOR_NAME,
+            kv_role="kv_both",
+            kv_connector_module_path=QWEN4_SPARSE_PREFIX_CONNECTOR_MODULE,
+        )
+        logger.info(
+            "[HPU] Enabled Qwen4 Sparse-Checkpoint Prefix Cache (%s: L1 HBM + L2 Host RAM; L3 NVMe=TODO).",
+            QWEN4_SPARSE_PREFIX_CONNECTOR_NAME,
+        )
 
     @classmethod
     def _maybe_use_hpu_scheduler(cls, vllm_config: VllmConfig) -> None:
@@ -446,7 +523,12 @@ class HpuPlatform(Platform):
                 gaudi_envs.VLLM_HPU_PREFILL_CHUNK_CAP,
             )
         )
-        if needs_hybrid_split or has_hpu_prefill_policy:
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import is_qwen4_sparse_prefix_connector
+
+        has_qwen4_sparse_prefix = is_qwen4_sparse_prefix_connector(
+            getattr(vllm_config, "kv_transfer_config", None)
+        )
+        if needs_hybrid_split or has_hpu_prefill_policy or has_qwen4_sparse_prefix:
             scheduler_config.scheduler_cls = "vllm_gaudi.v1.core.sched.hpu_scheduler.HPUScheduler"
 
     @classmethod
@@ -886,9 +968,12 @@ class HpuPlatform(Platform):
         if num_gdn <= 0:
             return False
         # Compact-GDN is auto-disabled for PD-disaggregated serving only;
-        # prefix caching is compatible (the state rows mirror the shared
-        # block table instead of per-request private slots).
-        return getattr(vllm_config, 'kv_transfer_config', None) is None
+        # prefix caching and Qwen4 sparse prefix cache are compatible.
+        kv_tc = getattr(vllm_config, 'kv_transfer_config', None)
+        if kv_tc is None:
+            return True
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import is_qwen4_sparse_prefix_connector
+        return is_qwen4_sparse_prefix_connector(kv_tc)
 
     @classmethod
     def _maybe_disable_synapse_input_reuse(cls, vllm_config: VllmConfig) -> None:

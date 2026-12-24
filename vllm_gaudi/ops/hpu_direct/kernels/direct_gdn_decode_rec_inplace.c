@@ -141,7 +141,6 @@ void main(tensor ssm_state, tensor mixed_qkv, tensor ba, tensor z,
 
         for (int r = 0; r < seq_len; ++r) {
             int ss = s_i32_ld_g((__global__ int*)gen_addr((int5){row_base + r, 0, 0, 0, 0}, store_indices));
-            if (ss >= num_slots) ss = ss % num_slots;
             gdr_st_slots[r] = ss;
         }
 

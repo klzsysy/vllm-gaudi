@@ -37,6 +37,11 @@ struct DirectPrefillSeq {
   uint32_t ple_store_slot = 0;
   bool ple_has_init = false;
   int32_t req_tail_id = -1;        // Path-1 active-tail request slot (-1 => auto si fallback, <= -2 => direct FP8 without tail ring)
+  // Optional mid-chunk 128-aligned recurrent state snapshot (eliminates 2-step tail splitting!):
+  // When 128 <= snap_tok_len < tok_len and (snap_tok_len % 128) == 0 and snap_ckpt_base != 0,
+  // captures all 84 recurrent slices at snap_tok_len directly into snap_ckpt_base in-flight.
+  uint32_t snap_tok_len = 0;
+  uint64_t snap_ckpt_base = 0;
 };
 
 struct DirectPrefillStepArgs {
@@ -81,6 +86,9 @@ class DirectQwen4PrefillEngine {
   // Execute full 40-layer + Layer 1 PLE + Final HC prefill pass!
   DirectPrefillStats run_prefill_step(const DirectPrefillStepArgs& args);
 
+  // Total 64B-aligned byte size of a mid-chunk recurrent checkpoint snapshot slot.
+  uint64_t snap_ckpt_total_bytes() const { return snap_ckpt_total_bytes_; }
+
   static uint64_t required_scratch_bytes(uint32_t max_tokens = 8192);
 
  private:
@@ -96,6 +104,7 @@ class DirectQwen4PrefillEngine {
     uint64_t h_vis = 0;            // [T_max] INT32
     uint64_t h_mrope_pos = 0;      // [T_max, 3] INT32
     uint64_t h_gdn_st_io = 0;      // [32, 128, 128] FP32 (2 MiB fixed-addr GDN state IO!)
+    uint64_t h_gdn_st_snap = 0;    // [32, 128, 128] FP32 (2 MiB mid-chunk GDN snapshot IO!)
     uint64_t h_qsa_part_amax = 0;  // [24, 2] FP32
     uint64_t h_qsa_tile_loc0 = 0;  // [64] INT32
     uint64_t h_qsa_tile_endg = 0;  // [64] INT32
@@ -159,11 +168,13 @@ class DirectQwen4PrefillEngine {
   };
 
   void setup_hbm_layout(uint64_t base, uint64_t bytes);
+  void init_snap_ckpt_layout();
   void run_prologue(const DirectPrefillStepArgs& args, std::vector<QsaSeqMeta>& qsa_meta);
   void run_ple_layer(const DirectPrefillStepArgs& args);
-  void run_gdn_layer(const DirectLayerWeights& lw, const DirectPrefillStepArgs& args,
-                     SubTimings* sub);
-  void run_qsa_layer(const DirectLayerWeights& lw, const DirectPrefillStepArgs& args,
+  void run_gdn_layer(uint32_t li, const DirectLayerWeights& lw,
+                     const DirectPrefillStepArgs& args, SubTimings* sub);
+  void run_qsa_layer(uint32_t li, const DirectLayerWeights& lw,
+                     const DirectPrefillStepArgs& args,
                      const std::vector<QsaSeqMeta>& qsa_meta, SubTimings* sub);
   void run_moe_layer(const DirectLayerWeights& lw, uint32_t T, SubTimings* sub);
 
@@ -212,6 +223,17 @@ class DirectQwen4PrefillEngine {
   std::unordered_map<uint32_t, std::unique_ptr<DirectPlan>> router_se_cache_;
   std::unordered_map<GlueCacheKey, std::unique_ptr<DirectPlan>, GlueCacheKeyHash> glue_cache_;
   bool verbose_ = false;
+
+  // Byte offsets within a contiguous recurrent checkpoint slot (matching Qwen4SparsePrefixConnector):
+  std::vector<uint64_t> snap_gdn_conv_off_;
+  std::vector<uint64_t> snap_gdn_ssm_off_;
+  std::vector<uint64_t> snap_qsa_raw_off_;
+  std::vector<uint64_t> snap_qsa_pos_off_;
+  uint64_t snap_ple_conv_off_ = 0;
+  uint64_t snap_ple_hist_off_ = 0;
+  uint64_t snap_mtp_ring_off_ = 0;
+  uint32_t snap_mtp_ring_bytes_ = 0;
+  uint64_t snap_ckpt_total_bytes_ = 0;
 };
 
 }  // namespace vllm_direct

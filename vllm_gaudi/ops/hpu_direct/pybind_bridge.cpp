@@ -14,6 +14,7 @@
 #include "direct_gdn_prefill.hpp"
 #include "direct_moe_prefill.hpp"
 #include "direct_qsa_prefill.hpp"
+#include "direct_prefix_xfer.hpp"
 #include "direct_qwen4_decode.hpp"
 #include "direct_qwen4_prefill.hpp"
 #include "direct_runtime.hpp"
@@ -300,7 +301,8 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
            py::arg("final_st_addr"), py::arg("out_addr"), py::arg("T"),
            py::arg("has_init") = false,
            py::arg("q_scale") = 0.08838834764831845f, py::arg("Hk") = 16,
-           py::arg("HV") = 32, py::arg("state_is_bf16") = false);
+           py::arg("HV") = 32, py::arg("state_is_bf16") = false,
+           py::arg("snap_chunk") = 0, py::arg("snap_st_addr") = 0);
 
   py::class_<DirectQsaRunStats>(m, "DirectQsaRunStats")
       .def_readonly("build_us", &DirectQsaRunStats::build_us)
@@ -710,7 +712,9 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
       .def_readwrite("ple_load_slot", &DirectPrefillSeq::ple_load_slot)
       .def_readwrite("ple_store_slot", &DirectPrefillSeq::ple_store_slot)
       .def_readwrite("ple_has_init", &DirectPrefillSeq::ple_has_init)
-      .def_readwrite("req_tail_id", &DirectPrefillSeq::req_tail_id);
+      .def_readwrite("req_tail_id", &DirectPrefillSeq::req_tail_id)
+      .def_readwrite("snap_tok_len", &DirectPrefillSeq::snap_tok_len)
+      .def_readwrite("snap_ckpt_base", &DirectPrefillSeq::snap_ckpt_base);
 
   py::class_<DirectPrefillStepArgs>(m, "DirectPrefillStepArgs")
       .def(py::init<>())
@@ -746,7 +750,70 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
            &DirectQwen4PrefillEngine::prewarm_prefill_mme_shapes)
       .def("run_prefill_step", &DirectQwen4PrefillEngine::run_prefill_step,
            py::arg("args"))
+      .def("snap_ckpt_total_bytes",
+           &DirectQwen4PrefillEngine::snap_ckpt_total_bytes)
       .def_static("required_scratch_bytes",
                   &DirectQwen4PrefillEngine::required_scratch_bytes,
                   py::arg("max_tokens") = 8192);
+
+  py::class_<PrefixTensorDesc>(m, "PrefixTensorDesc")
+      .def(py::init<>())
+      .def_readwrite("base_addr", &PrefixTensorDesc::base_addr)
+      .def_readwrite("row_stride_bytes", &PrefixTensorDesc::row_stride_bytes)
+      .def_readwrite("row_bytes", &PrefixTensorDesc::row_bytes)
+      .def_readwrite("num_rows", &PrefixTensorDesc::num_rows);
+
+  py::class_<DirectPrefixStats>(m, "DirectPrefixStats")
+      .def_readonly("l2_budget_bytes", &DirectPrefixStats::l2_budget_bytes)
+      .def_readonly("l2_alloc_bytes", &DirectPrefixStats::l2_alloc_bytes)
+      .def_readonly("l2_kv_slots_alloc", &DirectPrefixStats::l2_kv_slots_alloc)
+      .def_readonly("l2_ckpt_slots_alloc", &DirectPrefixStats::l2_ckpt_slots_alloc)
+      .def_readonly("total_edma_bytes", &DirectPrefixStats::total_edma_bytes)
+      .def_readonly("total_h2d_bytes", &DirectPrefixStats::total_h2d_bytes)
+      .def_readonly("total_d2h_bytes", &DirectPrefixStats::total_d2h_bytes)
+      .def_readonly("total_load_ms", &DirectPrefixStats::total_load_ms)
+      .def_readonly("total_save_ms", &DirectPrefixStats::total_save_ms);
+
+  py::class_<DirectPrefixTransfer>(m, "DirectPrefixTransfer")
+      .def(py::init<DirectRuntime&, uint64_t, uint64_t,
+                    std::vector<PrefixTensorDesc>, uint32_t, uint32_t, uint64_t>(),
+           py::arg("rt"), py::arg("hbm_stage_addr"), py::arg("hbm_stage_bytes"),
+           py::arg("kv_tensors"), py::arg("l2_max_kv_slots"),
+           py::arg("l2_max_ckpt_slots"), py::arg("ckpt_total_bytes"),
+           py::keep_alive<1, 2>())
+      .def("packed_kv_block_bytes", &DirectPrefixTransfer::packed_kv_block_bytes)
+      .def("ckpt_total_bytes", &DirectPrefixTransfer::ckpt_total_bytes)
+      .def("l2_max_kv_slots", &DirectPrefixTransfer::l2_max_kv_slots)
+      .def("l2_max_ckpt_slots", &DirectPrefixTransfer::l2_max_ckpt_slots)
+      .def("blocks_per_wave", &DirectPrefixTransfer::blocks_per_wave)
+      .def("num_pmmu_mapped_slabs", &DirectPrefixTransfer::num_pmmu_mapped_slabs)
+      .def("num_host_slabs", &DirectPrefixTransfer::num_host_slabs)
+      .def("edma_copy_kv_blocks", &DirectPrefixTransfer::edma_copy_kv_blocks,
+           py::arg("src_kblks"), py::arg("dst_kblks"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("edma_copy_slices", &DirectPrefixTransfer::edma_copy_slices,
+           py::arg("src_addrs"), py::arg("dst_addrs"), py::arg("byte_sizes"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("l2_save_kv_blocks", &DirectPrefixTransfer::l2_save_kv_blocks,
+           py::arg("src_kblks"), py::arg("dst_l2_slots"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("l2_load_kv_blocks", &DirectPrefixTransfer::l2_load_kv_blocks,
+           py::arg("src_l2_slots"), py::arg("dst_kblks"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("l2_save_recurrent", &DirectPrefixTransfer::l2_save_recurrent,
+           py::arg("src_addrs"), py::arg("byte_sizes"), py::arg("dst_l2_ckpt_slot"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("l2_load_recurrent", &DirectPrefixTransfer::l2_load_recurrent,
+           py::arg("src_l2_ckpt_slot"), py::arg("dst_addrs"), py::arg("byte_sizes"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("enqueue_l2_save_async", &DirectPrefixTransfer::enqueue_l2_save_async,
+           py::arg("entry_id"), py::arg("src_rec_addrs"), py::arg("rec_byte_sizes"),
+           py::arg("dst_l2_ckpt_slot"), py::arg("src_kblks"), py::arg("dst_l2_slots"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("poll_completed_l2_saves", &DirectPrefixTransfer::poll_completed_l2_saves)
+      .def("poll_failed_l2_saves", &DirectPrefixTransfer::poll_failed_l2_saves)
+      .def("wait_all_async_saves", &DirectPrefixTransfer::wait_all_async_saves,
+           py::call_guard<py::gil_scoped_release>())
+      .def("num_inflight_async_saves", &DirectPrefixTransfer::num_inflight_async_saves)
+      .def("stats", &DirectPrefixTransfer::stats);
 }

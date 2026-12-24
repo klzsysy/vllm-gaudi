@@ -35,7 +35,9 @@ class DirectSramGdnPrefill {
                         uint64_t out_addr, uint32_t T, bool has_init = false,
                         float q_scale = 0.08838834764831845f,
                         uint32_t Hk = 16, uint32_t HV = 32,
-                        bool state_is_bf16 = false);
+                        bool state_is_bf16 = false,
+                        uint32_t snap_chunk = 0,
+                        uint64_t snap_st_addr = 0);
 
  private:
   struct CachedPlan {
@@ -44,13 +46,15 @@ class DirectSramGdnPrefill {
   };
 
   struct CacheKey {
-    uint64_t q, k, v, g, beta, init_st, final_st, out;
+    uint64_t q, k, v, g, beta, init_st, final_st, out, snap_st;
     uint32_t T;
     uint32_t flags;  // bit0=has_init, bit1=state_is_bf16
+    uint32_t snap_chunk;
     bool operator==(const CacheKey& o) const {
       return q == o.q && k == o.k && v == o.v && g == o.g && beta == o.beta &&
              init_st == o.init_st && final_st == o.final_st && out == o.out &&
-             T == o.T && flags == o.flags;
+             snap_st == o.snap_st && T == o.T && flags == o.flags &&
+             snap_chunk == o.snap_chunk;
     }
   };
   struct CacheKeyHash {
@@ -58,8 +62,9 @@ class DirectSramGdnPrefill {
       uint64_t h = 14695981039346656037ull;
       auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
       mix(x.q); mix(x.k); mix(x.v); mix(x.g); mix(x.beta);
-      mix(x.init_st); mix(x.final_st); mix(x.out);
+      mix(x.init_st); mix(x.final_st); mix(x.out); mix(x.snap_st);
       mix((uint64_t(x.T) << 2) | x.flags);
+      mix(x.snap_chunk);
       return static_cast<size_t>(h);
     }
   };

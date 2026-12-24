@@ -130,6 +130,7 @@ def main() -> int:
         str(src_dir / "direct_qsa_prefill.cpp"),
         str(src_dir / "direct_qwen4_decode.cpp"),
         str(src_dir / "direct_qwen4_prefill.cpp"),
+        str(src_dir / "direct_prefix_xfer.cpp"),
         str(src_dir / "pybind_bridge.cpp"),
         "-o",
         str(ext_so),

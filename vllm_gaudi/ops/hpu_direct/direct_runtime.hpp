@@ -250,6 +250,16 @@ class DirectRuntime {
   // Allocate from host_shared pool (pinned, device-DMA accessible).
   DirectHostBlock alloc_host(uint64_t size, uint64_t align = 256);
 
+  // Acquire cached atomic pinned host_shared staging block & persistent HBM plan slots for
+  // DirectPrefixTransfer so fallback retries and repeated instantiations never leak host_shared.
+  DirectHostBlock acquire_prefix_host_stage(uint64_t target_bytes,
+                                            uint64_t min_bytes,
+                                            uint64_t align = 4096);
+  std::pair<DirectHbmBlock, DirectHbmBlock> acquire_prefix_plan_slots(
+      uint64_t slot_bytes = 65536);
+  std::pair<DirectHostBlock, DirectHostBlock> acquire_prefix_plan_host_slots(
+      uint64_t per_slot_bytes = 65536);
+
   // Stage 3: 2 MiB THP Host RAM + Gaudi2 PMMU Zero-Copy Mapping (e.g., 19.07 GiB FP8 PLE -> 0 GiB HBM!).
   DirectHostBlock alloc_host_thp(uint64_t size);
   void free_host_thp(uint64_t dev_addr);
@@ -288,6 +298,13 @@ class DirectRuntime {
   void wait_fence_target(uint64_t target, uint64_t timeout_us = 10000000ull);
   void wait_all_async(uint64_t timeout_us = 10000000ull);
   uint64_t hfc_submitted() const { return hfc_submitted_; }
+
+  // Dedicated independent background SCAL PDMA D2H stream (vllm_direct1 + vllm_direct_fence1)
+  // for overlapping L2 prefix checkpoint saves concurrently with foreground vllm_direct0 compute.
+  bool has_bg_pdma_stream() const { return has_bg_pdma_stream_; }
+  uint64_t submit_bg_pdma_d2h(const std::vector<PdmaAsyncCopy>& items);
+  void wait_bg_pdma_target(uint64_t target, uint64_t timeout_us = 10000000ull);
+  void wait_all_bg_pdma(uint64_t timeout_us = 10000000ull);
 
   // Utility: spin-wait on host fence counter for ultra-low latency (<1 us jitter).
   void wait_fence(uint64_t credits = 1, uint64_t timeout_us = 10000000ull);
@@ -390,6 +407,24 @@ class DirectRuntime {
 
   // Tracked extra host allocations to free on shutdown.
   std::vector<scal_buffer_handle_t> extra_host_bufs_;
+  DirectHostBlock prefix_host_stage_{};
+  bool prefix_host_stage_maxed_ = false;
+  DirectHbmBlock prefix_plan_slots_[2]{};
+  DirectHostBlock prefix_plan_host_slots_[2]{};
+
+  // Optional independent background PDMA D2H stream (vllm_direct1 + vllm_direct_fence1).
+  bool has_bg_pdma_stream_ = false;
+  scal_stream_handle_t bg_stream_ = nullptr;
+  scal_stream_info_t bg_stream_info_{};
+  scal_host_fence_counter_handle_t bg_hfc_ = nullptr;
+  scal_host_fence_counter_info_t bg_hfc_info_{};
+  scal_buffer_handle_t bg_ccb_buf_ = nullptr;
+  scal_buffer_info_t bg_ccb_info_{};
+  uint32_t bg_ccb_size_ = 64u * 1024u;
+  uint32_t bg_ccb_pi_bytes_ = 0;
+  uint64_t bg_hfc_expected_ = 0;
+  uint64_t bg_hfc_submitted_ = 0;
+  std::mutex bg_mu_;
   struct ThpHostMapping {
     void* mmap_raw = nullptr;
     uint64_t mmap_len = 0;
@@ -519,6 +554,7 @@ class DirectPlan {
   const std::string& name() const { return name_; }
   uint32_t num_sobs_used() const { return next_sob_off_; }
   uint32_t num_monitors_used() const { return next_mon_off_; }
+  void set_sob_base_offset(uint16_t off) { next_sob_off_ = off; }
   void set_monitor_base_offset(uint16_t off) { next_mon_off_ = off; }
 
   // Convenience shortcut: rt_.run_plan(*this).

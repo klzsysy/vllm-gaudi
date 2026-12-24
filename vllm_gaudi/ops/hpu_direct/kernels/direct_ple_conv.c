@@ -55,7 +55,7 @@ void main(tensor x, tensor conv_state, tensor conv_w_t,
 
             for (int r = 0; r < seq_len; ++r) {
                 int slot = s_i32_ld_g((__global__ int*)gen_addr((int5){row_base + r, 0, 0, 0, 0}, store_indices));
-                if (slot >= 0 && slot < num_slots) {
+                if (slot > 0 && slot < num_slots) {
                     for (int t = 0; t < 9; ++t) {
                         v_bf16_st_tnsr((int5){ch, t, slot, 0, 0}, conv_state, plec_win[r + 1 + t]);
                     }

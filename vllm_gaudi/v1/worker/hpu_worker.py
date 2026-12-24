@@ -782,6 +782,34 @@ class HPUWorker(WorkerBase):
                 # 11 * 65 * 128 * 2 * 512 * 2 B = 178.75 MiB.
                 qsa_tail_ring_bytes = 11 * 65 * 128 * 2 * 512 * 2
                 available = max(0, available - qsa_tail_ring_bytes)
+            from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import (
+                is_qwen4_sparse_prefix_connector,
+                load_qwen4_prefix_config_from_env,
+            )
+            if unified_fp8_kv and is_qwen4_sparse_prefix_connector(
+                getattr(self.vllm_config, "kv_transfer_config", None)
+            ):
+                pcfg = load_qwen4_prefix_config_from_env()
+                # Reserve fixed HBM staging buffer (16 MiB) + L1 recurrent checkpoint pool (~61.6 MiB/slot),
+                # auto-clamping L1 checkpoint slots to <= 8% of remaining KV budget so small-util runs never OOM.
+                est_ckpt_bytes = 64 * 1024 * 1024  # ~61.6 MiB actual + alignment margin
+                stage_bytes = pcfg.hbm_stage_mb * 1024 * 1024
+                max_fit_ckpts = max(0, int((available * 0.08) // est_ckpt_bytes))
+                l1_ckpts_eff = min(pcfg.l1_ckpts, max_fit_ckpts) if pcfg.l1_ckpts > 0 else 0
+                if pcfg.l1_ckpts > 0 and l1_ckpts_eff == 0 and available > (stage_bytes + 4 * est_ckpt_bytes):
+                    l1_ckpts_eff = 2
+                self.model_runner._qwen4_prefix_l1_ckpts_budget = l1_ckpts_eff  # type: ignore[union-attr]
+                prefix_hbm_reserve = stage_bytes + l1_ckpts_eff * est_ckpt_bytes
+                prefix_hbm_reserve = min(prefix_hbm_reserve, available)
+                available = max(0, available - prefix_hbm_reserve)
+                logger.info(
+                    "Qwen4 Sparse Prefix Cache: reserved %s HBM (%d MiB PDMA stage + %d L1 recurrent ckpts), "
+                    "%s remaining for KV.",
+                    format_bytes(prefix_hbm_reserve),
+                    pcfg.hbm_stage_mb,
+                    l1_ckpts_eff,
+                    format_bytes(available),
+                )
 
         gdn_scales_with_blocks = not compact_gdn or self.cache_config.enable_prefix_caching
         if has_attn and has_gdn and gdn_scales_with_blocks:

@@ -1307,6 +1307,12 @@ class HpuKVConnectorModelRunnerMixin:
             return get_kv_transfer_group().get_block_ids_with_load_errors()
         return set()
 
+    @staticmethod
+    def get_kv_connector_worker_meta():
+        if has_kv_transfer_group():
+            return get_kv_transfer_group().build_connector_worker_meta()
+        return None
+
 
 class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
 
@@ -1775,7 +1781,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # P/D: a KV producer reports the M-RoPE position delta of each new request in its step's
         # KVConnectorOutput, so a decode instance without the multimodal inputs can place its tokens.
         kv_transfer_config = vllm_config.kv_transfer_config
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import is_qwen4_sparse_prefix_connector
+        _is_qwen4_prefix_conn = is_qwen4_sparse_prefix_connector(kv_transfer_config)
         self._reports_mrope_position_deltas = (self.uses_mrope and kv_transfer_config is not None
+                                               and not _is_qwen4_prefix_conn
                                                and kv_transfer_config.is_kv_producer)
         self._mrope_position_deltas: dict[str, int] = {}
 
@@ -1829,7 +1838,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     # mirror the shared block table (see
                     # prepare_mamba_state_idxs and the compact allocation
                     # below in initialize_kv_cache).
-                    incompatible = self.vllm_config.kv_transfer_config is not None
+                    from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import is_qwen4_sparse_prefix_connector
+                    incompatible = (self.vllm_config.kv_transfer_config is not None
+                                    and not is_qwen4_sparse_prefix_connector(self.vllm_config.kv_transfer_config))
                     os.environ["VLLM_COMPACT_GDN"] = "0" if incompatible else "1"
                     if incompatible:
                         logger.warning_once("Compact GDN auto-disabled: incompatible with "
@@ -3967,7 +3978,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         for req in load_reqs:
                             requests_type[req] = "decode"
                         requests = store_reqs | load_reqs
-            else:
+            elif hasattr(scheduler_output.kv_connector_metadata, "requests"):
                 requests = scheduler_output.kv_connector_metadata.requests
         # Traverse decodes first
         decode_req_ids = []
@@ -4856,8 +4867,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
     def _create_dummy_prefill_batch_contents(self, num_prefills: int) -> list[PrefillInputData]:
         req_id = str(-1)
-        context_len = 127 if has_kv_transfer_group() else 0
-        query_len = 1 if has_kv_transfer_group() else 128
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import is_qwen4_sparse_prefix_connector
+        is_pd_xfer = has_kv_transfer_group() and not is_qwen4_sparse_prefix_connector(
+            getattr(self.vllm_config, "kv_transfer_config", None)
+        )
+        context_len = 127 if is_pd_xfer else 0
+        query_len = 1 if is_pd_xfer else 128
         prompt_tokens = 128
         token_ids = list(int(i) for i in range(query_len))
         num_blocks = round_up(context_len + query_len, self.attn_block_size) // self.attn_block_size
@@ -5140,7 +5155,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     and all(gid in self._compact_gdn_group_ids for gid in groups_m)):
                 spec_w = self._compact_gdn_spec_width
                 n_gdn_g = self._num_gdn_groups
-                pad_id = self._MAMBA_PAD_BLOCK_ID
+                pad_id = -1
                 mamba_cands_cpu = torch.full((num_kv_groups, B, NS), pad_id, dtype=torch.int32)
                 base_slots = torch.tensor([self._gdn_req_to_base_slot[rid] for rid in req_ids_dec], dtype=torch.int32)
                 cols_t = torch.arange(NS, dtype=torch.int32).clamp(max=max(0, spec_w - 1))
@@ -5244,6 +5259,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
             # 5. Fast check for Pure Direct Fused Greedy Decode (skips PyTorch _prep_hpu_impl graph completely!).
             is_identity_logits = all(int(n_tok) == S for n_tok in num_sampled_tokens_np)
+            is_active_identity_logits = (
+                num_decodes > 0
+                and all(int(n_tok) == S for n_tok in num_sampled_tokens_np[:num_decodes])
+            )
             direct_adapter = getattr(self, "_qwen4_direct_adapter", None)
             ib = self.input_batch
             _, _, _, _direct_scratch_base = self._get_qwen4_direct_gids()
@@ -5291,7 +5310,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             else:
                 _direct_sampling_ok = False
             can_direct_fused_greedy = (
-                is_identity_logits
+                is_active_identity_logits
                 and direct_adapter is not None
                 and direct_adapter.cfg.mtp.enabled
                 and direct_adapter._lm_head_f8 is not None
@@ -5331,7 +5350,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 logger.info(
                     "[DIRECT_PROF] FusedGreedy miss: id_logits=%s adapter=%s greedy=%s nopen=%s "
                     "noallow=%s nobad=%s maxlp=%s lptok=%s argmax_inv=%s think=%s scratch=%d B=%d S=%d K=%d G=%d",
-                    is_identity_logits, direct_adapter is not None, ib.all_greedy, ib.no_penalties,
+                    is_active_identity_logits, direct_adapter is not None, ib.all_greedy, ib.no_penalties,
                     ib.no_allowed_token_ids, not ib.bad_words_token_ids, ib.max_num_logprobs,
                     bool(ib.logprob_token_ids), _no_active_non_argmax_lp,
                     ib.thinking_budget_state_holder is None
@@ -6958,8 +6977,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         batch_changed = self._update_states(scheduler_output)
         if not scheduler_output.total_num_scheduled_tokens:
+            from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import is_qwen4_sparse_prefix_connector
             if not has_kv_transfer_group() or warmup_mode:
-                # Return empty ModelRunnerOuptut if there's no work to do.
+                return EMPTY_MODEL_RUNNER_OUTPUT
+            if is_qwen4_sparse_prefix_connector(getattr(self.vllm_config, "kv_transfer_config", None)):
+                conn = get_kv_transfer_group()
+                poll_fn = getattr(conn, "poll_background_saves", None)
+                if not callable(poll_fn):
+                    poll_fn = getattr(conn, "drain_background_saves", None)
+                wmeta = poll_fn() if callable(poll_fn) else None
+                if wmeta is not None:
+                    return ModelRunnerOutput.with_kv_conn_output_only(
+                        KVConnectorOutput(kv_connector_worker_meta=wmeta)
+                    )
                 return EMPTY_MODEL_RUNNER_OUTPUT
             # For D case, wait until kv finish load here. Recorded M-RoPE deltas wait for the next forward output:
             # they come from new requests, and a step that adds one always schedules tokens.
@@ -7285,16 +7315,22 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self.profiler.start("internal", "prefill")
 
                 htorch.core.mark_step()
-                non_flattened_hidden_states, aux_hidden_states, \
-                    sample_hidden_states, logits_device = \
-                    self._execute_model_generic(
-                        token_ids, position_ids, attn_metadata, logits_indices,
-                        self.kv_caches,
-                        lora_logits_mask,
-                        lora_mask,
-                        inputs_embeds=inputs_embeds,
-                        model_mm_kwargs=model_mm_kwargs,
-                        warmup_mode=warmup_mode)
+                if getattr(self, "_qwen4_direct_adapter", None) is not None:
+                    self._qwen4_direct_adapter.current_prefill_req_ids = list(req_id)
+                try:
+                    non_flattened_hidden_states, aux_hidden_states, \
+                        sample_hidden_states, logits_device = \
+                        self._execute_model_generic(
+                            token_ids, position_ids, attn_metadata, logits_indices,
+                            self.kv_caches,
+                            lora_logits_mask,
+                            lora_mask,
+                            inputs_embeds=inputs_embeds,
+                            model_mm_kwargs=model_mm_kwargs,
+                            warmup_mode=warmup_mode)
+                finally:
+                    if getattr(self, "_qwen4_direct_adapter", None) is not None:
+                        self._qwen4_direct_adapter.current_prefill_req_ids = None
                 htorch.core.mark_step()
                 if not self.is_last_pp_rank:
                     # The forward pass went on to the next PP rank, which samples.
@@ -7886,10 +7922,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         max_req_index = max(self.input_batch.req_id_to_index.values())
         logprobs = self._build_logprobs_output(logprobs_segments, max_req_index + 1, spec_logprobs)
 
+        kv_connector_worker_meta = None
         if not warmup_mode:
             self.maybe_wait_for_kv_save()
             finished_sending, finished_recving = self.get_finished_kv_transfers(scheduler_output)  # type: ignore
             invalid_block_ids = self.get_kv_load_errors()
+            kv_connector_worker_meta = self.get_kv_connector_worker_meta()
 
         if self.use_async_scheduling:
             assert_output_rows(all_req_ids, len(postprocessed_sampled_token_ids), req_ids_output_copy)
@@ -7902,11 +7940,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 kv_connector_output=KVConnectorOutput(
                     finished_sending=finished_sending,
                     finished_recving=finished_recving,
+                    kv_connector_worker_meta=kv_connector_worker_meta,
                     invalid_block_ids=invalid_block_ids,
                     mrope_position_deltas=self._take_mrope_position_deltas(),
                 ),
                 num_drafted_tokens_per_req=num_drafts_per_req,
                 num_verified_tokens_per_req=num_drafts_per_req)
+            if has_kv_transfer_group():
+                get_kv_transfer_group().clear_connector_metadata()
             suffix_step_id = 0
             if self.use_async_spec_decode and self._suffix_draft_cache is not None and not warmup_mode:
                 self._suffix_step_counter += 1
@@ -7971,6 +8012,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             kv_connector_output=KVConnectorOutput(
                 finished_sending=finished_sending,
                 finished_recving=finished_recving,
+                kv_connector_worker_meta=kv_connector_worker_meta,
                 invalid_block_ids=invalid_block_ids,
                 mrope_position_deltas=self._take_mrope_position_deltas(),
             ),
@@ -9593,6 +9635,54 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.graphed_buckets = saved_graphed
         logger.info("Validation warmup complete.")
 
+    def _inject_qwen4_bs3_decode_buckets(self) -> None:
+        """Insert native bs=3 decode buckets for Qwen4 when max_num_seqs >= 3.
+
+        Exponential bucketing steps bs by 2 (1, 2, 4, ...), which forces C=3
+        decode batches onto padded B=4. Adding native bs=3 buckets strictly for
+        Qwen4 keeps ExponentialBucketingStrategy untouched while letting C=3
+        decode natively without padding.
+        """
+        if not self.is_qwen4 or self.max_num_seqs < 3:
+            return
+        bm = self.bucketing_manager
+        has_seed = bool(getattr(bm, "seed_decode_buckets", None))
+        base_buckets = bm.seed_decode_buckets if has_seed else bm.decode_buckets
+        if not base_buckets or any(b[0] == 3 for b in base_buckets):
+            return
+        neighbors = [b for b in base_buckets if b[0] in (2, 4)]
+        if not neighbors:
+            neighbors = list(base_buckets)
+        use_contiguous_pa = bool(getattr(self, "use_contiguous_pa", False))
+        eff_block_size = getattr(bm, "block_size", None) or self.attn_block_size
+        max_blocks_per_req = math.ceil(self.max_model_len / eff_block_size)
+        bs3_buckets: set[tuple[int, int, int]] = set()
+        for _, query, blk in neighbors:
+            if use_contiguous_pa:
+                bs3_buckets.add((3, query, blk))
+            else:
+                if blk < 3:
+                    continue
+                bs3_buckets.add((3, query, min(blk, 3 * max_blocks_per_req)))
+        if not bs3_buckets:
+            return
+        updated_base = sorted(set(base_buckets) | bs3_buckets)
+        if has_seed:
+            bm.seed_decode_buckets = updated_base
+            if getattr(bm, "num_speculative_tokens", 0):
+                bm.decode_buckets = bm.generate_spec_decode_buckets(bm.seed_decode_buckets)
+            else:
+                bm.decode_buckets = list(bm.seed_decode_buckets)
+        else:
+            bm.decode_buckets = updated_base
+        bm._fallback_max_ctx = max((ctx for _, _, ctx in bm.decode_buckets), default=0)
+        logger.info(
+            "[Qwen4] Added %d native B=3 decode buckets (seed=%d, total_decode=%d)",
+            len(bs3_buckets),
+            len(bm.seed_decode_buckets) if bm.seed_decode_buckets is not None else 0,
+            len(bm.decode_buckets),
+        )
+
     @torch.inference_mode()
     def warmup_model(self) -> None:
         if not self.enable_bucketing:
@@ -9633,6 +9723,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self.bucketing_manager.block_size = self.attn_block_size
             try:
                 self.bucketing_manager.generate_decode_buckets()
+                self._inject_qwen4_bs3_decode_buckets()
             finally:
                 self.bucketing_manager.block_size = saved_block_size
         else:
@@ -9693,6 +9784,53 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                                     torch._dynamo.config.accumulated_cache_size_limit)
 
         if self.skip_warmup:
+            if (
+                self.is_qwen4
+                and getattr(self, "_qwen4_direct_adapter", None) is not None
+                and not self.model_config.enforce_eager
+                and os.environ.get("VLLM_QWEN4_LIGHT_WARMUP", "1").strip().lower()
+                not in ("0", "false", "off", "no")
+            ):
+                t0_lw = time.perf_counter()
+                long_ctx_blks = (2048 // self.block_size) + 2
+                max_avail_blocks = int(
+                    getattr(self.kv_cache_config, "num_blocks", 0)
+                    or getattr(self.cache_config, "num_gpu_blocks", 0)
+                    or 0
+                )
+                candidates = [
+                    (1, 128, 0),
+                    (1, 128, long_ctx_blks),
+                    (1, 512, 0),
+                    (1, 512, long_ctx_blks),
+                    (1, 2048, 0),
+                    (1, 4096, 0),
+                    (1, 6144, 0),
+                    (1, 8192, 0),
+                ]
+                warm_cfgs = [
+                    (bs, seq, ctx)
+                    for (bs, seq, ctx) in candidates
+                    if seq <= self.max_num_tokens
+                    and (ctx * self.block_size + seq) <= self.max_model_len
+                    and (max_avail_blocks <= 0 or ctx <= max_avail_blocks)
+                ]
+                if warm_cfgs:
+                    self.warmup_mode = True
+                    try:
+                        for cfg in warm_cfgs:
+                            self._prepare_dummy_scenario(cfg, None)
+                        torch.hpu.synchronize()
+                    finally:
+                        self.warmup_mode = False
+                        if self.use_async_spec_decode:
+                            self._reset_async_spec_state()
+                    logger.info(
+                        "[Qwen4-Direct] Light short-tail warmup done in %.2fs (%s)",
+                        time.perf_counter() - t0_lw,
+                        warm_cfgs,
+                    )
+                return
             logger.info("Skipping warmup...")
             return
 
@@ -9805,7 +9943,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             return
 
         # Skip profile run on decode instances
-        if (self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.is_kv_consumer):
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import is_qwen4_sparse_prefix_connector
+        if (self.vllm_config.kv_transfer_config is not None
+                and not is_qwen4_sparse_prefix_connector(self.vllm_config.kv_transfer_config)
+                and self.vllm_config.kv_transfer_config.is_kv_consumer):
             return
 
         max_batch_size = max(1, min(self.max_num_seqs, self.max_num_tokens // self.max_model_len))
@@ -9826,7 +9967,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     def _dummy_run(self, max_num_batched_tokens: int) -> None:
         assert max_num_batched_tokens == 1
         # when P/D disagg used, add dummy prefill run for prefiller instance
-        if has_kv_transfer_group() and self.vllm_config.kv_transfer_config.is_kv_producer:
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import is_qwen4_sparse_prefix_connector
+        if (has_kv_transfer_group()
+                and not is_qwen4_sparse_prefix_connector(self.vllm_config.kv_transfer_config)
+                and self.vllm_config.kv_transfer_config.is_kv_producer):
             prompt_cfg = 1, 1, 1
             decode_cfg = None
         else:
@@ -10403,7 +10547,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         if has_kv_transfer_group():
             # Registers the caches with the KV transfer group.
-            self.kv_connector = get_kv_connector(self.vllm_config, self.get_kv_caches_4D(kv_caches))
+            from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import is_qwen4_sparse_prefix_connector
+            if is_qwen4_sparse_prefix_connector(self.vllm_config.kv_transfer_config):
+                # Qwen4SparsePrefixConnector binds Direct FP8 KV + compact GDN/QSA/PLE tensors
+                # directly after prepare_qwen4_caches() & _init_qwen4_direct_adapter().
+                self.kv_connector = get_kv_connector(self.vllm_config, {})
+            else:
+                self.kv_connector = get_kv_connector(self.vllm_config, self.get_kv_caches_4D(kv_caches))
 
         # TODO: check if this one is needed; for now seems that not
         # if has_mamba:
@@ -10440,6 +10590,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                             mod.set_gdn_state_group(gdn_cg, gdn_cg_int, gdn_ref)
                 prepare_qwen4_caches(self.drafter.model, block_size=self.attn_block_size)
             self._init_qwen4_direct_adapter()
+            if has_kv_transfer_group():
+                from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import is_qwen4_sparse_prefix_connector
+                if is_qwen4_sparse_prefix_connector(self.vllm_config.kv_transfer_config):
+                    conn = get_kv_transfer_group()
+                    if hasattr(conn, "bind_hpu_model_runner"):
+                        conn.bind_hpu_model_runner(self)
 
         htorch.hpu.synchronize()
 
@@ -10534,56 +10690,40 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self._qwen4_tail_free_list.insert(0, tid)
 
     def _get_qwen4_direct_max_prefill_tokens(self) -> int:
-        batched = int(getattr(self.scheduler_config, "max_num_batched_tokens", 8192) or 8192)
-        env_cap = os.environ.get("VLLM_HPU_PREFILL_CHUNK_CAP", "").strip()
-        if env_cap:
-            cap = int(env_cap)
-            if batched <= 32768:
-                cap = max(cap, batched)
-            return max(128, min(32768, cap))
-        return max(8192, min(32768, batched))
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import (
+            get_qwen4_direct_max_prefill_tokens,
+        )
+
+        return get_qwen4_direct_max_prefill_tokens(self.scheduler_config)
 
     def _can_enable_qwen4_direct_runtime(self) -> bool:
         """Single source-of-truth eligibility check for Qwen4 Direct 3-Engine Decode + Prefill runtime."""
         if not self.is_qwen4:
             return False
-        if (
-            os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() in ("0", "false")
-            or os.environ.get("VLLM_QWEN4_DIRECT_PREFILL", "1").strip().lower() in ("0", "false")
-            or os.environ.get("VLLM_QWEN4_PLE_MODE", "auto").strip().lower() in ("cpu", "disk")
-            or self.parallel_config.tensor_parallel_size != 1
-            or self.parallel_config.pipeline_parallel_size != 1
-            or self.lora_config is not None
-        ):
-            return False
+        from types import SimpleNamespace
+        from vllm_gaudi.v1.kv_offload.qwen4_prefix_config import (
+            can_enable_qwen4_direct_runtime_from_config,
+        )
+
+        vcfg = getattr(self, "vllm_config", None) or SimpleNamespace(
+            model_config=getattr(self, "model_config", None),
+            parallel_config=getattr(self, "parallel_config", None),
+            scheduler_config=getattr(self, "scheduler_config", None),
+            speculative_config=getattr(self, "speculative_config", None),
+            lora_config=getattr(self, "lora_config", None),
+        )
         max_model_len = int(
             getattr(self, "max_model_len", 0)
-            or getattr(self.model_config, "max_model_len", 0)
+            or getattr(getattr(self, "model_config", None), "max_model_len", 0)
             or 0
         )
-        max_pf_toks = self._get_qwen4_direct_max_prefill_tokens()
-        max_batched = int(getattr(self.scheduler_config, "max_num_batched_tokens", 8192) or 8192)
-        max_seqs = int(getattr(self.scheduler_config, "max_num_seqs", 1) or 1)
-        num_spec = (
-            int(getattr(self.speculative_config, "num_speculative_tokens", 0) or 0)
-            if self.speculative_config is not None
-            else 0
+        orig_max_seqs = getattr(self, "_original_max_num_seqs", None)
+        return can_enable_qwen4_direct_runtime_from_config(
+            vcfg,
+            max_model_len_override=max_model_len,
+            max_num_seqs_override=int(orig_max_seqs) if orig_max_seqs is not None else None,
+            is_qwen4_override=bool(self.is_qwen4),
         )
-        vis_cfg = getattr(self.model_config.hf_config, "vision_config", None)
-        has_deepstack = bool(getattr(vis_cfg, "deepstack_visual_indexes", None))
-        if (
-            has_deepstack
-            or max_model_len > 1048576
-            or max_batched > max_pf_toks
-            or max_seqs > 16
-            or num_spec > 3
-        ):
-            return False
-        try:
-            from vllm_gaudi.ops import hpu_direct as _hpu_direct
-            return bool(_hpu_direct.is_available())
-        except Exception:
-            return False
 
     def _can_enable_qwen4_direct_native(self) -> bool:
         """Single source-of-truth eligibility check for Qwen4 Direct-Native BF16 weight deduplication."""

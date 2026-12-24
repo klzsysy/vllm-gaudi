@@ -167,4 +167,5 @@ test:
 		tests/unit_tests/test_hpu_qwen4_decode_prep.py \
 		tests/unit_tests/test_hpu_qwen4_moe.py \
 		tests/unit_tests/test_hpu_qwen4_tpc.py \
+		tests/unit_tests/test_hpu_qwen4_prefix_cache.py \
 		tests/unit_tests/test_hpu_concurrent_scheduler.py
