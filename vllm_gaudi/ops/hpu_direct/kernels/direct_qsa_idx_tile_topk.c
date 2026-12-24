@@ -6,8 +6,12 @@
 //     non-negative BF16 tile_scores[g, t] (strictly ordered as int16 in [0x0000..0x7F7F]!)
 //     using 5-pass 128-lane 3-bit radix threshold + hardware ST_TNSR_SQZ stream compaction!
 //   - Appends exact local-tail groups [tile_loc0[t], tile_end_g[t]) and pads remaining with -1.
-//   - Resolves physical group slots via block_table[b, gid / gpb] * gpb + (gid % gpb)!
+//   - Resolves physical group slots via block_table[b, gid / gpb] * gpb + (gid % gpb) with
+//     bit-shift gpb==32 specialization, block-table L1 scalar cache, and 64-lane 256B vector bursts!
 //
+// Two-stage SOF-fenced execution (eliminates intra-kernel st_tnsr_sqz -> ld_g RAW hazard on out_gids!):
+//   mode == 0: selects exact top k_hist + appends local-tail + pads -1 -> out_gids [m_sel, n_tiles]
+//   mode == 1: resolves out_gids via block_table -> out_slots [m_sel, n_tiles]
 // Grid: [n_tiles, 1, 1, 1, 1], 24 cores, split_dim=0.
 #include "direct_common.h"
 
@@ -32,11 +36,69 @@ static inline int64 qsa_prefix_sum_64(
 
 void main(tensor tile_scores, tensor tile_loc0, tensor tile_end_g,
           tensor block_table, tensor out_gids, tensor out_slots,
-          int batch_idx, int n_tiles, int m_sel, int gpb, int max_blocks, int total_grps_cap) {
+          int batch_idx, int n_tiles, int m_sel, int gpb, int max_blocks, int total_grps_cap,
+          int mode) {
     const int5 begin = get_index_space_offset();
     const int5 end = begin + get_index_space_size();
-
     const int64 lane_i = (int64)read_lane_id_4b_b();
+
+    if (mode == 1) {
+        // Stage 2 (post-SOF barrier): resolve physical group slots via block_table[b, gid / gpb] * gpb + (gid % gpb)!
+        // Uses shift/mask for gpb == 32 (eliminates 768 software integer divisions/tile), caches prev_blk -> phys_base,
+        // and emits 256B full-vector v_i32_st_tnsr bursts instead of 768 unpipelined 4B scalar write-through stores!
+        const int is_gpb32 = (gpb == 32);
+        for (int ti = begin[0]; ti < end[0]; ++ti) {
+            if (ti >= n_tiles) break;
+            int cached_blk = -1;
+            int cached_phys_base = 0;
+            int base = 0;
+            #pragma loop_unroll(1)
+            for (; base + 64 <= m_sel; base += 64) {
+                int64 slot_v = (int64)0;
+                #pragma loop_unroll(4)
+                for (int k = 0; k < 64; ++k) {
+                    const int gid = s_i32_ld_g((__global__ int*)gen_addr((int5){base + k, ti, 0, 0, 0}, out_gids));
+                    int slot = 0;
+                    if (gid >= 0) {
+                        int blk = is_gpb32 ? (gid >> 5) : (gid / gpb);
+                        const int rem = is_gpb32 ? (gid & 31) : (gid - blk * gpb);
+                        if (blk >= max_blocks) blk = max_blocks - 1;
+                        if (blk != cached_blk) {
+                            cached_blk = blk;
+                            int phys = s_i32_ld_g((__global__ int*)gen_addr((int5){blk, batch_idx, 0, 0, 0}, block_table));
+                            if (phys < 0) phys = 0;
+                            cached_phys_base = is_gpb32 ? (phys << 5) : (phys * gpb);
+                        }
+                        slot = cached_phys_base + rem;
+                        if (slot >= total_grps_cap) slot = 0;
+                    }
+                    bool64 mk = v_i32_cmp_eq_b(lane_i, k, 0, (bool64){0}, 1, 0);
+                    slot_v = v_i32_mov_vb((int64)slot, 0, slot_v, mk, 0);
+                }
+                v_i32_st_tnsr((int5){base, ti, 0, 0, 0}, out_slots, slot_v);
+            }
+            for (int i = base; i < m_sel; ++i) {
+                const int gid = s_i32_ld_g((__global__ int*)gen_addr((int5){i, ti, 0, 0, 0}, out_gids));
+                int slot = 0;
+                if (gid >= 0) {
+                    int blk = is_gpb32 ? (gid >> 5) : (gid / gpb);
+                    const int rem = is_gpb32 ? (gid & 31) : (gid - blk * gpb);
+                    if (blk >= max_blocks) blk = max_blocks - 1;
+                    if (blk != cached_blk) {
+                        cached_blk = blk;
+                        int phys = s_i32_ld_g((__global__ int*)gen_addr((int5){blk, batch_idx, 0, 0, 0}, block_table));
+                        if (phys < 0) phys = 0;
+                        cached_phys_base = is_gpb32 ? (phys << 5) : (phys * gpb);
+                    }
+                    slot = cached_phys_base + rem;
+                    if (slot >= total_grps_cap) slot = 0;
+                }
+                s_i32_st_g((__global__ int*)gen_addr((int5){i, ti, 0, 0, 0}, out_slots), slot);
+            }
+        }
+        return;
+    }
+
     const uint64 lane_u = (uint64)lane_i;
     const uint64 l8 = lane_u & 7u;
     const uint64 l16 = lane_u & 15u;
@@ -61,9 +123,13 @@ void main(tensor tile_scores, tensor tile_loc0, tensor tile_end_g,
 
         int hist_emitted = 0;
         if (loc0 <= k_hist) {
-            // Fast path: ALL history groups [0..loc0-1] fit without radix selection!
-            for (int g = 0; g < loc0; ++g) {
-                s_i32_st_g((__global__ int*)gen_addr((int5){g, ti, 0, 0, 0}, out_gids), g);
+            // Fast path: ALL history groups [0..loc0-1] fit without radix selection (64-lane vector stores)!
+            int g = 0;
+            for (; g + 64 <= loc0; g += 64) {
+                v_i32_st_tnsr((int5){g, ti, 0, 0, 0}, out_gids, lane_i + (int64)g);
+            }
+            if (g < loc0) {
+                v_i32_st_tnsr_partial((int5){g, ti, 0, 0, 0}, out_gids, lane_i + (int64)g, loc0 - g - 1, 0);
             }
             hist_emitted = loc0;
         } else if (k_hist > 0) {
@@ -189,22 +255,6 @@ void main(tensor tile_scores, tensor tile_loc0, tensor tile_end_g,
         }
         for (; pos < m_sel; ++pos) {
             s_i32_st_g((__global__ int*)gen_addr((int5){pos, ti, 0, 0, 0}, out_gids), -1);
-        }
-
-        // Resolve physical group slots via block_table[b, gid / gpb] * gpb + (gid % gpb)!
-        for (int i = 0; i < m_sel; ++i) {
-            int gid = s_i32_ld_g((__global__ int*)gen_addr((int5){i, ti, 0, 0, 0}, out_gids));
-            int slot = 0;
-            if (gid >= 0) {
-                int blk = gid / gpb;
-                int rem = gid - blk * gpb;
-                if (blk >= max_blocks) blk = max_blocks - 1;
-                int phys = s_i32_ld_g((__global__ int*)gen_addr((int5){blk, batch_idx, 0, 0, 0}, block_table));
-                if (phys < 0) phys = 0;
-                slot = phys * gpb + rem;
-                if (slot >= total_grps_cap) slot = 0;
-            }
-            s_i32_st_g((__global__ int*)gen_addr((int5){i, ti, 0, 0, 0}, out_slots), slot);
         }
     }
 }

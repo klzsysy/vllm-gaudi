@@ -36,6 +36,7 @@ struct DirectPrefillSeq {
   uint32_t ple_load_slot = 0;
   uint32_t ple_store_slot = 0;
   bool ple_has_init = false;
+  int32_t req_tail_id = -1;        // Path-1 active-tail request slot (-1 => auto si fallback, <= -2 => direct FP8 without tail ring)
 };
 
 struct DirectPrefillStepArgs {
@@ -188,6 +189,7 @@ class DirectQwen4PrefillEngine {
   uint64_t k_gdn_ba_ = 0;
   uint64_t k_gdn_norm_fp8_ = 0;
   uint64_t k_qsa_glue_ = 0;
+  uint64_t k_qsa_kv_fp8_blk_ = 0;
   uint64_t k_router_se_ = 0;
 
   struct GlueCacheKey {

@@ -3,7 +3,8 @@
 # (Direct 3-Engine 5xEDMA || 2xMME || 24xTPC + 48 MiB SRAM + 2 MiB THP Host PMMU PLE +
 #  Double-Buffered Async Pipelined Direct Decode with Zero-Sync Greedy & Top-K/Top-P
 #  Stochastic Rejection + Official 1L MTP K=2 + Direct Streaming Prefill up to 512K+ +
-#  27 Stage 0 fallback TPC-C kernels + Incremental Paged FP8 KV Shadow + Native 1M Context).
+#  27 Stage 0 fallback TPC-C kernels + Unified Paged FP8 KV with Path-1 Lossless BF16
+#  Active-Tail Ring & Direct-Native FP8 Weights + Native 1M Context).
 #
 # Convert checkpoint once before serving with Selective FP8 + HBM FP8 PLE (native 1M context):
 #   python examples/convert_qwen4_gaudi2_fp8.py \
@@ -49,7 +50,21 @@ VLLM_HPU_PREFILL_SCHEDULE_INTERVAL="${VLLM_HPU_PREFILL_SCHEDULE_INTERVAL:-4}"
 # Align partial prefill chunks on mixed decode+prefill steps to 128 tokens (GDN tc=128 / QSA block_size=128).
 VLLM_HPU_PREFILL_CHUNK_ALIGN="${VLLM_HPU_PREFILL_CHUNK_ALIGN:-128}"
 LONG_PREFILL_TOKEN_THRESHOLD="${LONG_PREFILL_TOKEN_THRESHOLD:-0}"
-GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.88}"
+export VLLM_QWEN4_DIRECT_ENGINE="${VLLM_QWEN4_DIRECT_ENGINE:-1}"
+export VLLM_QWEN4_DIRECT_PREFILL="${VLLM_QWEN4_DIRECT_PREFILL:-1}"
+export VLLM_QWEN4_UNIFIED_FP8_KV="${VLLM_QWEN4_UNIFIED_FP8_KV:-1}"
+export VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS="${VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS:-1}"
+# In Direct-Native + Unified FP8 mode, all FP8 weights & recipe workspaces are pre-allocated
+# before free_hpu_memory is queried and Direct prefill/decode use static pre-reserved scratch;
+# 0.94 of free_hpu_memory (~58.5 GiB) still leaves ~4.6-5.0 GiB free HBM safety headroom for
+# multimodal Vision Tower bursts & Synapse/HCCL while lifting single-card KV capacity to ~4.5M+ tokens.
+if [[ -z "${GPU_MEMORY_UTILIZATION:-}" ]]; then
+  if [[ "${VLLM_QWEN4_DIRECT_ENGINE}" != "0" && "${VLLM_QWEN4_DIRECT_PREFILL}" != "0" && "${VLLM_QWEN4_UNIFIED_FP8_KV}" != "0" && "${VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS}" != "0" ]]; then
+    GPU_MEMORY_UTILIZATION="0.94"
+  else
+    GPU_MEMORY_UTILIZATION="0.88"
+  fi
+fi
 VLLM_GRAPH_RESERVED_MEM="${VLLM_GRAPH_RESERVED_MEM:-0.02}"
 MTP_TOKENS="${MTP_TOKENS:-2}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
@@ -89,8 +104,6 @@ if [[ "${VLLM_QWEN4_DISABLE_TPC:-0}" != "1" ]]; then
     export GC_KERNEL_PATH="${GC_KERNEL_PATH}:${TPC_KERNEL_LIB}"
   fi
 fi
-export VLLM_QWEN4_DIRECT_ENGINE="${VLLM_QWEN4_DIRECT_ENGINE:-1}"
-export VLLM_QWEN4_DIRECT_PREFILL="${VLLM_QWEN4_DIRECT_PREFILL:-1}"
 DIRECT_SO="${VLLM_QWEN4_DIRECT_SO:-${TPC_BUILD_DIR}/_vllm_qwen4_direct.so}"
 DIRECT_SCAL_CFG="${SCRIPT_DIR}/../vllm_gaudi/ops/hpu_direct/scal_vllm_direct.json"
 if [[ "${VLLM_QWEN4_DIRECT_ENGINE}" != "0" && "${VLLM_QWEN4_DIRECT_ENGINE}" != "false" && -f "${DIRECT_SO}" && -f "${DIRECT_SCAL_CFG}" ]]; then
@@ -116,6 +129,7 @@ export VLLM_HPU_PREFILL_SCHEDULE_INTERVAL
 export VLLM_HPU_PREFILL_CHUNK_ALIGN
 export VLLM_HPU_PREFILL_CHUNK_CAP
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
 export VLLM_SKIP_WARMUP
 
 EXTRA_ARGS=()

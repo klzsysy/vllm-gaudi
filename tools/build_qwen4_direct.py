@@ -66,10 +66,12 @@ def main() -> int:
     if k_src_dir.is_dir():
         force_k = os.environ.get("FORCE_REBUILD", "0") == "1" or "--force" in sys.argv[1:]
         hdr_mtime = max(
-            (p.stat().st_mtime for p in k_src_dir.glob("*.h")),
+            (p.stat().st_mtime for p in k_src_dir.glob("*.h") if not p.name.startswith(".")),
             default=0.0,
         )
         for c_file in sorted(k_src_dir.glob("*.c")):
+            if c_file.name.startswith("."):
+                continue
             o_file = k_out_dir / (c_file.stem + ".o")
             dep_mtime = max(c_file.stat().st_mtime, hdr_mtime)
             if c_file.stem.endswith("_bf16"):

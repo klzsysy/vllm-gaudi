@@ -23,6 +23,7 @@ extern "C" const unsigned char vllm_moe_fp8_w13_silu_start[], vllm_moe_fp8_w13_s
 extern "C" const unsigned char vllm_moe_fp8_w2_reduce_start[], vllm_moe_fp8_w2_reduce_end[];
 extern "C" const unsigned char vllm_qsa_compress_start[], vllm_qsa_compress_end[];
 extern "C" const unsigned char vllm_qsa_idx_s1_start[], vllm_qsa_idx_s1_end[];
+extern "C" const unsigned char vllm_qsa_idx_s1r_start[], vllm_qsa_idx_s1r_end[];
 extern "C" const unsigned char vllm_qsa_idx_s2_start[], vllm_qsa_idx_s2_end[];
 extern "C" const unsigned char vllm_ple_lookup_fp8_start[], vllm_ple_lookup_fp8_end[];
 extern "C" const unsigned char vllm_ple_dilated_conv_silu_start[], vllm_ple_dilated_conv_silu_end[];
@@ -52,6 +53,7 @@ static const char* const kGuids[] = {
     "vllm_qwen4_moe_fp8_w2_reduce",
     "vllm_qwen4_qsa_compress_bf16",
     "vllm_qwen4_qsa_idx_s1_bf16",
+    "vllm_qwen4_qsa_idx_s1r_f32",
     "vllm_qwen4_qsa_idx_s2_f32",
     "vllm_qwen4_ple_lookup_fp8",
     "vllm_qwen4_ple_dilated_conv_bf16",
@@ -149,6 +151,7 @@ static uint64_t custom_kernels_version_hash() {
         {vllm_moe_fp8_w2_reduce_start, vllm_moe_fp8_w2_reduce_end},
         {vllm_qsa_compress_start, vllm_qsa_compress_end},
         {vllm_qsa_idx_s1_start, vllm_qsa_idx_s1_end},
+        {vllm_qsa_idx_s1r_start, vllm_qsa_idx_s1r_end},
         {vllm_qsa_idx_s2_start, vllm_qsa_idx_s2_end},
         {vllm_ple_lookup_fp8_start, vllm_ple_lookup_fp8_end},
         {vllm_ple_dilated_conv_silu_start, vllm_ple_dilated_conv_silu_end},
@@ -426,13 +429,11 @@ extern "C" GlueCodeReturn GetShapeInference(DeviceId device, const ShapeInferenc
     }
 
     if (!std::strcmp(name, "vllm_qwen4_qsa_idx_s1_bf16")) {
-        const auto* prm = static_cast<const VllmQsaIdxS1Params*>(p->nodeParams.nodeParams);
         const auto& qg = p->inputTensors[0]->geometry; // [128, 4, L, B]
         const auto& btg = p->inputTensors[2]->geometry; // [max_blks, B]
         const uint64_t seq_len = qg.maxSizes[2];
         const uint64_t bsz = qg.maxSizes[3];
         const uint64_t max_blks = btg.maxSizes[0];
-        const uint64_t nchunks = static_cast<uint64_t>(prm->num_chunks);
         auto& o0 = out->outputTensors[0]->geometry;
         std::memset(&o0, 0, sizeof(TensorGeometry));
         o0.dims = 3;
@@ -440,17 +441,26 @@ extern "C" GlueCodeReturn GetShapeInference(DeviceId device, const ShapeInferenc
         o0.maxSizes[0] = o0.minSizes[0] = max_blks * 32;
         o0.maxSizes[1] = o0.minSizes[1] = seq_len;
         o0.maxSizes[2] = o0.minSizes[2] = bsz;
+        return GLUE_SUCCESS;
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_qsa_idx_s1r_f32")) {
+        const auto* prm = static_cast<const VllmQsaIdxS1Params*>(p->nodeParams.nodeParams);
+        const auto& sg = p->inputTensors[0]->geometry; // [max_blks*32, L, B]
+        const uint64_t seq_len = sg.maxSizes[1];
+        const uint64_t bsz = sg.maxSizes[2];
+        const uint64_t nchunks = static_cast<uint64_t>(prm->num_chunks);
+        auto& o0 = out->outputTensors[0]->geometry;
+        std::memset(&o0, 0, sizeof(TensorGeometry));
+        o0.dims = 4;
+        o0.dataType = DATA_F32;
+        o0.maxSizes[0] = o0.minSizes[0] = 512;
+        o0.maxSizes[1] = o0.minSizes[1] = nchunks;
+        o0.maxSizes[2] = o0.minSizes[2] = seq_len;
+        o0.maxSizes[3] = o0.minSizes[3] = bsz;
         auto& o1 = out->outputTensors[1]->geometry;
-        std::memset(&o1, 0, sizeof(TensorGeometry));
-        o1.dims = 4;
-        o1.dataType = DATA_F32;
-        o1.maxSizes[0] = o1.minSizes[0] = 512;
-        o1.maxSizes[1] = o1.minSizes[1] = nchunks;
-        o1.maxSizes[2] = o1.minSizes[2] = seq_len;
-        o1.maxSizes[3] = o1.minSizes[3] = bsz;
-        auto& o2 = out->outputTensors[2]->geometry;
-        o2 = o1;
-        o2.dataType = DATA_I32;
+        o1 = o0;
+        o1.dataType = DATA_I32;
         return GLUE_SUCCESS;
     }
 
@@ -955,7 +965,7 @@ extern "C" GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKern
     }
 
     if (!std::strcmp(name, "vllm_qwen4_qsa_idx_s1_bf16")) {
-        if (p->inputTensorNr != 4 || p->outputTensorNr != 3) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        if (p->inputTensorNr != 4 || p->outputTensorNr != 1) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
         const auto* prm = static_cast<const VllmQsaIdxS1Params*>(p->nodeParams.nodeParams);
         const auto& qg = p->inputTensors[0].geometry;   // [128, 4, L, B]
         const auto& cg = p->inputTensors[1].geometry;   // [128, 32, num_blks_p1]
@@ -977,10 +987,34 @@ extern "C" GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKern
         out->indexSpaceGeometry[0] = static_cast<uint64_t>(num_chunks);
         out->indexSpaceGeometry[1] = static_cast<uint64_t>(bsz);
         out->preferredSplitDim = 0;
-        set_all_required(out, 4, 3);
+        set_all_required(out, 4, 1);
         std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
         out->kernel.paramsNr = 5;
         return copy_elf(out, vllm_qsa_idx_s1_start, vllm_qsa_idx_s1_end);
+    }
+
+    if (!std::strcmp(name, "vllm_qwen4_qsa_idx_s1r_f32")) {
+        if (p->inputTensorNr != 2 || p->outputTensorNr != 2) return GLUE_UNSUPPORTED_LAYER_CONFIGURATION;
+        const auto* prm = static_cast<const VllmQsaIdxS1Params*>(p->nodeParams.nodeParams);
+        const auto& sg = p->inputTensors[0].geometry;   // [max_blks*32, L, B]
+        const int max_grps = int(sg.maxSizes[0]);
+        const int seq_len = int(sg.maxSizes[1]);
+        const int bsz = int(sg.maxSizes[2]);
+        const int num_chunks = prm->num_chunks;
+        if ((max_grps % 32) != 0 || max_grps < 32 || num_chunks < 1 || num_chunks > 64)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        const int max_blks = max_grps / 32;
+        uint32_t sp[] = {
+            uint32_t(bsz), uint32_t(seq_len), uint32_t(max_blks), uint32_t(num_chunks),
+        };
+        out->indexSpaceRank = 2;
+        out->indexSpaceGeometry[0] = static_cast<uint64_t>(num_chunks);
+        out->indexSpaceGeometry[1] = static_cast<uint64_t>(bsz);
+        out->preferredSplitDim = 0;
+        set_all_required(out, 2, 2);
+        std::memcpy(out->kernel.scalarParams, sp, sizeof(sp));
+        out->kernel.paramsNr = 4;
+        return copy_elf(out, vllm_qsa_idx_s1r_start, vllm_qsa_idx_s1r_end);
     }
 
     if (!std::strcmp(name, "vllm_qwen4_qsa_idx_s2_f32")) {

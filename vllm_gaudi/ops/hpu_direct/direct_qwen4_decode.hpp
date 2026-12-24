@@ -63,12 +63,18 @@ struct DirectLayerWeights {
   uint32_t qsa_num_kv_slots = 0;   // num_kv_blocks * block_size
   uint32_t qsa_num_blks_p1 = 0;    // num_kv_blocks + 1
   uint32_t qsa_num_ring_slots = 64;
-  // Optional QSA FP8 KV shadow cache (used by DirectQwen4PrefillEngine for 600 TFLOPS FP8 QSA!)
+  // Optional QSA FP8 KV shadow cache (used by legacy DirectQwen4PrefillEngine when qsa_kv_is_fp8 == false)
   uint64_t qsa_fp8_k = 0;          // [qsa_fp8_sh_blks * 128 + 1, 2, 256] FP8
   uint64_t qsa_fp8_v = 0;          // [qsa_fp8_sh_blks * 128 + 1, 2, 256] FP8
   uint64_t qsa_fp8_k_sc = 0;       // [1] FP32
   uint64_t qsa_fp8_v_sc = 0;       // [1] FP32
   uint32_t qsa_fp8_sh_blks = 0;    // number of blocks in FP8 shadow pool (e.g. 4096)
+  // Unified Native Per-Block (128-tok) Per-Head Safe FP8 Main KV + Path-1 Lossless BF16 Active-Tail Ring
+  bool qsa_kv_is_fp8 = false;      // true when qsa_key_cache / qsa_value_cache are float8_e4m3fn!
+  uint64_t qsa_kv_blk_sc = 0;      // [qsa_num_blks_p1, 8] FP32 ([k0, k1, v0, v1, as_f32(int32 tail_slot), 0, 0, 0])
+  uint64_t qsa_kv_def_sc = 0;      // [4] FP32 optional legacy placeholder
+  uint64_t qsa_kv_tail_bf16 = 0;   // [qsa_num_tail_slots, 128, 2, 512] BF16 active-tail ring pool
+  uint32_t qsa_num_tail_slots = 0; // 1 + 2 * max_tail_reqs (e.g. 65)
 
   // MoE + SharedExpert (all 40 layers + MTP L40)
   uint64_t moe_w_rt_se_fp8 = 0;    // [1408, 2048] FP8 ([router(256); se_gu(1024); se_gate(1); pad(127)])
@@ -172,6 +178,7 @@ struct DirectDecodeStepArgs {
   uint64_t sample_hidden_out = 0;  // [M, 2048] BF16
   uint64_t multi_hidden_out = 0;   // [M, 8192] BF16
   uint64_t logits_out = 0;         // Optional [M, vocab_size] BF16 (fuses FP8 lm_head into target chain!)
+  std::vector<int32_t> req_tail_ids; // Optional [B] persistent Path-1 tail request IDs (-1 for padded rows)
 };
 
 struct DirectMtpMultiStepArgs {
@@ -197,6 +204,7 @@ struct DirectMtpMultiStepArgs {
   uint64_t qsa_store_slots = 0;    // [M] INT32
   uint64_t draft_scratch_slots = 0;// [B] INT32
   uint64_t draft_ids_out = 0;      // [B, K] INT32
+  std::vector<int32_t> req_tail_ids; // Optional [B] persistent Path-1 tail request IDs (-1 for padded rows)
 };
 
 struct DirectFusedGreedyDecodeArgs {
@@ -249,6 +257,7 @@ struct DirectFusedGreedyDecodeArgs {
   uint64_t draft_scratch_slots = 0;// Optional [B] INT32 HPU
   uint32_t draft_scratch_base = 0; // If > 0, fills scratch slots [base..base+B-1] in host_meta!
   std::vector<int32_t> num_draft_tokens;
+  std::vector<int32_t> req_tail_ids; // Optional [B] persistent Path-1 tail request IDs (-1 for padded rows)
 
   // Optional non-greedy Top-K / Top-P + stochastic rejection (0-sync Direct!)
   bool use_topkp = false;
@@ -362,7 +371,7 @@ class DirectQwen4DecodeEngine {
     uint32_t B;
     uint32_t V;
     uint32_t max_blks;
-    uint8_t flags;  // bit0=is_mrope3, bit1=use_inputs_embeds, bit2=return_multi_hidden, bit3=with_lm_head
+    uint8_t flags;  // bit0=is_mrope3, bit1=use_inputs_embeds, bit2=return_multi_hidden, bit3=with_lm_head, bit4=mtp_uncommitted_draft
     bool operator==(const BucketKey& o) const {
       return B == o.B && V == o.V && max_blks == o.max_blks && flags == o.flags;
     }
@@ -498,12 +507,13 @@ class DirectQwen4DecodeEngine {
     uint64_t ple_store = 0;       // = qsa_store + 256
     uint64_t mtp_qsa_store = 0;   // = qsa_store + 512
     uint64_t prep_draft_toks = 0; // = qsa_store + 768
-    // Contiguous host-written meta block (up to 960B -> ONE H2D copy!):
-    uint64_t host_meta_base = 0;  // +0..63 core meta; +64..239 optional top-k/top-p sampling meta
+    // Contiguous host-written meta block (1024B -> ONE H2D copy!):
+    uint64_t host_meta_base = 0;  // +0..63 core meta; +64..239 optional top-k/top-p; +240..255 req_tail_ids
     uint64_t rej_num_drafts = 0;  // [16] I32
     uint64_t ple_has_init = 0;    // [16] I32
     uint64_t ple_act_lens = 0;    // [16] I32
     uint64_t mtp_scratch_slots = 0; // [16] I32
+    uint64_t req_tail_ids = 0;    // [16] I32 (= host_meta_base + 240 * 4)
     uint64_t row_id_0_63 = 0;     // [64] I32 constant {0, 1, ..., 63}
     uint64_t topkp_row_out = 0;   // [4, 64] I32 (argmax, sample, recov, as_i32(draft_prob))
     uint64_t prev_multi_h = 0;    // [64, 8192] BF16 (for MTP)
@@ -561,7 +571,8 @@ class DirectQwen4DecodeEngine {
   SyncToken emit_qsa_layer(DirectPlan& plan, const DirectLayerWeights& lw,
                            uint32_t B, uint32_t V, uint32_t M_mme,
                            uint32_t max_blks,
-                           const std::vector<SyncToken>& waits);
+                           const std::vector<SyncToken>& waits,
+                           bool is_commit_step = true);
   std::vector<SyncToken> emit_moe_layer(DirectPlan& plan,
                                         const DirectLayerWeights& lw,
                                         uint32_t M, uint32_t M_mme,
@@ -631,11 +642,15 @@ class DirectQwen4DecodeEngine {
   uint64_t k_hc_mix_quant_ = 0;
   uint64_t k_ple_gate_ = 0;
   uint64_t k_mrope_kv_ = 0;
+  uint64_t k_mrope_kv_fp8_ = 0;
   uint64_t k_state_scat_ = 0;
   uint64_t k_qsa_sdpa_ = 0;
   uint64_t k_qsa_sdpa_v2_ = 0;
+  uint64_t k_qsa_sdpa_v2_fp8_ = 0;
   uint64_t k_qsa_gather_kv_ = 0;
+  uint64_t k_qsa_gather_kv_fp8_ = 0;
   uint64_t k_qsa_mme_sm_ = 0;
+  uint64_t k_qsa_mme_sm_fp8_ = 0;
 
   // Direct in-place + Stage 0 reused 0-LUT TPC kernels
   uint64_t k_gdn_conv_ = 0;
@@ -644,6 +659,7 @@ class DirectQwen4DecodeEngine {
   uint64_t k_qk_norm_rope_ = 0;
   uint64_t k_qsa_compress_ = 0;
   uint64_t k_qsa_idx_s1_ = 0;
+  uint64_t k_qsa_idx_s1r_ = 0;
   uint64_t k_qsa_idx_s2_ = 0;
   uint64_t k_moe_router_ = 0;
   uint64_t k_moe_plan256_ = 0;

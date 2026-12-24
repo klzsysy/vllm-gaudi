@@ -31,7 +31,13 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.utils.torch_utils import (STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size, set_random_seed)
-from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig, KVCacheLayerConfig, MambaSpec)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheLayerConfig,
+    MLAAttentionSpec,
+    MambaSpec,
+)
 from vllm.v1.outputs import (DraftTokenIds, AsyncModelRunnerOutput, ModelRunnerOutput)
 from vllm.v1.worker.utils import bind_kv_cache
 from vllm_gaudi.extension.bucketing.common import HPUBucketingManager
@@ -49,6 +55,29 @@ _QUANT_CONFIG_UNCHANGED = object()
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+
+def _compute_post_unify_hybrid_real_attn_bytes(
+    attn_spec: AttentionSpec,
+    padded_page: int,
+    use_mla: bool = False,
+) -> int:
+    """Compute post-`unify_kv_cache_spec_page_size` real bytes per page for AttentionSpec.
+
+    Under hybrid models (e.g. Qwen4 Unified FP8 KV + Prefix Caching), `AttentionSpec`
+    enters `determine_available_memory()` at 1.125 MiB (1152 tok = 9x128 FP8) while
+    `MambaSpec` has `padded_page = 2.25 MiB`, and `EngineCore` subsequently scales
+    `AttentionSpec.block_size` up by `padded_page // unpadded_attn` (to 2304 tok = 18x128,
+    2.25 MiB real FP8 KV). MLA caches keep `real_page_size_bytes < page_size_bytes` via
+    block-stride padding rather than scaling `block_size` to `padded_page / unpadded`.
+    """
+    unpadded_attn = attn_spec.real_page_size_bytes
+    is_mla = use_mla or isinstance(attn_spec, MLAAttentionSpec)
+    if not is_mla and unpadded_attn > 0 and padded_page % unpadded_attn == 0:
+        return padded_page
+    if not is_mla and attn_spec.page_size_bytes > 0 and padded_page % attn_spec.page_size_bytes == 0:
+        return unpadded_attn * (padded_page // attn_spec.page_size_bytes)
+    return unpadded_attn
 
 
 def setup_step_profiler(steps):
@@ -637,6 +666,8 @@ class HPUWorker(WorkerBase):
             return fake_hpu_cache_alloc
         with HabanaMemoryProfiler() as m:
             self.model_runner.profile_run(initialize_only=True)  # type: ignore[union-attr]
+            if getattr(self.model_runner, "is_qwen4", False):
+                self.model_runner.prepare_qwen4_direct_native_weights()  # type: ignore[union-attr]
             torch.hpu.synchronize()
         msg = ("Model profiling run "
                f"took {m.get_summary_string()}")
@@ -700,6 +731,58 @@ class HPUWorker(WorkerBase):
         # With prefix caching the compact GDN rows mirror the block table,
         # so the GDN region scales with num_blocks and the block-scaled
         # adjustment below applies to it as well.
+        is_qwen4_runner = bool(getattr(self.model_runner, "is_qwen4", False))
+        unified_fp8_kv = is_qwen4_runner and bool(
+            getattr(self.model_runner, "_qwen4_unified_fp8_kv", False)
+        )
+        if is_qwen4_runner:
+            # Subtract fixed (non-block-scaled) Qwen4 post-KV HBM reserves FIRST, before any
+            # hybrid (padded_page / total_real) block-scaling factor is applied!
+            if os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() not in ("0", "false"):
+                try:
+                    from vllm_gaudi.ops import hpu_direct as _hpu_direct
+                    if _hpu_direct.is_available():
+                        direct_pf_on = os.environ.get(
+                            "VLLM_QWEN4_DIRECT_PREFILL", "1"
+                        ).strip().lower() not in ("0", "false")
+                        native_prequant = bool(
+                            getattr(self.model_runner, "_qwen4_direct_native_prepared", False)
+                        )
+                        pf_scratch_bytes = 0
+                        if direct_pf_on:
+                            max_pf_toks = self.model_runner._get_qwen4_direct_max_prefill_tokens()  # type: ignore[union-attr]
+                            ext = _hpu_direct.load_direct_ext()
+                            pf_scratch_bytes = int(
+                                ext.DirectQwen4PrefillEngine.required_scratch_bytes(max_pf_toks)
+                            )
+                        if native_prequant:
+                            # Target dense FP8 weights are already resident before mem_get_info();
+                            # reserve only prefill scratch + Direct runtime HBM arena/IO/MTP overhead.
+                            direct_reserve = pf_scratch_bytes + int(0.45 * (1024**3))
+                        else:
+                            direct_reserve = (
+                                max(int(4.0 * (1024**3)), pf_scratch_bytes + int(2.9 * (1024**3)))
+                                if direct_pf_on
+                                else int(2.9 * (1024**3))
+                            )
+                        direct_reserve = min(direct_reserve, available)
+                        available = max(0, available - direct_reserve)
+                        logger.info(
+                            "Qwen4 Direct 3-Engine (prefill=%s, direct_native=%s): reserved %s for "
+                            "Direct runtime & scratch, %s remaining for KV.",
+                            direct_pf_on,
+                            native_prequant,
+                            format_bytes(direct_reserve),
+                            format_bytes(available),
+                        )
+                except Exception:
+                    pass
+            if unified_fp8_kv:
+                # Path-1 fixed 128-token BF16 active-tail ring pool across 11 QSA layers (10 Target + 1 MTP):
+                # 11 * 65 * 128 * 2 * 512 * 2 B = 178.75 MiB.
+                qsa_tail_ring_bytes = 11 * 65 * 128 * 2 * 512 * 2
+                available = max(0, available - qsa_tail_ring_bytes)
+
         gdn_scales_with_blocks = not compact_gdn or self.cache_config.enable_prefix_caching
         if has_attn and has_gdn and gdn_scales_with_blocks:
             # When GDN state scales with num_blocks (non-compact GDN, or
@@ -707,17 +790,26 @@ class HPUWorker(WorkerBase):
             # shares one raw buffer via as_strided, but HPU allocates
             # separate tensors per spec type, so the total per-block cost
             # is real_attn + real_mamba (not max(real_attn, real_mamba)).
-            # Reduce reported memory so the scheduler computes fewer
-            # num_blocks that fit.  With compact GDN off prefix caching
-            # the GDN state is a small fixed allocation
-            # (max_reqs * num_groups + 2), independent of num_blocks, so
-            # no adjustment is needed there.
-            padded_page = next(iter(kv_cache_spec.values())).page_size_bytes
-            real_attn = next(s.real_page_size_bytes for s in kv_cache_spec.values() if isinstance(s, AttentionSpec))
+            # IMPORTANT: EngineCore runs unify_hybrid_kv_cache_specs() AFTER
+            # determine_available_memory(), scaling AttentionSpec.block_size up
+            # to match max(page_size_bytes) (e.g. under Unified FP8 KV, 1.125 MiB
+            # 1152-tok pages scale 2x to 2.25 MiB 2304-tok pages = 18x128 kernel
+            # blocks!). Compute post-unification real_attn so FP8 APC never OOMs.
+            padded_page = max(s.page_size_bytes for s in kv_cache_spec.values())
+            attn_spec = next(s for s in kv_cache_spec.values() if isinstance(s, AttentionSpec))
+            real_attn = _compute_post_unify_hybrid_real_attn_bytes(
+                attn_spec,
+                padded_page,
+                use_mla=bool(getattr(self.model_config, "use_mla", False)),
+            )
             real_mamba = next(
                 sum(math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(s.shapes, s.dtypes))
                 for s in kv_cache_spec.values() if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES)
-            total_real = real_attn + real_mamba
+            qsa_comp_per_page = 0
+            if is_qwen4_runner:
+                comp_frac = 0.068 if unified_fp8_kv else 0.036
+                qsa_comp_per_page = int(real_attn * comp_frac)
+            total_real = real_attn + qsa_comp_per_page + real_mamba
             if total_real > padded_page:
                 factor = padded_page / total_real
                 adjusted = int(available * factor)
@@ -725,8 +817,14 @@ class HPUWorker(WorkerBase):
                     "HPU hybrid cache: reducing available KV cache "
                     "memory by %.1f%% (factor=%.3f) for separate "
                     "per-spec allocations (padded_page=%s, "
-                    "real_attn=%s, real_mamba=%s).", (1 - factor) * 100, factor, format_bytes(padded_page),
-                    format_bytes(real_attn), format_bytes(real_mamba))
+                    "post_unify_real_attn=%s, qsa_aux=%s, real_mamba=%s).",
+                    (1 - factor) * 100,
+                    factor,
+                    format_bytes(padded_page),
+                    format_bytes(real_attn),
+                    format_bytes(qsa_comp_per_page),
+                    format_bytes(real_mamba),
+                )
                 available = adjusted
         elif has_attn and has_gdn and not gdn_scales_with_blocks:
             # Compact GDN without prefix caching allocates a fixed small state pool
@@ -757,39 +855,26 @@ class HPUWorker(WorkerBase):
                     format_bytes(available),
                 )
 
-        if getattr(self.model_runner, "is_qwen4", False):
-            # Reserve Direct 3-Engine post-KV HBM overhead (quantized dense FP8 weights +
-            # prefill scratch + Direct runtime scratch) when Direct Engine is enabled.
-            if os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() not in ("0", "false"):
-                try:
-                    from vllm_gaudi.ops import hpu_direct as _hpu_direct
-                    if _hpu_direct.is_available():
-                        direct_pf_on = os.environ.get(
-                            "VLLM_QWEN4_DIRECT_PREFILL", "1"
-                        ).strip().lower() not in ("0", "false")
-                        direct_reserve = int((4.0 if direct_pf_on else 2.9) * (1024**3))
-                        direct_reserve = min(direct_reserve, available)
-                        available = max(0, available - direct_reserve)
-                        logger.info(
-                            "Qwen4 Direct 3-Engine (prefill=%s): reserved %s for FP8 dense weights & scratch, "
-                            "%s remaining for KV.",
-                            direct_pf_on,
-                            format_bytes(direct_reserve),
-                            format_bytes(available),
-                        )
-                except Exception:
-                    pass
-            # Reserve 3.5% of Attention KV budget for QSA compressed indexer caches
-            # ([num_kv_blocks+1, 32, 128] BF16 per QSA layer = ~3.125% of QSA KV).
-            qsa_comp_bytes = int(available * 0.035)
-            available = max(0, available - qsa_comp_bytes)
-            logger.info(
-                "Qwen4 QSA indexer: reserved %s (~3.5%%) for compressed key caches, %s remaining.",
-                format_bytes(qsa_comp_bytes),
-                format_bytes(available),
-            )
+        if is_qwen4_runner:
+            if not (has_attn and has_gdn and gdn_scales_with_blocks):
+                # Reserve Attention KV budget for QSA compressed indexer caches (+ packed [num_blks+1, 8] FP32 scales):
+                #   - BF16 KV (256 KiB/blk): comp_cache = 8 KiB/blk -> ~3.5%
+                #   - Unified FP8 KV (128 KiB/blk): comp_cache + kv_blk_sc = 8.031 KiB/blk -> ~6.5%
+                comp_frac = 0.065 if unified_fp8_kv else 0.035
+                qsa_comp_bytes = int(available * comp_frac)
+                available = max(0, available - qsa_comp_bytes)
+                logger.info(
+                    "Qwen4 QSA indexer (unified_fp8_kv=%s): reserved %s (~%.1f%%) for compressed key caches%s, "
+                    "%s remaining.",
+                    unified_fp8_kv,
+                    format_bytes(qsa_comp_bytes),
+                    comp_frac * 100.0,
+                    " & block scales" if unified_fp8_kv else "",
+                    format_bytes(available),
+                )
             if (
-                os.environ.get("VLLM_QWEN4_FP8_KV_SHADOW", "1") != "0"
+                not unified_fp8_kv
+                and os.environ.get("VLLM_QWEN4_FP8_KV_SHADOW", "1") != "0"
                 and os.environ.get("VLLM_QWEN4_PREFILL_FP8_QSA", "1") != "0"
             ):
                 req_shadow_blks = int(os.environ.get("VLLM_QWEN4_FP8_KV_SHADOW_BLOCKS", "8192"))

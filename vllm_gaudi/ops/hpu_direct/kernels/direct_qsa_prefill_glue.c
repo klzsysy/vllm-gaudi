@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// 24-TPC Strictly 0-LUT Direct QSA Prefill Glue Kernels (6 modes)!
+// 24-TPC Strictly 0-LUT Direct QSA Prefill Glue Kernels (7 modes)!
 //   mode == 0: 24-core partial amax of k_rope [512, T] & v=qkv_idx[8704..9215, T] -> part_amax [2, 24] FP32
 //   mode == 1: 1-core calibrate d_scale_k [1] & d_scale_v [1] if <= 0.0f (3.0 / 240.0 headroom!)
 //   mode == 2: 24-core quantize & scatter k_rope & v into FP8 KV shadow [256, 2, sh_slots]
 //   mode == 3: 24-core QSA Sigmoid Gate: attn_out [4096, T] = sdpa_out [4096, seq_len] * sigmoid(gate [4096, t0+r])
-//   mode == 4: 24-core Per-Block Parallel QSA Layout-B comp_cache Compression + raw_ring/pos_ring Update!
+//   mode == 4: 24-core Per-Block Parallel QSA Layout-B comp_cache Compression (+ optional raw/pos ring Update!)
 //   mode == 5: 24-core Virtual Shadow Slot Resolver (maps out_gids [m_sel, n_tiles] via shadow_bt -> out_slots)
+//   mode == 6: 1-core SOF-fenced Trailing Partial-Group raw_ring/pos_ring Update (used when store_slot == load_slot!)
 // VLM footprint: 8 KiB, strictly 0 VPU LUTs!
 #include "direct_common.h"
 
@@ -39,10 +40,44 @@ static inline void qpg_patch_vlm_dg8(
     }
 }
 
+static inline void qpg_write_trailing_ring(
+    tensor t0, tensor t1, tensor t3, tensor t4,
+    int tok_off, int lpos0, int lpos_end,
+    int load_slot, int store_slot, int num_ring_slots, int valid_load,
+    int64 lane_i, bfloat128 zbf) {
+    if (store_slot < 0 || store_slot >= num_ring_slots) return;
+    const int last_g = (lpos_end - 1) >> 2;
+    const int g_p0 = last_g << 2;
+    for (int r = 0; r < 4; ++r) {
+        const int lp = g_p0 + r;
+        if (lp < lpos_end) {
+            if (lp >= lpos0) {
+                const int row = tok_off + (lp - lpos0);
+                bfloat128 rk = v_bf16_ld_tnsr_b((int5){0, row, 0, 0, 0}, t0);
+                v_bf16_st_tnsr((int5){0, r, store_slot, 0, 0}, t3, rk);
+                int mp0 = s_i32_ld_g((__global__ int*)gen_addr((int5){0, row, 0, 0, 0}, t1));
+                int mp1 = s_i32_ld_g((__global__ int*)gen_addr((int5){1, row, 0, 0, 0}, t1));
+                int mp2 = s_i32_ld_g((__global__ int*)gen_addr((int5){2, row, 0, 0, 0}, t1));
+                qpg_store_pos3((int5){0, r, store_slot, 0, 0}, t4, mp0, mp1, mp2, lane_i);
+            } else if (valid_load != 0 && store_slot != load_slot) {
+                bfloat128 rk = v_bf16_ld_tnsr_b((int5){0, r, load_slot, 0, 0}, t3);
+                v_bf16_st_tnsr((int5){0, r, store_slot, 0, 0}, t3, rk);
+                int mp0 = s_i32_ld_g((__global__ int*)gen_addr((int5){0, r, load_slot, 0, 0}, t4));
+                int mp1 = s_i32_ld_g((__global__ int*)gen_addr((int5){1, r, load_slot, 0, 0}, t4));
+                int mp2 = s_i32_ld_g((__global__ int*)gen_addr((int5){2, r, load_slot, 0, 0}, t4));
+                qpg_store_pos3((int5){0, r, store_slot, 0, 0}, t4, mp0, mp1, mp2, lane_i);
+            }
+        } else if (store_slot != load_slot || valid_load == 0 || g_p0 >= lpos0) {
+            v_bf16_st_tnsr((int5){0, r, store_slot, 0, 0}, t3, zbf);
+            qpg_store_pos3((int5){0, r, store_slot, 0, 0}, t4, 0, 0, 0, lane_i);
+        }
+    }
+}
+
 void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
           tensor t6, tensor t7, tensor t8, tensor t9, tensor t10,
           int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7,
-          int mode, float fp_arg) {
+          int mode, float fp_arg, int p8) {
     const int5 begin = get_index_space_offset();
     const int5 end = begin + get_index_space_size();
     const bfloat128 zbf = {0};
@@ -265,8 +300,9 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
     //   t7: comp_cache [128, 32, num_blks_p1] BF16 (Layout-B)
     //   p0 = tok_off, p1 = seq_len, p2 = lpos0, p3 = max_blks,
     //   p4 = load_slot | (has_init << 16), p5 = store_slot | (num_ring_slots << 16),
-    //   p6 = num_blks_p1, p7 = max_pos | (mrope_sec_h << 21) | (mrope_sec_w << 26), fp_arg = eps.
-    //   Grid: [n_blks + 1, 1, 1, 1, 1], num_cores = min(24, n_blks + 1), split_dim = 0.
+    //   p6 = num_blks_p1, p7 = max_pos (full 32-bit; supports >=4M RoPE tables!),
+    //   p8 = (mrope_sec_h & 0xFF) | ((mrope_sec_w & 0xFF) << 8) | (defer_st << 16), fp_arg = eps.
+    //   Grid: [defer_st ? n_blks : n_blks + 1, 1, 1, 1, 1], num_cores = min(24, grid), split_dim = 0.
     // =========================================================================
     if (mode == 4) {
         const int tok_off = p0;
@@ -279,16 +315,18 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
         const int num_ring_slots = (p5 >> 16) & 0xFFFF;
         const int num_blks_p1 = p6;
         const int dead_blk = num_blks_p1 - 1;
-        const int max_pos = p7 & 0x1FFFFF;
-        const int mrope_sec_h = (p7 >> 21) & 31;
-        const int mrope_sec_w = (p7 >> 26) & 31;
+        const int max_pos = (p7 > 0) ? p7 : 1;
+        const int mrope_sec_h = p8 & 0xFF;
+        const int mrope_sec_w = (p8 >> 8) & 0xFF;
+        const int defer_st = (p8 >> 16) & 1;
         const int lpos_end = lpos0 + seq_len;  // exclusive
         if (seq_len <= 0) return;
 
         const int first_blk = lpos0 >> 7;
         const int last_blk = (lpos_end - 1) >> 7;
         const int n_blks = last_blk - first_blk + 1;
-        const int lim = (end[0] < (n_blks + 1)) ? end[0] : (n_blks + 1);
+        const int work_items = (defer_st != 0) ? n_blks : (n_blks + 1);
+        const int lim = (end[0] < work_items) ? end[0] : work_items;
         if (begin[0] >= lim) return;
 
         const int64 lane_i = (int64)read_lane_id_4b_b();
@@ -307,35 +345,9 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
         #pragma loop_unroll(1)
         for (int bi = begin[0]; bi < lim; ++bi) {
             if (bi == n_blks) {
-                // Final trailing partial group -> write raw_ring[store_slot] & pos_ring[store_slot]!
-                if (store_slot >= 0 && store_slot < num_ring_slots) {
-                    const int last_g = (lpos_end - 1) >> 2;
-                    const int g_p0 = last_g << 2;
-                    for (int r = 0; r < 4; ++r) {
-                        const int lp = g_p0 + r;
-                        if (lp < lpos_end) {
-                            if (lp >= lpos0) {
-                                const int row = tok_off + (lp - lpos0);
-                                bfloat128 rk = v_bf16_ld_tnsr_b((int5){0, row, 0, 0, 0}, t0);
-                                v_bf16_st_tnsr((int5){0, r, store_slot, 0, 0}, t3, rk);
-                                int mp0 = s_i32_ld_g((__global__ int*)gen_addr((int5){0, row, 0, 0, 0}, t1));
-                                int mp1 = s_i32_ld_g((__global__ int*)gen_addr((int5){1, row, 0, 0, 0}, t1));
-                                int mp2 = s_i32_ld_g((__global__ int*)gen_addr((int5){2, row, 0, 0, 0}, t1));
-                                qpg_store_pos3((int5){0, r, store_slot, 0, 0}, t4, mp0, mp1, mp2, lane_i);
-                            } else if (valid_load != 0 && store_slot != load_slot) {
-                                bfloat128 rk = v_bf16_ld_tnsr_b((int5){0, r, load_slot, 0, 0}, t3);
-                                v_bf16_st_tnsr((int5){0, r, store_slot, 0, 0}, t3, rk);
-                                int mp0 = s_i32_ld_g((__global__ int*)gen_addr((int5){0, r, load_slot, 0, 0}, t4));
-                                int mp1 = s_i32_ld_g((__global__ int*)gen_addr((int5){1, r, load_slot, 0, 0}, t4));
-                                int mp2 = s_i32_ld_g((__global__ int*)gen_addr((int5){2, r, load_slot, 0, 0}, t4));
-                                qpg_store_pos3((int5){0, r, store_slot, 0, 0}, t4, mp0, mp1, mp2, lane_i);
-                            }
-                        } else if (store_slot != load_slot || valid_load == 0) {
-                            v_bf16_st_tnsr((int5){0, r, store_slot, 0, 0}, t3, zbf);
-                            qpg_store_pos3((int5){0, r, store_slot, 0, 0}, t4, 0, 0, 0, lane_i);
-                        }
-                    }
-                }
+                qpg_write_trailing_ring(
+                    t0, t1, t3, t4, tok_off, lpos0, lpos_end,
+                    load_slot, store_slot, num_ring_slots, valid_load, lane_i, zbf);
                 continue;
             }
 
@@ -475,6 +487,30 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
                 s_i32_st_g((__global__ int*)gen_addr((int5){gi, ti, 0, 0, 0}, t2), slot);
             }
         }
+        return;
+    }
+
+    // =========================================================================
+    // MODE 6: 1-core SOF-fenced Trailing Partial-Group raw_ring/pos_ring Update!
+    //   Used after Mode 4 (with defer_st=1) whenever store_slot == load_slot and
+    //   (lpos0 & 3) != 0, eliminating cross-core read/write races on raw_ring/pos_ring!
+    //   Grid: [1, 1, 1, 1, 1], num_cores = 1.
+    // =========================================================================
+    if (mode == 6) {
+        if (begin[0] != 0) return;
+        const int tok_off = p0;
+        const int seq_len = p1;
+        const int lpos0 = p2;
+        if (seq_len <= 0) return;
+        const int load_slot = p4 & 0xFFFF;
+        const int has_init = (p4 >> 16) & 0xFFFF;
+        const int store_slot = p5 & 0xFFFF;
+        const int num_ring_slots = (p5 >> 16) & 0xFFFF;
+        const int valid_load = (has_init != 0) && (load_slot > 0) && (load_slot < num_ring_slots);
+        const int64 lane_i = (int64)read_lane_id_4b_b();
+        qpg_write_trailing_ring(
+            t0, t1, t3, t4, tok_off, lpos0, lpos0 + seq_len,
+            load_slot, store_slot, num_ring_slots, valid_load, lane_i, zbf);
         return;
     }
 }

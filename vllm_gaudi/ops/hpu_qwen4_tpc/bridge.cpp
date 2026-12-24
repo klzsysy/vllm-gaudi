@@ -264,18 +264,15 @@ static std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> exec_qsa_compr
     return {r[0], r[1], r[2], r[3]};
 }
 
-// ---- 12. vllm_qsa_idx_s1 ----
+// ---- 12. vllm_qsa_idx_s1 (score phase) & vllm_qsa_idx_s1r (chunk radix phase) ----
 static habana::PartialOutputMetaDataVector meta_qsa_idx_s1(const at::Stack& s) {
     auto q = s.at(0).toTensor();   // [B, L, 4, 128]
     auto bt = s.at(2).toTensor();  // [B, max_blks]
-    int64_t nchunks = s.at(4).toInt();
     int64_t bsz = q.size(0);
     int64_t seq_len = q.size(1);
     int64_t max_blks = bt.size(1);
     return {
         {at::kFloat, {bsz, seq_len, max_blks * 32}},
-        {at::kFloat, {bsz, seq_len, nchunks, 512}},
-        {at::kInt, {bsz, seq_len, nchunks, 512}},
     };
 }
 static std::shared_ptr<void> fill_qsa_idx_s1(const at::Stack& s, size_t& size) {
@@ -283,12 +280,33 @@ static std::shared_ptr<void> fill_qsa_idx_s1(const at::Stack& s, size_t& size) {
     params->num_chunks = static_cast<int32_t>(s.at(4).toInt());
     return params;
 }
-static std::tuple<at::Tensor, at::Tensor, at::Tensor> exec_qsa_idx_s1(
+static at::Tensor exec_qsa_idx_s1(
     const at::Tensor& q_idx, const at::Tensor& comp_packed, const at::Tensor& bt,
     const at::Tensor& vis_groups, int64_t num_chunks) {
     auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_qsa_idx_s1");
-    auto r = op.execute({q_idx, comp_packed, bt, vis_groups, num_chunks});
-    return {r[0], r[1], r[2]};
+    return op.execute({q_idx, comp_packed, bt, vis_groups, num_chunks})[0];
+}
+
+static habana::PartialOutputMetaDataVector meta_qsa_idx_s1r(const at::Stack& s) {
+    auto sc = s.at(0).toTensor();  // [B, L, max_blks * 32]
+    int64_t nchunks = s.at(2).toInt();
+    int64_t bsz = sc.size(0);
+    int64_t seq_len = sc.size(1);
+    return {
+        {at::kFloat, {bsz, seq_len, nchunks, 512}},
+        {at::kInt, {bsz, seq_len, nchunks, 512}},
+    };
+}
+static std::shared_ptr<void> fill_qsa_idx_s1r(const at::Stack& s, size_t& size) {
+    HPU_PARAMS_STUB(VllmQsaIdxS1Params);
+    params->num_chunks = static_cast<int32_t>(s.at(2).toInt());
+    return params;
+}
+static std::tuple<at::Tensor, at::Tensor> exec_qsa_idx_s1r(
+    const at::Tensor& scratch_scores, const at::Tensor& vis_groups, int64_t num_chunks) {
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("custom_op::vllm_qwen4_qsa_idx_s1r");
+    auto r = op.execute({scratch_scores, vis_groups, num_chunks});
+    return {r[0], r[1]};
 }
 
 // ---- 13. vllm_qsa_idx_s2 ----
@@ -652,8 +670,11 @@ TORCH_LIBRARY_FRAGMENT(custom_op, lib) {
     lib.def("vllm_qwen4_qsa_compress(Tensor raw_k, Tensor logical_pos, Tensor mrope_pos, Tensor qsa_bt, Tensor load_slots, Tensor raw_ring, Tensor pos_ring, Tensor k_norm_w, Tensor cos_sin_cache, Tensor comp_cache, int mrope_sec_h, int mrope_sec_w, float eps) -> (Tensor, Tensor, Tensor, Tensor)");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_qsa_compress", "vllm_qwen4_qsa_compress_bf16", meta_qsa_compress, fill_qsa_compress);
 
-    lib.def("vllm_qwen4_qsa_idx_s1(Tensor q_idx, Tensor comp_packed, Tensor bt, Tensor vis_groups, int num_chunks) -> (Tensor, Tensor, Tensor)");
+    lib.def("vllm_qwen4_qsa_idx_s1(Tensor q_idx, Tensor comp_packed, Tensor bt, Tensor vis_groups, int num_chunks) -> Tensor");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_qsa_idx_s1", "vllm_qwen4_qsa_idx_s1_bf16", meta_qsa_idx_s1, fill_qsa_idx_s1);
+
+    lib.def("vllm_qwen4_qsa_idx_s1r(Tensor scratch_scores, Tensor vis_groups, int num_chunks) -> (Tensor, Tensor)");
+    habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_qsa_idx_s1r", "vllm_qwen4_qsa_idx_s1r_f32", meta_qsa_idx_s1r, fill_qsa_idx_s1r);
 
     lib.def("vllm_qwen4_qsa_idx_s2(Tensor cand_scores, Tensor cand_gids, Tensor vis_groups) -> Tensor");
     habana::custom_op::registerUserCustomOp("custom_op::vllm_qwen4_qsa_idx_s2", "vllm_qwen4_qsa_idx_s2_f32", meta_qsa_idx_s2, nullptr);
@@ -712,6 +733,7 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, lib) {
     lib.impl("vllm_qwen4_moe_fp8_w2_reduce", exec_moe_fp8_w2);
     lib.impl("vllm_qwen4_qsa_compress", exec_qsa_compress);
     lib.impl("vllm_qwen4_qsa_idx_s1", exec_qsa_idx_s1);
+    lib.impl("vllm_qwen4_qsa_idx_s1r", exec_qsa_idx_s1r);
     lib.impl("vllm_qwen4_qsa_idx_s2", exec_qsa_idx_s2);
     lib.impl("vllm_qwen4_ple_lookup_fp8", exec_ple_lookup_fp8);
     lib.impl("vllm_qwen4_ple_dilated_conv_silu", exec_ple_dilated_conv);

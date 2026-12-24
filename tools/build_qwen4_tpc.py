@@ -39,6 +39,7 @@ KERNELS = (
     ("vllm_moe_fp8_w2_reduce", "vllm_moe_fp8_w2_reduce.c"),
     ("vllm_qsa_compress", "vllm_qsa_compress.c"),
     ("vllm_qsa_idx_s1", "vllm_qsa_idx_s1.c"),
+    ("vllm_qsa_idx_s1r", "vllm_qsa_idx_s1r.c"),
     ("vllm_qsa_idx_s2", "vllm_qsa_idx_s2.c"),
     ("vllm_ple_lookup_fp8", "vllm_ple_lookup_fp8.c"),
     ("vllm_ple_dilated_conv_silu", "vllm_ple_dilated_conv_silu.c"),

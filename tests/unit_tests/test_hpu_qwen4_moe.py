@@ -1756,6 +1756,12 @@ def test_hpu_fp8_experts_batched_prefill_and_dual_precision_qkv_parity(monkeypat
     attn._get_num_gdn_slots = lambda: 4
     attn.register_buffer("_prefill_fp8_qkv_w", None, persistent=False)
     attn.register_buffer("_prefill_fp8_qkv_s", None, persistent=False)
+    # Direct-Native weight dedup skips Stage 0 duplicate _prefill_fp8_qkv_w by default;
+    # verify Stage 0 P4 dual-precision scalar FP8 with VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS=0.
+    monkeypatch.setenv("VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS", "1")
+    assert attn.bind_qsa_caches(128)
+    assert attn._prefill_fp8_qkv_w is None
+    monkeypatch.setenv("VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS", "0")
     assert attn.bind_qsa_caches(128)
     assert attn._prefill_fp8_qkv_w is not None and attn._prefill_fp8_qkv_s is not None
     assert (attn._prefill_fp8_qkv_w.cpu().view(torch.uint8) & 0x7F).max().item() <= 0x76

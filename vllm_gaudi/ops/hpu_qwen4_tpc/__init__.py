@@ -210,10 +210,14 @@ if available:
     def _fake_qsa_idx_s1(q_idx, comp_packed, bt, vis_groups, num_chunks):
         bsz, seq_len = q_idx.shape[0], q_idx.shape[1]
         max_blks = bt.shape[1]
+        return q_idx.new_empty((bsz, seq_len, max_blks * 32), dtype=torch.float32)
+
+    @torch.library.register_fake("custom_op::vllm_qwen4_qsa_idx_s1r")
+    def _fake_qsa_idx_s1r(scratch_scores, vis_groups, num_chunks):
+        bsz, seq_len = scratch_scores.shape[0], scratch_scores.shape[1]
         return (
-            q_idx.new_empty((bsz, seq_len, max_blks * 32), dtype=torch.float32),
-            q_idx.new_empty((bsz, seq_len, num_chunks, 512), dtype=torch.float32),
-            q_idx.new_empty((bsz, seq_len, num_chunks, 512), dtype=torch.int32),
+            scratch_scores.new_empty((bsz, seq_len, num_chunks, 512), dtype=torch.float32),
+            scratch_scores.new_empty((bsz, seq_len, num_chunks, 512), dtype=torch.int32),
         )
 
     @torch.library.register_fake("custom_op::vllm_qwen4_qsa_idx_s2")
@@ -523,8 +527,11 @@ def qsa_idx_topk512(
     vis_groups: torch.Tensor,
     num_chunks: int = 24,
 ) -> torch.Tensor:
-    _, cand_scores, cand_gids = torch.ops.custom_op.vllm_qwen4_qsa_idx_s1(
+    scratch_scores = torch.ops.custom_op.vllm_qwen4_qsa_idx_s1(
         q_idx, comp_packed, bt, vis_groups, int(num_chunks)
+    )
+    cand_scores, cand_gids = torch.ops.custom_op.vllm_qwen4_qsa_idx_s1r(
+        scratch_scores, vis_groups, int(num_chunks)
     )
     bsz, seq_len = q_idx.shape[0], q_idx.shape[1]
     return torch.ops.custom_op.vllm_qwen4_qsa_idx_s2(

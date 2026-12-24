@@ -107,6 +107,7 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
     qsa_shadow_valid_cpu: Optional[torch.Tensor] = None
     qsa_context_lens_cpu: Optional[torch.Tensor] = None
     qsa_max_active_blks_cpu: Optional[torch.Tensor] = None
+    qsa_req_tail_ids_cpu: Optional[torch.Tensor] = None
     ple_token_ids_cpu: Optional[torch.Tensor] = None
     ple_query_lens_cpu: Optional[torch.Tensor] = None
     ple_load_slots_cpu: Optional[torch.Tensor] = None
@@ -150,6 +151,7 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                               qsa_shadow_slot_mapping=None,
                               qsa_shadow_valid_cpu=None,
                               qsa_context_lens_cpu=None,
+                              qsa_req_tail_ids_cpu=None,
                               ple_token_ids_cpu=None,
                               ple_query_lens_cpu=None,
                               ple_load_slots_cpu=None,
@@ -189,6 +191,7 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    qsa_shadow_slot_mapping=qsa_shadow_slot_mapping,
                    qsa_shadow_valid_cpu=qsa_shadow_valid_cpu,
                    qsa_context_lens_cpu=qsa_context_lens_cpu,
+                   qsa_req_tail_ids_cpu=qsa_req_tail_ids_cpu,
                    ple_token_ids_cpu=ple_token_ids_cpu,
                    ple_query_lens_cpu=ple_query_lens_cpu,
                    ple_load_slots_cpu=ple_load_slots_cpu,
@@ -227,6 +230,7 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                              qsa_shadow_slot_mapping=None,
                              qsa_shadow_valid_cpu=None,
                              qsa_max_active_blks_cpu=None,
+                             qsa_req_tail_ids_cpu=None,
                              ple_token_ids_cpu=None,
                              ple_query_lens_cpu=None,
                              ple_load_slots_cpu=None,
@@ -269,6 +273,7 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    qsa_shadow_slot_mapping=qsa_shadow_slot_mapping,
                    qsa_shadow_valid_cpu=qsa_shadow_valid_cpu,
                    qsa_max_active_blks_cpu=qsa_max_active_blks_cpu,
+                   qsa_req_tail_ids_cpu=qsa_req_tail_ids_cpu,
                    ple_token_ids_cpu=ple_token_ids_cpu,
                    ple_query_lens_cpu=ple_query_lens_cpu,
                    ple_load_slots_cpu=ple_load_slots_cpu,

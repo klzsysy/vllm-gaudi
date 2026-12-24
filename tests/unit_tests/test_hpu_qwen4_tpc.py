@@ -755,6 +755,50 @@ def test_tpc_qsa_idx_topk512_all_zero_ties_no_spill():
 
 
 @requires_tpc
+@pytest.mark.parametrize("seq_len,vis_val,num_chunks", [(1, 15898, 24), (3, 15898, 24), (1, 140000, 4)])
+def test_tpc_qsa_idx_topk512_longctx_no_raw_race(seq_len: int, vis_val: int, num_chunks: int):
+    """Regression guard for s1 -> s1r hardware SOF split (zero ST->LD RAW hazard at >49K ctx)."""
+    torch.manual_seed(307 + seq_len * 31 + vis_val)
+    device = torch.device("hpu")
+    B = 1
+    active_blks = (vis_val + 31) // 32
+    max_blks = max(4096, active_blks + 16)
+    pool_blks = active_blks + 16
+    comp_unpacked = torch.randn((pool_blks + 1, 32, 128), dtype=torch.bfloat16, device=device) * 0.5
+    comp_packed = qtpc.pack_qsa_comp_cache(comp_unpacked)
+    bt = torch.zeros((B, max_blks), dtype=torch.int32, device=device)
+    bt[0, :active_blks] = torch.arange(1, active_blks + 1, dtype=torch.int32, device=device)
+    vis = torch.full((B, seq_len), vis_val, dtype=torch.int32, device=device)
+    k_seq = comp_unpacked.cpu().float()[bt[0, :active_blks].cpu().long()].reshape(active_blks * 32, 128)[:vis_val]
+
+    # Run 4 consecutive fresh queries to catch any tail-block AXI write race or stale L0D hit.
+    last_q = None
+    last_top = None
+    for _ in range(4):
+        q_idx = torch.randn((B, seq_len, 4, 128), dtype=torch.bfloat16, device=device) * 0.5
+        top_gids = qtpc.qsa_idx_topk512(q_idx, comp_packed, bt, vis, num_chunks=num_chunks)
+        torch.hpu.synchronize()
+        top_c = top_gids.cpu()
+        for l in range(seq_len):
+            scores = F.relu(torch.matmul(q_idx[0, l].cpu().float(), k_seq.t())).sum(dim=0)
+            ref_top_vals, ref_top_idx = torch.topk(scores, k=512)
+            got_idx = top_c[0, l].long()
+            overlap = len(set(got_idx.tolist()) & set(ref_top_idx.tolist()))
+            assert overlap >= 511, f"tail-block RAW race detected: overlap={overlap}/512"
+            got_sum = scores[got_idx].sum().item()
+            ref_sum = ref_top_vals.sum().item()
+            assert abs(got_sum - ref_sum) / max(1e-6, ref_sum) < 1e-5
+        last_q = q_idx
+        last_top = top_c
+
+    # Bit-exact determinism across repeated invocations on identical inputs.
+    for _ in range(3):
+        rep = qtpc.qsa_idx_topk512(last_q, comp_packed, bt, vis, num_chunks=num_chunks)
+        torch.hpu.synchronize()
+        assert torch.equal(rep.cpu(), last_top)
+
+
+@requires_tpc
 @pytest.mark.parametrize("is_prompt", [False, True])
 def test_tpc_ple_lookup_fp8_exact_parity(is_prompt: bool):
     torch.manual_seed(205 + int(is_prompt))

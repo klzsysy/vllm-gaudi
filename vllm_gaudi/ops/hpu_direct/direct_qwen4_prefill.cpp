@@ -50,10 +50,12 @@ uint64_t DirectQwen4PrefillEngine::required_scratch_bytes(uint32_t max_tokens) {
   add_p(T * 4ull);            // h_vis
   add_p(T * 3ull * 4ull);     // h_mrope_pos
   add_p(32ull * 128ull * 128ull * 4ull);  // h_gdn_st_io (2 MiB)
-  add_p(4096ull);             // small meta (amax, loc0, endg, ple_aux)
+  const uint64_t max_tiles = std::max<uint64_t>(128ull, (T + 127ull) / 128ull + 64ull);
+  add_p(4096ull);             // small meta (amax, ple_aux)
+  add_p(max_tiles * 4ull * 2ull);            // h_qsa_tile_loc0 + h_qsa_tile_endg
   add_p((T + 64ull * 128ull) * 4ull);        // h_qsa_q_pos (multi-seq padded)
-  add_p(128ull * 768ull * 4ull);  // h_qsa_out_gids
-  add_p(128ull * 768ull * 4ull);  // h_qsa_out_slots
+  add_p(max_tiles * 768ull * 4ull);          // h_qsa_out_gids
+  add_p(max_tiles * 768ull * 4ull);          // h_qsa_out_slots
   add_p(4096ull);             // h_dummy
 
   // Union block sizes
@@ -120,9 +122,10 @@ DirectQwen4PrefillEngine::DirectQwen4PrefillEngine(
   k_gdn_glue_     = load_dir("direct_gdn_prefill_glue.o");
   k_gdn_conv1d_   = load_dir("direct_gdn_conv1d_silu.o");
   k_gdn_ba_       = load_dir("direct_gdn_ba_prep.o");
-  k_gdn_norm_fp8_ = load_dir("direct_gdn_gated_norm_fp8.o");
-  k_qsa_glue_     = load_dir("direct_qsa_prefill_glue.o");
-  k_router_se_    = load_dir("direct_prefill_router_se.o");
+  k_gdn_norm_fp8_   = load_dir("direct_gdn_gated_norm_fp8.o");
+  k_qsa_glue_       = load_dir("direct_qsa_prefill_glue.o");
+  k_qsa_kv_fp8_blk_ = load_dir("direct_qsa_prefill_kv_fp8_blk.o");
+  k_router_se_      = load_dir("direct_prefill_router_se.o");
   k_ple_lookup_   = load_s0("qwen4_vllm_ple_lookup_fp8.o");
   cache_gen_      = rt_.hbm_cache_gen();
   if (const char* v = std::getenv("VLLM_QWEN4_DIRECT_VERBOSE")) {
@@ -162,12 +165,13 @@ void DirectQwen4PrefillEngine::setup_hbm_layout(uint64_t base, uint64_t bytes) {
   hm_.h_vis           = alloc(T * 4ull);
   hm_.h_mrope_pos     = alloc(T * 3ull * 4ull);
   hm_.h_gdn_st_io     = alloc(32ull * 128ull * 128ull * 4ull);
+  const uint64_t max_tiles = std::max<uint64_t>(128ull, (T + 127ull) / 128ull + 64ull);
   hm_.h_qsa_part_amax = alloc(24ull * 2ull * 4ull);
-  hm_.h_qsa_tile_loc0 = alloc(256ull * 4ull);
-  hm_.h_qsa_tile_endg = alloc(256ull * 4ull);
+  hm_.h_qsa_tile_loc0 = alloc(max_tiles * 4ull);
+  hm_.h_qsa_tile_endg = alloc(max_tiles * 4ull);
   hm_.h_qsa_q_pos     = alloc((T + 64ull * 128ull) * 4ull);
-  hm_.h_qsa_out_gids  = alloc(128ull * 768ull * 4ull);
-  hm_.h_qsa_out_slots = alloc(128ull * 768ull * 4ull);
+  hm_.h_qsa_out_gids  = alloc(max_tiles * 768ull * 4ull);
+  hm_.h_qsa_out_slots = alloc(max_tiles * 768ull * 4ull);
   hm_.h_ple_aux       = alloc(128ull * 4ull);
   hm_.h_dummy         = alloc(4096ull);
 
@@ -768,13 +772,22 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
     const std::vector<QsaSeqMeta>& qsa_meta, SubTimings* sub) {
   using Clock = std::chrono::steady_clock;
   const uint32_t T = args.T;
-  if (lw.qsa_fp8_k == 0 || lw.qsa_fp8_v == 0 || lw.qsa_fp8_sh_blks == 0) {
-    throw std::runtime_error(
-        "DirectQwen4PrefillEngine requires QSA FP8 KV shadow cache (qsa_fp8_k/v)");
+  const bool unified_fp8 = lw.qsa_kv_is_fp8;
+  if (unified_fp8) {
+    if (lw.qsa_key_cache == 0 || lw.qsa_value_cache == 0 ||
+        lw.qsa_kv_blk_sc == 0 || lw.qsa_num_kv_slots == 0) {
+      throw std::runtime_error(
+          "DirectQwen4PrefillEngine unified FP8 KV requires qsa_key_cache/value_cache/kv_blk_sc");
+    }
+  } else {
+    if (lw.qsa_fp8_k == 0 || lw.qsa_fp8_v == 0 || lw.qsa_fp8_sh_blks == 0) {
+      throw std::runtime_error(
+          "DirectQwen4PrefillEngine requires QSA FP8 KV shadow cache (qsa_fp8_k/v)");
+    }
   }
-  const uint32_t sh_slots = lw.qsa_fp8_sh_blks * 128u + 1u;
-  const uint32_t sh_trash = sh_slots - 1u;
-  const uint32_t sh_grps = lw.qsa_fp8_sh_blks * 32u;
+  const uint32_t sh_slots = unified_fp8 ? 0u : (lw.qsa_fp8_sh_blks * 128u + 1u);
+  const uint32_t sh_trash = unified_fp8 ? 0u : (sh_slots - 1u);
+  const uint32_t kv_grps = unified_fp8 ? (lw.qsa_num_kv_slots / 4u) : (lw.qsa_fp8_sh_blks * 32u);
   const uint64_t fp8_slots_addr =
       args.fp8_slot_mapping ? args.fp8_slot_mapping : args.slot_mapping;
 
@@ -785,42 +798,15 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
                                            hm_.h_qkv_idx, T, 2048u, 9856u, 1.0f, cfg_.fp8_max);
   if (sub) sub->qsa_qkv += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
-  // 2. Combined pre-SDPA plan: 24-core qk_norm_rope -> BF16 KV scatter + idx_q/idx_k -> FP8 KV shadow scatter + comp_cache!
-  //    Cached in glue_cache_ for single-sequence steps (covers 99% of prefill steps!).
+  // 2. Combined pre-SDPA plan: 24-core qk_norm_rope -> idx_q/idx_k + KV scatter (Unified FP8 or Legacy BF16+Shadow) + comp_cache!
+  //    Executed as a transient scratch plan (~8 us build << 35 ms layer) so rotating 32-FIFO req_tail_id,
+  //    chunked lpos_start, and transient PyTorch HPU addresses never bloat glue_cache_ / flush hbm_cache_gen_
+  //    or risk 64-bit XOR key collisions!
   auto tp0 = Clock::now();
   {
-    const bool can_cache_qpre = (args.seqs.size() == 1u && args.seqs[0].tok_len > 0u);
-    GlueCacheKey gk_qpre{};
-    bool cache_hit = false;
-    if (can_cache_qpre) {
-      sync_glue_cache_gen();
-      const auto& s0 = args.seqs[0];
-      const uint64_t s_mix = (uint64_t(s0.tok_offset) << 44) ^ (uint64_t(s0.lpos_start) << 20) ^
-                             (uint64_t(s0.qsa_load_slot) << 10) ^ uint64_t(s0.qsa_store_slot) ^
-                             (s0.has_init ? (1ull << 63) : 0ull) ^
-                             (args.is_mrope3 ? (1ull << 62) : 0ull);
-      gk_qpre = {
-          4ull | (uint64_t(T) << 8) | (uint64_t(s0.tok_len) << 24) | (uint64_t(s0.max_blks) << 40),
-          lw.qsa_comp_cache ^ (lw.qsa_fp8_k >> 6),
-          args.slot_mapping ^ (fp8_slots_addr >> 4) ^ (s0.qsa_bt_row >> 2),
-          s_mix ^ (args.positions >> 5),
-      };
-      auto git = glue_cache_.find(gk_qpre);
-      if (git != glue_cache_.end()) {
-        git->second->run();
-        cache_hit = true;
-      }
-    }
-    if (!cache_hit) {
-      if (can_cache_qpre) {
-        if (rt_.ensure_hbm_cache_headroom(512ull * 1024ull)) {
-          sync_glue_cache_gen();
-        }
-      } else {
-        rt_.reset_hbm_scratch();
-      }
-      auto p_up = std::make_unique<DirectPlan>(rt_, "q4_pf_qsa_pre");
-      DirectPlan& p = *p_up;
+    {
+      rt_.reset_hbm_scratch();
+      DirectPlan p(rt_, "q4_pf_qsa_pre");
 
       const uint32_t n_rb = (T + 63u) / 64u;
       TpcKernelLaunch lr;
@@ -859,54 +845,91 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
           {hm_.h_qkv_idx, TpcDtype::BF16, {9856, T, 1, 1, 1}, {}, 2, 0, true},
           {args.slot_mapping, TpcDtype::INT32, {T, 1, 1, 1, 1}, {}, 1},
           {lw.qsa_idx_qn_w, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 1},
-          {lw.qsa_key_cache, TpcDtype::BF16, {512, lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2, 0, true},
-          {lw.qsa_value_cache, TpcDtype::BF16, {512, lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2, 0, true},
+          {unified_fp8 ? hm_.h_dummy : lw.qsa_key_cache, TpcDtype::BF16,
+           {512, unified_fp8 ? 1u : lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2, 0, true},
+          {unified_fp8 ? hm_.h_dummy : lw.qsa_value_cache, TpcDtype::BF16,
+           {512, unified_fp8 ? 1u : lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2, 0, true},
           {hm_.h_idx_q, TpcDtype::BF16, {128, 4, T, 1, 1}, {}, 3, 0, true},
           {hm_.h_idx_k, TpcDtype::BF16, {128, T, 1, 1, 1}, {}, 2, 0, true},
       };
       lkv.srfs = {1u, T, cfg_.max_pos, 1u, cfg_.mrope_sec_h, cfg_.mrope_sec_w,
-                  lw.qsa_num_kv_slots, f2u(cfg_.rms_norm_eps)};
+                  unified_fp8 ? 0u : lw.qsa_num_kv_slots, f2u(cfg_.rms_norm_eps)};
       lkv.grid_size = {std::max(24u, T), 1, 1, 1, 1};
       lkv.num_cores = 24;
       lkv.split_dim = 0;
       lkv.tpc_cmd_flags = kTpcFlagsFast;
       SyncToken tk_kv = p.add_tpc_grid(lkv, {tk_lr});
 
-      TpcKernelLaunch la0;
-      la0.kernel_addr = k_qsa_glue_;
-      la0.tensors = {
-          {hm_.h_k_rope, TpcDtype::BF16, {512, T, 1, 1, 1}, {}, 2, 0, true},
-          {hm_.h_qkv_idx, TpcDtype::BF16, {9856, T, 1, 1, 1}, {}, 2, 0, true},
-          {hm_.h_qsa_part_amax, TpcDtype::FP32, {2, 24, 1, 1, 1}, {}, 2},
-          {lw.qsa_fp8_k_sc, TpcDtype::FP32, {1, 1, 1, 1, 1}, {}, 1},
-          {lw.qsa_fp8_v_sc, TpcDtype::FP32, {1, 1, 1, 1, 1}, {}, 1},
-          {lw.qsa_fp8_k, TpcDtype::FP8_143, {512, sh_slots, 1, 1, 1}, {}, 2, 0, true},
-          {lw.qsa_fp8_v, TpcDtype::FP8_143, {512, sh_slots, 1, 1, 1}, {}, 2, 0, true},
-          {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
-          {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
-          {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
-          {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
-      };
-      la0.srfs = {T, sh_trash, 0u, 0u, 0u, 0u, 0u, 0u, 0u, f2u(3.0f / 240.0f)};
-      la0.grid_size = {24u, 1, 1, 1, 1};
-      la0.num_cores = 24;
-      la0.split_dim = 0;
-      la0.tpc_cmd_flags = kTpcFlagsFast;
-      SyncToken tk_a0 = p.add_tpc_grid(la0, {tk_kv});
+      SyncToken tk_prev = tk_kv;
+      if (unified_fp8) {
+        // Unified Path-1 Lossless BF16 Active-Tail Ring + Per-Block Exact FP8 Main KV writer!
+        const uint64_t tail_addr = lw.qsa_kv_tail_bf16 ? lw.qsa_kv_tail_bf16 : hm_.h_dummy;
+        const uint32_t tail_cap = std::max(1u, lw.qsa_num_tail_slots);
+        for (size_t si = 0; si < args.seqs.size(); ++si) {
+          const auto& seq = args.seqs[si];
+          if (seq.tok_len == 0) continue;
+          const int32_t eff_tid = (seq.req_tail_id == -1) ? static_cast<int32_t>(si) : seq.req_tail_id;
+          const uint32_t first_blk = seq.lpos_start >> 7;
+          const uint32_t last_blk = (seq.lpos_start + seq.tok_len - 1u) >> 7;
+          const uint32_t n_blks = last_blk - first_blk + 1u;
+          TpcKernelLaunch lf8;
+          lf8.kernel_addr = k_qsa_kv_fp8_blk_;
+          lf8.tensors = {
+              {hm_.h_k_rope, TpcDtype::BF16, {512, T, 1, 1, 1}, {}, 2, 0, true},
+              {hm_.h_qkv_idx, TpcDtype::BF16, {9856, T, 1, 1, 1}, {}, 2, 0, true},
+              {seq.qsa_bt_row, TpcDtype::INT32, {seq.max_blks, 1, 1, 1, 1}, {}, 1},
+              {lw.qsa_key_cache, TpcDtype::FP8_143, {512, lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2, 0, true},
+              {lw.qsa_value_cache, TpcDtype::FP8_143, {512, lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2, 0, true},
+              {tail_addr, TpcDtype::BF16, {512, 2, 128, tail_cap, 1}, {}, 4, 0, true},
+              {lw.qsa_kv_blk_sc, TpcDtype::FP32, {8, lw.qsa_num_blks_p1, 1, 1, 1}, {}, 2, 0, true},
+          };
+          lf8.srfs = {seq.tok_offset, seq.tok_len, seq.lpos_start,
+                      seq.max_blks, lw.qsa_num_blks_p1, lw.qsa_num_kv_slots,
+                      static_cast<uint32_t>(eff_tid), lw.qsa_num_tail_slots,
+                      8704u, f2u(cfg_.fp8_max)};
+          lf8.grid_size = {n_blks, 1, 1, 1, 1};
+          lf8.num_cores = std::min(24u, n_blks);
+          lf8.split_dim = 0;
+          lf8.tpc_cmd_flags = kTpcFlagsFast;
+          tk_prev = p.add_tpc_grid(lf8, {tk_prev});
+        }
+      } else {
+        TpcKernelLaunch la0;
+        la0.kernel_addr = k_qsa_glue_;
+        la0.tensors = {
+            {hm_.h_k_rope, TpcDtype::BF16, {512, T, 1, 1, 1}, {}, 2, 0, true},
+            {hm_.h_qkv_idx, TpcDtype::BF16, {9856, T, 1, 1, 1}, {}, 2, 0, true},
+            {hm_.h_qsa_part_amax, TpcDtype::FP32, {2, 24, 1, 1, 1}, {}, 2},
+            {lw.qsa_fp8_k_sc, TpcDtype::FP32, {1, 1, 1, 1, 1}, {}, 1},
+            {lw.qsa_fp8_v_sc, TpcDtype::FP32, {1, 1, 1, 1, 1}, {}, 1},
+            {lw.qsa_fp8_k, TpcDtype::FP8_143, {512, sh_slots, 1, 1, 1}, {}, 2, 0, true},
+            {lw.qsa_fp8_v, TpcDtype::FP8_143, {512, sh_slots, 1, 1, 1}, {}, 2, 0, true},
+            {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
+            {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
+            {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
+            {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
+        };
+        la0.srfs = {T, sh_trash, 0u, 0u, 0u, 0u, 0u, 0u, 0u, f2u(3.0f / 240.0f)};
+        la0.grid_size = {24u, 1, 1, 1, 1};
+        la0.num_cores = 24;
+        la0.split_dim = 0;
+        la0.tpc_cmd_flags = kTpcFlagsFast;
+        SyncToken tk_a0 = p.add_tpc_grid(la0, {tk_kv});
 
-      TpcKernelLaunch la1 = la0;
-      la1.srfs[8] = 1u;
-      la1.grid_size = {1u, 1, 1, 1, 1};
-      la1.num_cores = 1;
-      SyncToken tk_a1 = p.add_tpc_grid(la1, {tk_a0});
+        TpcKernelLaunch la1 = la0;
+        la1.srfs[8] = 1u;
+        la1.grid_size = {1u, 1, 1, 1, 1};
+        la1.num_cores = 1;
+        SyncToken tk_a1 = p.add_tpc_grid(la1, {tk_a0});
 
-      TpcKernelLaunch la2 = la0;
-      la2.tensors[2] = {fp8_slots_addr, TpcDtype::INT32, {T, 1, 1, 1, 1}, {}, 1};
-      la2.srfs[8] = 2u;
-      la2.srfs[9] = f2u(240.0f);
-      la2.grid_size = {std::max(24u, T), 1, 1, 1, 1};
-      la2.num_cores = 24;
-      SyncToken tk_prev = p.add_tpc_grid(la2, {tk_a1});
+        TpcKernelLaunch la2 = la0;
+        la2.tensors[2] = {fp8_slots_addr, TpcDtype::INT32, {T, 1, 1, 1, 1}, {}, 1};
+        la2.srfs[8] = 2u;
+        la2.srfs[9] = f2u(240.0f);
+        la2.grid_size = {std::max(24u, T), 1, 1, 1, 1};
+        la2.num_cores = 24;
+        tk_prev = p.add_tpc_grid(la2, {tk_a1});
+      }
 
       for (const auto& seq : args.seqs) {
         if (seq.tok_len == 0) continue;
@@ -929,28 +952,34 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
         };
+        const bool defer_st = (seq.has_init && seq.qsa_load_slot > 0u &&
+                               seq.qsa_load_slot == seq.qsa_store_slot &&
+                               (seq.lpos_start & 3u) != 0u);
         const uint32_t p4 = (seq.qsa_load_slot & 0xFFFFu) | ((seq.has_init ? 1u : 0u) << 16);
         const uint32_t p5 = (seq.qsa_store_slot & 0xFFFFu) | ((lw.qsa_num_ring_slots & 0xFFFFu) << 16);
-        const uint32_t p7 = (cfg_.max_pos & 0x1FFFFFu) | ((cfg_.mrope_sec_h & 31u) << 21) |
-                            ((cfg_.mrope_sec_w & 31u) << 26);
+        const uint32_t p7 = cfg_.max_pos;  // Full 32-bit max_pos (handles >=4M RoPE tables!)
+        const uint32_t p8 = (cfg_.mrope_sec_h & 0xFFu) | ((cfg_.mrope_sec_w & 0xFFu) << 8) |
+                            (defer_st ? (1u << 16) : 0u);
         lcp.srfs = {seq.tok_offset, seq.tok_len, seq.lpos_start, seq.max_blks,
-                    p4, p5, lw.qsa_num_blks_p1, p7, 4u, f2u(cfg_.rms_norm_eps)};
-        lcp.grid_size = {n_blks + 1u, 1, 1, 1, 1};
-        lcp.num_cores = std::min(24u, n_blks + 1u);
+                    p4, p5, lw.qsa_num_blks_p1, p7, 4u, f2u(cfg_.rms_norm_eps), p8};
+        const uint32_t m4_grid = defer_st ? n_blks : (n_blks + 1u);
+        lcp.grid_size = {m4_grid, 1, 1, 1, 1};
+        lcp.num_cores = std::min(24u, m4_grid);
         lcp.split_dim = 0;
         lcp.tpc_cmd_flags = kTpcFlagsFast;
         tk_prev = p.add_tpc_grid(lcp, {tk_prev});
+        if (defer_st) {
+          TpcKernelLaunch lst = lcp;
+          lst.srfs[8] = 6u;
+          lst.grid_size = {1u, 1, 1, 1, 1};
+          lst.num_cores = 1;
+          tk_prev = p.add_tpc_grid(lst, {tk_prev});
+        }
       }
 
       p.set_terminals({tk_prev});
-      if (can_cache_qpre) {
-        p.finalize_mode(DirectPlan::AllocMode::CACHE);
-        auto [ins, _] = glue_cache_.emplace(gk_qpre, std::move(p_up));
-        ins->second->run();
-      } else {
-        p.finalize(/*transient=*/true);
-        p.run();
-      }
+      p.finalize(/*transient=*/true);
+      p.run();
     }
   }
   if (sub) sub->qsa_pre += std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
@@ -1009,9 +1038,9 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
         loc0_seq, endg_seq,
         hm_.h_qsa_out_gids, hm_.h_qsa_out_slots,
         1u, n_tiles, 128u, m_sel, act_blks, seq.max_blks,
-        lw.qsa_num_blks_p1, 32u, sh_grps, /*is_packed=*/true);
+        lw.qsa_num_blks_p1, 32u, kv_grps, /*is_packed=*/true);
 
-    if (seq.shadow_bt_row != 0 && seq.shadow_bt_row != seq.qsa_bt_row) {
+    if (!unified_fp8 && seq.shadow_bt_row != 0 && seq.shadow_bt_row != seq.qsa_bt_row) {
       rt_.reset_hbm_scratch();
       DirectPlan ps(rt_, "q4_pf_qsa_shmap");
       TpcKernelLaunch lm;
@@ -1029,7 +1058,7 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
           {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
           {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
       };
-      lm.srfs = {n_tiles, m_sel, seq.max_blks, sh_grps, 0u, 0u, 0u, 0u, 5u, 0u};
+      lm.srfs = {n_tiles, m_sel, seq.max_blks, kv_grps, 0u, 0u, 0u, 0u, 5u, 0u};
       lm.grid_size = {n_tiles, 1, 1, 1, 1};
       lm.num_cores = std::min(24u, n_tiles);
       lm.split_dim = 0;
@@ -1041,12 +1070,20 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
     }
     if (sub) sub->qsa_idx += std::chrono::duration<double, std::milli>(Clock::now() - ti0).count();
 
-    // Direct 46.1 MiB Dual-Slot Ping-Pong SRAM FP8 Sparse FlashAttention (Cached!)
+    // Direct 46.2 MiB Dual-Slot Ping-Pong SRAM FP8 Sparse FlashAttention (Cached!)
     auto ts0 = Clock::now();
-    (void)qsa_prefill_.run_sparse_sdpa_fp8(
-        q_rope_seq, hm_.h_qsa_out_slots, hm_.h_qsa_out_gids, qpos_seq,
-        lw.qsa_fp8_k, lw.qsa_fp8_v, lw.qsa_fp8_k_sc, lw.qsa_fp8_v_sc,
-        hm_.h_qsa_sdpa_out, n_tiles, 128u, m_sel, sh_grps, 0.0625f);
+    if (unified_fp8) {
+      (void)qsa_prefill_.run_sparse_sdpa_fp8(
+          q_rope_seq, hm_.h_qsa_out_slots, hm_.h_qsa_out_gids, qpos_seq,
+          lw.qsa_key_cache, lw.qsa_value_cache, 0ull, 0ull,
+          hm_.h_qsa_sdpa_out, n_tiles, 128u, m_sel, kv_grps, 0.0625f,
+          lw.qsa_kv_blk_sc, lw.qsa_num_blks_p1);
+    } else {
+      (void)qsa_prefill_.run_sparse_sdpa_fp8(
+          q_rope_seq, hm_.h_qsa_out_slots, hm_.h_qsa_out_gids, qpos_seq,
+          lw.qsa_fp8_k, lw.qsa_fp8_v, lw.qsa_fp8_k_sc, lw.qsa_fp8_v_sc,
+          hm_.h_qsa_sdpa_out, n_tiles, 128u, m_sel, kv_grps, 0.0625f);
+    }
     if (sub) sub->qsa_sdpa += std::chrono::duration<double, std::milli>(Clock::now() - ts0).count();
 
     // Apply QSA Sigmoid Gate + Fused Per-Row FP8 Quant -> qsa_fp8/qsa_sc (1 cached plan shared by ALL 10 QSA layers!)

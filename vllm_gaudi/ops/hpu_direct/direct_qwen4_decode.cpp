@@ -83,12 +83,16 @@ DirectQwen4DecodeEngine::DirectQwen4DecodeEngine(
   k_hc_mix_       = load_dir("direct_hc_gate_mix.o");
   k_hc_mix_quant_ = load_dir("direct_hc_gate_mix_quant.o");
   k_ple_gate_     = load_dir("direct_ple_gate_add.o");
-  k_mrope_kv_     = load_dir("direct_decode_scatter.o");
-  k_state_scat_   = load_dir("direct_decode_state_scatter.o");
-  k_qsa_sdpa_     = load_dir("direct_qsa_decode_sdpa.o");
-  k_qsa_sdpa_v2_  = load_dir("direct_qsa_decode_sdpa_v2.o");
-  k_qsa_gather_kv_= load_dir("direct_qsa_decode_gather_kv.o");
-  k_qsa_mme_sm_   = load_dir("direct_qsa_decode_mme_softmax.o");
+  k_mrope_kv_          = load_dir("direct_decode_scatter.o");
+  k_mrope_kv_fp8_      = load_dir("direct_decode_scatter_fp8.o");
+  k_state_scat_        = load_dir("direct_decode_state_scatter.o");
+  k_qsa_sdpa_          = load_dir("direct_qsa_decode_sdpa.o");
+  k_qsa_sdpa_v2_       = load_dir("direct_qsa_decode_sdpa_v2.o");
+  k_qsa_sdpa_v2_fp8_   = load_dir("direct_qsa_decode_sdpa_v2_fp8.o");
+  k_qsa_gather_kv_     = load_dir("direct_qsa_decode_gather_kv.o");
+  k_qsa_gather_kv_fp8_ = load_dir("direct_qsa_decode_gather_kv_fp8.o");
+  k_qsa_mme_sm_        = load_dir("direct_qsa_decode_mme_softmax.o");
+  k_qsa_mme_sm_fp8_    = load_dir("direct_qsa_decode_mme_softmax_fp8.o");
   k_gdn_conv_     = load_dir("direct_gdn_decode_conv.o");
   k_gdn_rec_f32_  = load_dir("direct_gdn_decode_rec_inplace.o");
   k_gdn_rec_bf16_ = load_dir("direct_gdn_decode_rec_inplace_bf16.o");
@@ -103,6 +107,7 @@ DirectQwen4DecodeEngine::DirectQwen4DecodeEngine(
 
   // Load reused verified 0-LUT Stage 0 TPC kernels (+ fast Direct plan256 toggle)
   k_qsa_idx_s1_   = load_s0("qwen4_vllm_qsa_idx_s1.o");
+  k_qsa_idx_s1r_  = load_s0("qwen4_vllm_qsa_idx_s1r.o");
   k_qsa_idx_s2_   = load_s0("qwen4_vllm_qsa_idx_s2.o");
   const char* fast_p256_env = std::getenv("VLLM_QWEN4_DIRECT_FAST_PLAN256");
   const bool use_fast_p256 = (fast_p256_env == nullptr || std::strcmp(fast_p256_env, "0") != 0);
@@ -439,6 +444,7 @@ void DirectQwen4DecodeEngine::setup_sram_and_io_layout() {
   io_.ple_has_init      = io_.host_meta_base + 16ull * 4ull;
   io_.ple_act_lens      = io_.host_meta_base + 32ull * 4ull;
   io_.mtp_scratch_slots = io_.host_meta_base + 48ull * 4ull;
+  io_.req_tail_ids      = io_.host_meta_base + 240ull * 4ull;
   io_.row_id_0_63       = ialloc(64ull * 4ull);
   io_.topkp_row_out     = ialloc(4ull * 64ull * 4ull);
   {
@@ -898,19 +904,39 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_sdpa_mme(
       const uint32_t slot = ti & 1u;
       const uint32_t g_start = ti * (Nk / 4u);
       TpcKernelLaunch lg;
-      lg.kernel_addr = k_qsa_gather_kv_;
-      lg.tensors = {
-          {sm_.s_sel_gids, TpcDtype::INT32, {512, M, 1, 1, 1}, {}, 2},
-          {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
-          {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
-          {lw.qsa_key_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
-          {lw.qsa_value_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
-          {sm_.s_qsa_k[slot], TpcDtype::BF16, {256, Nk, 2, M_sub, 1}, {}, 4},
-          {sm_.s_qsa_v[slot], TpcDtype::BF16, {256, Nk, 2, M_sub, 1}, {}, 4},
-          {sm_.s_qsa_mask[slot], TpcDtype::BF16, {Nk, M_sub, 1, 1, 1}, {}, 2},
-      };
-      lg.srfs = {B, V, max_blks, m_start, M_sub, g_start, Nk, n_groups_cap,
-                 is_dense ? 1u : 0u};
+      if (lw.qsa_kv_is_fp8) {
+        const uint64_t tail_addr = lw.qsa_kv_tail_bf16 ? lw.qsa_kv_tail_bf16 : sm_.s_dummy;
+        const uint32_t tail_cap = std::max(1u, lw.qsa_num_tail_slots);
+        lg.kernel_addr = k_qsa_gather_kv_fp8_;
+        lg.tensors = {
+            {sm_.s_sel_gids, TpcDtype::INT32, {512, M, 1, 1, 1}, {}, 2},
+            {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
+            {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+            {lw.qsa_key_cache, TpcDtype::FP8_143, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+            {lw.qsa_value_cache, TpcDtype::FP8_143, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+            {lw.qsa_kv_blk_sc, TpcDtype::FP32, {8, lw.qsa_num_blks_p1, 1, 1, 1}, {}, 2},
+            {tail_addr, TpcDtype::BF16, {512, 2, 128, tail_cap, 1}, {}, 4},
+            {sm_.s_qsa_k[slot], TpcDtype::BF16, {256, Nk, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_v[slot], TpcDtype::BF16, {256, Nk, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_mask[slot], TpcDtype::BF16, {Nk, M_sub, 1, 1, 1}, {}, 2},
+        };
+        lg.srfs = {B, V, max_blks, m_start, M_sub, g_start, Nk, n_groups_cap,
+                   is_dense ? 1u : 0u, lw.qsa_num_tail_slots};
+      } else {
+        lg.kernel_addr = k_qsa_gather_kv_;
+        lg.tensors = {
+            {sm_.s_sel_gids, TpcDtype::INT32, {512, M, 1, 1, 1}, {}, 2},
+            {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
+            {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+            {lw.qsa_key_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+            {lw.qsa_value_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+            {sm_.s_qsa_k[slot], TpcDtype::BF16, {256, Nk, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_v[slot], TpcDtype::BF16, {256, Nk, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_mask[slot], TpcDtype::BF16, {Nk, M_sub, 1, 1, 1}, {}, 2},
+        };
+        lg.srfs = {B, V, max_blks, m_start, M_sub, g_start, Nk, n_groups_cap,
+                   is_dense ? 1u : 0u};
+      }
       lg.grid_size = {M_sub * (Nk / 32u), 1, 1, 1, 1};
       lg.num_cores = 24;
       lg.split_dim = 0;
@@ -923,25 +949,51 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_sdpa_mme(
       const uint32_t is_first = (ti == 0u) ? 1u : 0u;
       const uint32_t is_last = (ti + 1u == n_tiles) ? 1u : 0u;
       TpcKernelLaunch lsm;
-      lsm.kernel_addr = k_qsa_mme_sm_;
-      lsm.tensors = {
-          {sm_.s_qsa_s_raw, TpcDtype::BF16, {Nk, 8, 2, M_sub, 1}, {}, 4},
-          {sm_.s_qsa_mask[slot], TpcDtype::BF16, {Nk, M_sub, 1, 1, 1}, {}, 2},
-          {sm_.s_qsa_p_bf16, TpcDtype::BF16, {Nk, 8, 2, M_sub, 1}, {}, 4},
-          {sm_.s_qsa_ml, TpcDtype::FP32, {2, 8, 2, M_sub, 1}, {}, 4},
-          {sm_.s_qsa_alpha, TpcDtype::FP32, {8, 2, M_sub, 1, 1}, {}, 3},
-          {sm_.s_qsa_o_tile, TpcDtype::BF16, {256, 8, 2, M_sub, 1}, {}, 4},
-          {sm_.s_qsa_o_acc, TpcDtype::FP32, {256, 8, 2, M_sub, 1}, {}, 4},
-          {sm_.s_q_rope, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
-          {sm_.s_gate, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
-          {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
-          {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
-          {lw.qsa_key_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
-          {lw.qsa_value_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
-          {sm_.s_attn_out, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
-      };
-      lsm.srfs = {B, V, max_blks, m_start, M_sub, Nk, is_first, is_last,
-                  is_dense ? 1u : 0u, mode, f2u(0.0625f)};
+      if (lw.qsa_kv_is_fp8) {
+        const uint64_t tail_addr = lw.qsa_kv_tail_bf16 ? lw.qsa_kv_tail_bf16 : sm_.s_dummy;
+        const uint32_t tail_cap = std::max(1u, lw.qsa_num_tail_slots);
+        lsm.kernel_addr = k_qsa_mme_sm_fp8_;
+        lsm.tensors = {
+            {sm_.s_qsa_s_raw, TpcDtype::BF16, {Nk, 8, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_mask[slot], TpcDtype::BF16, {Nk, M_sub, 1, 1, 1}, {}, 2},
+            {sm_.s_qsa_p_bf16, TpcDtype::BF16, {Nk, 8, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_ml, TpcDtype::FP32, {2, 8, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_alpha, TpcDtype::FP32, {8, 2, M_sub, 1, 1}, {}, 3},
+            {sm_.s_qsa_o_tile, TpcDtype::BF16, {256, 8, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_o_acc, TpcDtype::FP32, {256, 8, 2, M_sub, 1}, {}, 4},
+            {sm_.s_q_rope, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+            {sm_.s_gate, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+            {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
+            {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+            {lw.qsa_key_cache, TpcDtype::FP8_143, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+            {lw.qsa_value_cache, TpcDtype::FP8_143, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+            {lw.qsa_kv_blk_sc, TpcDtype::FP32, {8, lw.qsa_num_blks_p1, 1, 1, 1}, {}, 2},
+            {tail_addr, TpcDtype::BF16, {512, 2, 128, tail_cap, 1}, {}, 4},
+            {sm_.s_attn_out, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+        };
+        lsm.srfs = {B, V, max_blks, m_start, M_sub, Nk, is_first, is_last,
+                    is_dense ? 1u : 0u, mode, lw.qsa_num_tail_slots, f2u(0.0625f)};
+      } else {
+        lsm.kernel_addr = k_qsa_mme_sm_;
+        lsm.tensors = {
+            {sm_.s_qsa_s_raw, TpcDtype::BF16, {Nk, 8, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_mask[slot], TpcDtype::BF16, {Nk, M_sub, 1, 1, 1}, {}, 2},
+            {sm_.s_qsa_p_bf16, TpcDtype::BF16, {Nk, 8, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_ml, TpcDtype::FP32, {2, 8, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_alpha, TpcDtype::FP32, {8, 2, M_sub, 1, 1}, {}, 3},
+            {sm_.s_qsa_o_tile, TpcDtype::BF16, {256, 8, 2, M_sub, 1}, {}, 4},
+            {sm_.s_qsa_o_acc, TpcDtype::FP32, {256, 8, 2, M_sub, 1}, {}, 4},
+            {sm_.s_q_rope, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+            {sm_.s_gate, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+            {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
+            {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+            {lw.qsa_key_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+            {lw.qsa_value_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+            {sm_.s_attn_out, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+        };
+        lsm.srfs = {B, V, max_blks, m_start, M_sub, Nk, is_first, is_last,
+                    is_dense ? 1u : 0u, mode, f2u(0.0625f)};
+      }
       lsm.grid_size = {M_sub * 16u, 1, 1, 1, 1};
       lsm.num_cores = 24;
       lsm.split_dim = 0;
@@ -953,7 +1005,8 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_sdpa_mme(
     //   gather(ti+1) runs in parallel with MME PV(ti), and MME QK(ti+1) runs in parallel with TPC acc(ti)!
     SyncToken tk_g[2] = {{}, {}};
     tk_g[0] = plan.add_tpc_grid(
-        make_gather(0u), (chunk_idx == 0u) ? waits : std::vector<SyncToken>{});
+        make_gather(0u),
+        (chunk_idx == 0u) ? waits : std::vector<SyncToken>{tk_last_acc});
     for (uint32_t ti = 0u; ti < n_tiles; ++ti) {
       const uint32_t slot = ti & 1u;
       SyncToken tk_qk = plan.add_mme_gemm_batch_progs(
@@ -977,7 +1030,8 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_sdpa_mme(
 
 SyncToken DirectQwen4DecodeEngine::emit_qsa_layer(
     DirectPlan& plan, const DirectLayerWeights& lw, uint32_t B, uint32_t V,
-    uint32_t M_mme, uint32_t max_blks, const std::vector<SyncToken>& waits) {
+    uint32_t M_mme, uint32_t max_blks, const std::vector<SyncToken>& waits,
+    bool is_commit_step) {
   const uint32_t M = B * V;
   const uint32_t row_cores = std::min(24u, M);
 
@@ -1027,31 +1081,65 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_layer(
   SyncToken tk_lr = plan.add_tpc_grid(lr, {tk_le});
 
   // 4. Fused KV scatter + Idx Q GemmaRMSNorm+mRoPE + Idx K slice!
-  TpcKernelLaunch lkv;
-  lkv.kernel_addr = k_mrope_kv_;
-  lkv.tensors = {
-      {io_.positions, TpcDtype::INT32, {M, 3, 1, 1, 1}, {}, 2},
-      {cfg_.cos_sin_cache, TpcDtype::FP32, {64, cfg_.max_pos, 1, 1, 1}, {}, 2},
-      {sm_.s_cs, TpcDtype::FP32, {128, M, 1, 1, 1}, {}, 2},
-      {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
-      {sm_.s_vis, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
-      {sm_.s_mrope_pos, TpcDtype::INT32, {3, M, 1, 1, 1}, {}, 2},
-      {sm_.s_k_rope, TpcDtype::BF16, {512, M, 1, 1, 1}, {}, 2},
-      {sm_.s_qkv_idx, TpcDtype::BF16, {9856, M, 1, 1, 1}, {}, 2},
-      {io_.slot_mapping, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
-      {lw.qsa_idx_qn_w, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 1},
-      {lw.qsa_key_cache, TpcDtype::BF16, {512, lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2},
-      {lw.qsa_value_cache, TpcDtype::BF16, {512, lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2},
-      {sm_.s_idx_q, TpcDtype::BF16, {128, 4, M, 1, 1}, {}, 3},
-      {sm_.s_idx_k, TpcDtype::BF16, {128, M, 1, 1, 1}, {}, 2},
-  };
-  lkv.srfs = {1u, M, cfg_.max_pos, 1u, cfg_.mrope_sec_h, cfg_.mrope_sec_w,
-              lw.qsa_num_kv_slots, f2u(cfg_.rms_norm_eps)};
-  lkv.grid_size = {M, 1, 1, 1, 1};
-  lkv.num_cores = row_cores;
-  lkv.split_dim = 0;
-  lkv.tpc_cmd_flags = kTpcFlagsFast;
-  SyncToken tk_lkv = plan.add_tpc_grid(lkv, {tk_lr});
+  //    When qsa_kv_is_fp8, ONE single 24-core launch (k_mrope_kv_fp8_) computes Idx Q + Idx K,
+  //    writes lossless BF16 active tail into qsa_kv_tail_bf16, and seals committed 128-tok boundaries!
+  SyncToken tk_lkv{};
+  if (lw.qsa_kv_is_fp8) {
+    const uint64_t tail_addr = lw.qsa_kv_tail_bf16 ? lw.qsa_kv_tail_bf16 : sm_.s_dummy;
+    const uint32_t tail_cap = std::max(1u, lw.qsa_num_tail_slots);
+    TpcKernelLaunch lkvf;
+    lkvf.kernel_addr = k_mrope_kv_fp8_;
+    lkvf.tensors = {
+        {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
+        {io_.req_tail_ids, TpcDtype::INT32, {B, 1, 1, 1, 1}, {}, 1, 0, true},
+        {sm_.s_cs, TpcDtype::FP32, {128, M, 1, 1, 1}, {}, 2},
+        {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1, 0, true},
+        {sm_.s_k_rope, TpcDtype::BF16, {512, M, 1, 1, 1}, {}, 2},
+        {sm_.s_qkv_idx, TpcDtype::BF16, {9856, M, 1, 1, 1}, {}, 2},
+        {io_.slot_mapping, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1, 0, true},
+        {lw.qsa_idx_qn_w, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 1},
+        {lw.qsa_key_cache, TpcDtype::FP8_143, {512, lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2},
+        {lw.qsa_value_cache, TpcDtype::FP8_143, {512, lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2},
+        {tail_addr, TpcDtype::BF16, {512, 2, 128, tail_cap, 1}, {}, 4},
+        {lw.qsa_kv_blk_sc, TpcDtype::FP32, {8, lw.qsa_num_blks_p1, 1, 1, 1}, {}, 2, 0, true},
+        {sm_.s_idx_q, TpcDtype::BF16, {128, 4, M, 1, 1}, {}, 3},
+        {sm_.s_idx_k, TpcDtype::BF16, {128, M, 1, 1, 1}, {}, 2},
+    };
+    lkvf.srfs = {B, V, M, max_blks, lw.qsa_num_blks_p1, lw.qsa_num_kv_slots,
+                 lw.qsa_num_tail_slots, is_commit_step ? 1u : 0u,
+                 f2u(cfg_.rms_norm_eps), f2u(cfg_.fp8_max)};
+    lkvf.grid_size = {M, 1, 1, 1, 1};
+    lkvf.num_cores = row_cores;
+    lkvf.split_dim = 0;
+    lkvf.tpc_cmd_flags = kTpcFlagsFast;
+    tk_lkv = plan.add_tpc_grid(lkvf, {tk_lr});
+  } else {
+    TpcKernelLaunch lkv;
+    lkv.kernel_addr = k_mrope_kv_;
+    lkv.tensors = {
+        {io_.positions, TpcDtype::INT32, {M, 3, 1, 1, 1}, {}, 2},
+        {cfg_.cos_sin_cache, TpcDtype::FP32, {64, cfg_.max_pos, 1, 1, 1}, {}, 2},
+        {sm_.s_cs, TpcDtype::FP32, {128, M, 1, 1, 1}, {}, 2},
+        {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+        {sm_.s_vis, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+        {sm_.s_mrope_pos, TpcDtype::INT32, {3, M, 1, 1, 1}, {}, 2},
+        {sm_.s_k_rope, TpcDtype::BF16, {512, M, 1, 1, 1}, {}, 2},
+        {sm_.s_qkv_idx, TpcDtype::BF16, {9856, M, 1, 1, 1}, {}, 2},
+        {io_.slot_mapping, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+        {lw.qsa_idx_qn_w, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 1},
+        {lw.qsa_key_cache, TpcDtype::BF16, {512, lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2},
+        {lw.qsa_value_cache, TpcDtype::BF16, {512, lw.qsa_num_kv_slots, 1, 1, 1}, {}, 2},
+        {sm_.s_idx_q, TpcDtype::BF16, {128, 4, M, 1, 1}, {}, 3},
+        {sm_.s_idx_k, TpcDtype::BF16, {128, M, 1, 1, 1}, {}, 2},
+    };
+    lkv.srfs = {1u, M, cfg_.max_pos, 1u, cfg_.mrope_sec_h, cfg_.mrope_sec_w,
+                lw.qsa_num_kv_slots, f2u(cfg_.rms_norm_eps)};
+    lkv.grid_size = {M, 1, 1, 1, 1};
+    lkv.num_cores = row_cores;
+    lkv.split_dim = 0;
+    lkv.tpc_cmd_flags = kTpcFlagsFast;
+    tk_lkv = plan.add_tpc_grid(lkv, {tk_lr});
+  }
 
   // 5. 0-LUT Direct QSA Compress + In-Place comp_cache & raw/pos ring update!
   TpcKernelLaunch lcp;
@@ -1097,8 +1185,6 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_layer(
         {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
         {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
         {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
-        {io_.h_idx_cand_s, TpcDtype::FP32, {512, num_chunks, V, B, 1}, {}, 4},
-        {io_.h_idx_cand_g, TpcDtype::INT32, {512, num_chunks, V, B, 1}, {}, 4},
     };
     ls1.srfs = {B, V, max_blks, lw.qsa_num_blks_p1, num_chunks};
     ls1.grid_size = {num_chunks, B, 1, 1, 1};
@@ -1111,6 +1197,24 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_layer(
     ls1.num_cores = static_cast<uint32_t>(ls1.core_tid_base.size());
     ls1.tpc_cmd_flags = kTpcFlagsFast;
     SyncToken tk_ls1 = plan.add_tpc_grid(ls1, {tk_lcp});
+
+    // Separate SOF-fenced chunk radix pass guarantees all s1 scratch_scores AXI writes have
+    // committed to HBM before any chunk reads scratch_scores (zero Gaudi2 ST->LD RAW hazard!).
+    TpcKernelLaunch ls1r;
+    ls1r.kernel_addr = k_qsa_idx_s1r_;
+    ls1r.tensors = {
+        {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
+        {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+        {io_.h_idx_cand_s, TpcDtype::FP32, {512, num_chunks, V, B, 1}, {}, 4},
+        {io_.h_idx_cand_g, TpcDtype::INT32, {512, num_chunks, V, B, 1}, {}, 4},
+    };
+    ls1r.srfs = {B, V, max_blks, num_chunks};
+    ls1r.grid_size = {num_chunks, B, 1, 1, 1};
+    ls1r.core_tid_base = ls1.core_tid_base;
+    ls1r.core_tid_size = ls1.core_tid_size;
+    ls1r.num_cores = ls1.num_cores;
+    ls1r.tpc_cmd_flags = kTpcFlagsFast;
+    SyncToken tk_ls1r = plan.add_tpc_grid(ls1r, {tk_ls1});
 
     TpcKernelLaunch ls2;
     ls2.kernel_addr = k_qsa_idx_s2_;
@@ -1145,7 +1249,7 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_layer(
       ls2.num_cores = std::min(24u, (B >= V) ? B : V);
     }
     ls2.tpc_cmd_flags = kTpcFlagsFast;
-    tk_pre_sdpa = plan.add_tpc_grid(ls2, {tk_ls1});
+    tk_pre_sdpa = plan.add_tpc_grid(ls2, {tk_ls1r});
   }
 
   // 7. QSA Decode Attention + Sigmoid Gate -> s_attn_out!
@@ -1156,26 +1260,48 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_layer(
     const uint32_t n_groups_cap = is_dense ? max_groups : 513u;
     const uint32_t n_splits = choose_sdpa_v2_splits(B, max_groups, is_dense);
     TpcKernelLaunch lsd;
-    lsd.kernel_addr = k_qsa_sdpa_v2_;
-    lsd.tensors = {
-        {sm_.s_q_rope, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
-        {sm_.s_gate, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
-        {sm_.s_sel_gids, TpcDtype::INT32, {512, M, 1, 1, 1}, {}, 2},
-        {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
-        {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
-        {lw.qsa_key_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
-        {lw.qsa_value_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
-        {sm_.s_part_o, TpcDtype::FP32, {256, n_splits, 16, M, 1}, {}, 4},
-        {sm_.s_part_ml, TpcDtype::FP32, {2, n_splits, 16, M, 1}, {}, 4},
-        {sm_.s_attn_out, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
-        {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
-        {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
-        {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 1},
-        {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
-        {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
-    };
-    lsd.srfs = {B, V, max_blks, n_groups_cap, n_splits,
-                is_dense ? 1u : 0u, 0u, f2u(0.0625f)};
+    if (lw.qsa_kv_is_fp8) {
+      const uint64_t tail_addr = lw.qsa_kv_tail_bf16 ? lw.qsa_kv_tail_bf16 : sm_.s_dummy;
+      const uint32_t tail_cap = std::max(1u, lw.qsa_num_tail_slots);
+      lsd.kernel_addr = k_qsa_sdpa_v2_fp8_;
+      lsd.tensors = {
+          {sm_.s_q_rope, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+          {sm_.s_gate, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+          {sm_.s_sel_gids, TpcDtype::INT32, {512, M, 1, 1, 1}, {}, 2},
+          {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
+          {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+          {lw.qsa_key_cache, TpcDtype::FP8_143, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+          {lw.qsa_value_cache, TpcDtype::FP8_143, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+          {lw.qsa_kv_blk_sc, TpcDtype::FP32, {8, lw.qsa_num_blks_p1, 1, 1, 1}, {}, 2},
+          {tail_addr, TpcDtype::BF16, {512, 2, 128, tail_cap, 1}, {}, 4},
+          {sm_.s_part_o, TpcDtype::FP32, {256, n_splits, 16, M, 1}, {}, 4},
+          {sm_.s_part_ml, TpcDtype::FP32, {2, n_splits, 16, M, 1}, {}, 4},
+          {sm_.s_attn_out, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+      };
+      lsd.srfs = {B, V, max_blks, n_groups_cap, n_splits,
+                  is_dense ? 1u : 0u, 0u, lw.qsa_num_tail_slots, f2u(0.0625f)};
+    } else {
+      lsd.kernel_addr = k_qsa_sdpa_v2_;
+      lsd.tensors = {
+          {sm_.s_q_rope, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+          {sm_.s_gate, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+          {sm_.s_sel_gids, TpcDtype::INT32, {512, M, 1, 1, 1}, {}, 2},
+          {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
+          {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+          {lw.qsa_key_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+          {lw.qsa_value_cache, TpcDtype::BF16, {256, 2, lw.qsa_num_kv_slots, 1, 1}, {}, 3},
+          {sm_.s_part_o, TpcDtype::FP32, {256, n_splits, 16, M, 1}, {}, 4},
+          {sm_.s_part_ml, TpcDtype::FP32, {2, n_splits, 16, M, 1}, {}, 4},
+          {sm_.s_attn_out, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+          {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
+          {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
+          {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 1},
+          {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
+          {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
+      };
+      lsd.srfs = {B, V, max_blks, n_groups_cap, n_splits,
+                  is_dense ? 1u : 0u, 0u, f2u(0.0625f)};
+    }
     lsd.grid_size = {B * 2u * n_splits, 1, 1, 1, 1};
     lsd.num_cores = std::min(24u, B * 2u * n_splits);
     lsd.split_dim = 0;
@@ -1355,9 +1481,9 @@ DirectQwen4DecodeEngine::get_or_build_target_chain(const BucketKey& key) {
   const uint32_t est_gdn_mons = 260u;
   const uint32_t est_gdn_sobs = 32u;
   const uint32_t est_qsa_attn_mons =
-      260u + qsa_mme_chunks * qsa_tiles_per_chunk * 56u;
+      280u + qsa_mme_chunks * qsa_tiles_per_chunk * 56u;
   const uint32_t est_qsa_attn_sobs =
-      32u + qsa_mme_chunks * qsa_tiles_per_chunk * 6u;
+      34u + qsa_mme_chunks * qsa_tiles_per_chunk * 6u;
   const uint32_t est_mlp_moe_mons = 200u;
   const uint32_t est_mlp_moe_sobs = 24u;
 
@@ -1675,9 +1801,9 @@ DirectQwen4DecodeEngine::get_or_build_mtp_chain(const BucketKey& key) {
   const uint32_t qsa_tiles_per_chunk =
       qsa_is_dense ? std::max(1u, (key.max_blks * 128u + 511u) / 512u) : 4u;
   const uint32_t est_qsa_attn_mons =
-      260u + qsa_mme_chunks * qsa_tiles_per_chunk * 56u;
+      280u + qsa_mme_chunks * qsa_tiles_per_chunk * 56u;
   const uint32_t est_qsa_attn_sobs =
-      32u + qsa_mme_chunks * qsa_tiles_per_chunk * 6u;
+      34u + qsa_mme_chunks * qsa_tiles_per_chunk * 6u;
   const uint32_t est_mlp_moe_mons = 280u;
   const uint32_t est_mlp_moe_sobs = 32u;
 
@@ -1694,7 +1820,8 @@ DirectQwen4DecodeEngine::get_or_build_mtp_chain(const BucketKey& key) {
     ahc_waits.clear();
   }
 
-  SyncToken tk_qsa = emit_qsa_layer(*cur_plan, lw, B, V, M_mme, key.max_blks, ahc_waits);
+  const bool is_commit_step = (key.flags & 16u) == 0;
+  SyncToken tk_qsa = emit_qsa_layer(*cur_plan, lw, B, V, M_mme, key.max_blks, ahc_waits, is_commit_step);
 
   std::vector<SyncToken> qsa_waits = {tk_qsa};
   // Safety split between QSA attention and MLP+MoE+FinalHC when monitor budget is tight.
@@ -1877,6 +2004,13 @@ DirectDecodeStats DirectQwen4DecodeEngine::run_target_step(
     lm_plan_ptr = &get_or_build_lm_head_plan(M);
   }
 
+  {
+    int32_t tail_ids[16] = {};
+    for (uint32_t b = 0; b < B; ++b) {
+      tail_ids[b] = (b < args.req_tail_ids.size()) ? args.req_tail_ids[b] : static_cast<int32_t>(b);
+    }
+    rt_.h2d_sync(io_.req_tail_ids, tail_ids, B * sizeof(int32_t));
+  }
   rt_.reset_hbm_scratch();
   auto pro = std::make_unique<DirectPlan>(rt_, "q4_dec_pro");
   std::vector<EdmaCopyItem> cp_in;
@@ -1995,6 +2129,13 @@ DirectDecodeStats DirectQwen4DecodeEngine::run_mtp_step(
   DirectPlan* lm_plan_ptr = with_lm_head ? &get_or_build_lm_head_plan(M) : nullptr;
   CachedChain& chain = get_or_build_mtp_chain(key);
 
+  {
+    int32_t tail_ids[16] = {};
+    for (uint32_t b = 0; b < B; ++b) {
+      tail_ids[b] = (b < args.req_tail_ids.size()) ? args.req_tail_ids[b] : static_cast<int32_t>(b);
+    }
+    rt_.h2d_sync(io_.req_tail_ids, tail_ids, B * sizeof(int32_t));
+  }
   rt_.reset_hbm_scratch();
   auto pro = std::make_unique<DirectPlan>(rt_, "q4_mtp_pro");
   std::vector<EdmaCopyItem> cp_in;
@@ -2140,7 +2281,7 @@ DirectDecodeStats DirectQwen4DecodeEngine::run_mtp_multi_step(
   const uint32_t bucket_blks = decode_blks_bucket(copy_blks);
 
   BucketKey key0{B, V, bucket_blks, static_cast<uint8_t>((args.is_mrope3 ? 1u : 0u) | 4u)};
-  BucketKey key1{B, 1u, bucket_blks, static_cast<uint8_t>(4u)};
+  BucketKey key1{B, 1u, bucket_blks, static_cast<uint8_t>(4u | 16u)};
   stats.cache_hit = (mtp_cache_.find(key0) != mtp_cache_.end());
 
   CachedChain& chain0 = get_or_build_mtp_chain(key0);
@@ -2148,6 +2289,13 @@ DirectDecodeStats DirectQwen4DecodeEngine::run_mtp_multi_step(
   DirectPlan& lm_b = get_or_build_lm_head_plan(B);
   DirectPlan& am_b = get_or_build_argmax_plan(B, /*is_target=*/false);
 
+  {
+    int32_t tail_ids[16] = {};
+    for (uint32_t b = 0; b < B; ++b) {
+      tail_ids[b] = (b < args.req_tail_ids.size()) ? args.req_tail_ids[b] : static_cast<int32_t>(b);
+    }
+    rt_.h2d_sync(io_.req_tail_ids, tail_ids, B * sizeof(int32_t));
+  }
   rt_.reset_hbm_scratch();
   std::vector<std::unique_ptr<DirectPlan>> trans_owned;
   std::vector<DirectPlan*> trans_ptrs;
@@ -2300,13 +2448,14 @@ DirectDecodeStats DirectQwen4DecodeEngine::run_fused_greedy_decode(
     throw std::runtime_error("DirectQwen4DecodeEngine::run_fused_greedy_decode: run_mtp requires MTP weights");
   }
 
-  // 1. Host H2D of tiny metadata (1 call for host_meta + 1 call for prep_packed when run_prep)
-  int32_t host_meta[240] = {};
+  // 1. Host H2D of tiny metadata (1 call for 1024B host_meta incl. req_tail_ids + 1 call for prep_packed when run_prep)
+  int32_t host_meta[256] = {};
   for (uint32_t b = 0; b < B; ++b) {
     host_meta[b] = (b < args.num_draft_tokens.size()) ? args.num_draft_tokens[b] : static_cast<int32_t>(K);
     host_meta[16u + b] = 1;
     host_meta[32u + b] = static_cast<int32_t>(V);
     host_meta[48u + b] = (args.draft_scratch_base > 0u) ? static_cast<int32_t>(args.draft_scratch_base + b) : 0;
+    host_meta[240u + b] = (b < args.req_tail_ids.size()) ? args.req_tail_ids[b] : static_cast<int32_t>(b);
   }
   if (args.use_topkp) {
     for (uint32_t b = 0; b < B; ++b) {
@@ -2324,7 +2473,7 @@ DirectDecodeStats DirectQwen4DecodeEngine::run_fused_greedy_decode(
       host_meta[176u + m] = static_cast<int32_t>(f2u(us));
     }
   }
-  rt_.h2d_sync(io_.host_meta_base, host_meta, args.use_topkp ? (240u * 4u) : (64u * 4u));
+  rt_.h2d_sync(io_.host_meta_base, host_meta, 256u * 4u);
   if (args.run_prep) {
     if (args.packed_cpu_ptr == 0 || args.packed_num_i32 == 0 || args.packed_num_i32 > 8192u) {
       throw std::runtime_error("DirectQwen4DecodeEngine::run_fused_greedy_decode: invalid packed_cpu_ptr");
@@ -2355,7 +2504,7 @@ DirectDecodeStats DirectQwen4DecodeEngine::run_fused_greedy_decode(
   DirectPlan* am_b = nullptr;
   if (args.run_mtp) {
     BucketKey mkey0{B, V, bucket_blks, static_cast<uint8_t>((is_mrope3 ? 1u : 0u) | 4u)};
-    BucketKey mkey1{B, 1u, bucket_blks, static_cast<uint8_t>(4u)};
+    BucketKey mkey1{B, 1u, bucket_blks, static_cast<uint8_t>(4u | 16u)};
     mchain0 = &get_or_build_mtp_chain(mkey0);
     if (!args.skip_extra_drafts && K > 1u) {
       mchain1 = &get_or_build_mtp_chain(mkey1);
@@ -2752,7 +2901,7 @@ DirectAsyncFusedTicket DirectQwen4DecodeEngine::run_fused_greedy_decode_async(
   DirectPlan* am_b = nullptr;
   if (args.run_mtp) {
     BucketKey mkey0{B, V, bucket_blks, static_cast<uint8_t>((is_mrope3 ? 1u : 0u) | 4u)};
-    BucketKey mkey1{B, 1u, bucket_blks, static_cast<uint8_t>(4u)};
+    BucketKey mkey1{B, 1u, bucket_blks, static_cast<uint8_t>(4u | 16u)};
     mchain0 = &get_or_build_mtp_chain(mkey0);
     if (!args.skip_extra_drafts && K > 1u) {
       mchain1 = &get_or_build_mtp_chain(mkey1);
@@ -2774,13 +2923,14 @@ DirectAsyncFusedTicket DirectQwen4DecodeEngine::run_fused_greedy_decode_async(
       async_host_ring_.dev_addr + uint64_t(slot) * kAsyncHostSlotBytes;
 
   auto* host_meta = reinterpret_cast<int32_t*>(slot_host_base + kAsyncHostMetaOff);
-  const uint32_t meta_words = args.use_topkp ? 240u : 64u;
+  constexpr uint32_t meta_words = 256u;
   std::memset(host_meta, 0, meta_words * sizeof(int32_t));
   for (uint32_t b = 0; b < B; ++b) {
     host_meta[b] = (b < args.num_draft_tokens.size()) ? args.num_draft_tokens[b] : static_cast<int32_t>(K);
     host_meta[16u + b] = 1;
     host_meta[32u + b] = static_cast<int32_t>(V);
     host_meta[48u + b] = (args.draft_scratch_base > 0u) ? static_cast<int32_t>(args.draft_scratch_base + b) : 0;
+    host_meta[240u + b] = (b < args.req_tail_ids.size()) ? args.req_tail_ids[b] : static_cast<int32_t>(b);
   }
   if (args.use_topkp) {
     for (uint32_t b = 0; b < B; ++b) {
@@ -3210,8 +3360,6 @@ DirectDecodeBlockProfile DirectQwen4DecodeEngine::profile_blocks(
           {io_.qsa_bt, TpcDtype::INT32, {bucket_blks, B, 1, 1, 1}, {}, 2},
           {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
           {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
-          {io_.h_idx_cand_s, TpcDtype::FP32, {512, num_chunks, V, B, 1}, {}, 4},
-          {io_.h_idx_cand_g, TpcDtype::INT32, {512, num_chunks, V, B, 1}, {}, 4},
       };
       ls1.srfs = {B, V, bucket_blks, qsa_lw->qsa_num_blks_p1, num_chunks};
       ls1.grid_size = {num_chunks, B, 1, 1, 1};
@@ -3223,7 +3371,22 @@ DirectDecodeBlockProfile DirectQwen4DecodeEngine::profile_blocks(
       }
       ls1.num_cores = static_cast<uint32_t>(ls1.core_tid_base.size());
       ls1.tpc_cmd_flags = kTpcFlagsFast;
-      p.set_terminals({p.add_tpc_grid(ls1, {})});
+      SyncToken tk1 = p.add_tpc_grid(ls1, {});
+      TpcKernelLaunch ls1r;
+      ls1r.kernel_addr = k_qsa_idx_s1r_;
+      ls1r.tensors = {
+          {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
+          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+          {io_.h_idx_cand_s, TpcDtype::FP32, {512, num_chunks, V, B, 1}, {}, 4},
+          {io_.h_idx_cand_g, TpcDtype::INT32, {512, num_chunks, V, B, 1}, {}, 4},
+      };
+      ls1r.srfs = {B, V, bucket_blks, num_chunks};
+      ls1r.grid_size = {num_chunks, B, 1, 1, 1};
+      ls1r.core_tid_base = ls1.core_tid_base;
+      ls1r.core_tid_size = ls1.core_tid_size;
+      ls1r.num_cores = ls1.num_cores;
+      ls1r.tpc_cmd_flags = kTpcFlagsFast;
+      p.set_terminals({p.add_tpc_grid(ls1r, {tk1})});
     });
     double t_s2 = time_single([&](DirectPlan& p) {
       TpcKernelLaunch ls2;
@@ -3266,25 +3429,47 @@ DirectDecodeBlockProfile DirectQwen4DecodeEngine::profile_blocks(
         const uint32_t n_groups_cap = is_dense_p ? max_groups : 513u;
         const uint32_t n_splits = choose_sdpa_v2_splits(B, max_groups, is_dense_p);
         TpcKernelLaunch lsd;
-        lsd.kernel_addr = k_qsa_sdpa_v2_;
-        lsd.tensors = {
-            {sm_.s_q_rope, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
-            {sm_.s_gate, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
-            {sm_.s_sel_gids, TpcDtype::INT32, {512, M, 1, 1, 1}, {}, 2},
-            {io_.qsa_bt, TpcDtype::INT32, {bucket_blks, B, 1, 1, 1}, {}, 2},
-            {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
-            {qsa_lw->qsa_key_cache, TpcDtype::BF16, {256, 2, qsa_lw->qsa_num_kv_slots, 1, 1}, {}, 3},
-            {qsa_lw->qsa_value_cache, TpcDtype::BF16, {256, 2, qsa_lw->qsa_num_kv_slots, 1, 1}, {}, 3},
-            {sm_.s_part_o, TpcDtype::FP32, {256, n_splits, 16, M, 1}, {}, 4},
-            {sm_.s_part_ml, TpcDtype::FP32, {2, n_splits, 16, M, 1}, {}, 4},
-            {sm_.s_attn_out, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
-            {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
-            {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
-            {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 1},
-            {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
-            {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
-        };
-        lsd.srfs = {B, V, bucket_blks, n_groups_cap, n_splits, is_dense_p ? 1u : 0u, 0u, f2u(0.0625f)};
+        if (qsa_lw->qsa_kv_is_fp8) {
+          const uint64_t tail_addr = qsa_lw->qsa_kv_tail_bf16 ? qsa_lw->qsa_kv_tail_bf16 : sm_.s_dummy;
+          const uint32_t tail_cap = std::max(1u, qsa_lw->qsa_num_tail_slots);
+          lsd.kernel_addr = k_qsa_sdpa_v2_fp8_;
+          lsd.tensors = {
+              {sm_.s_q_rope, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+              {sm_.s_gate, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+              {sm_.s_sel_gids, TpcDtype::INT32, {512, M, 1, 1, 1}, {}, 2},
+              {io_.qsa_bt, TpcDtype::INT32, {bucket_blks, B, 1, 1, 1}, {}, 2},
+              {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+              {qsa_lw->qsa_key_cache, TpcDtype::FP8_143, {256, 2, qsa_lw->qsa_num_kv_slots, 1, 1}, {}, 3},
+              {qsa_lw->qsa_value_cache, TpcDtype::FP8_143, {256, 2, qsa_lw->qsa_num_kv_slots, 1, 1}, {}, 3},
+              {qsa_lw->qsa_kv_blk_sc, TpcDtype::FP32, {8, qsa_lw->qsa_num_blks_p1, 1, 1, 1}, {}, 2},
+              {tail_addr, TpcDtype::BF16, {512, 2, 128, tail_cap, 1}, {}, 4},
+              {sm_.s_part_o, TpcDtype::FP32, {256, n_splits, 16, M, 1}, {}, 4},
+              {sm_.s_part_ml, TpcDtype::FP32, {2, n_splits, 16, M, 1}, {}, 4},
+              {sm_.s_attn_out, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+          };
+          lsd.srfs = {B, V, bucket_blks, n_groups_cap, n_splits, is_dense_p ? 1u : 0u, 0u,
+                      qsa_lw->qsa_num_tail_slots, f2u(0.0625f)};
+        } else {
+          lsd.kernel_addr = k_qsa_sdpa_v2_;
+          lsd.tensors = {
+              {sm_.s_q_rope, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+              {sm_.s_gate, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+              {sm_.s_sel_gids, TpcDtype::INT32, {512, M, 1, 1, 1}, {}, 2},
+              {io_.qsa_bt, TpcDtype::INT32, {bucket_blks, B, 1, 1, 1}, {}, 2},
+              {io_.qsa_lpos, TpcDtype::INT32, {M, 1, 1, 1, 1}, {}, 1},
+              {qsa_lw->qsa_key_cache, TpcDtype::BF16, {256, 2, qsa_lw->qsa_num_kv_slots, 1, 1}, {}, 3},
+              {qsa_lw->qsa_value_cache, TpcDtype::BF16, {256, 2, qsa_lw->qsa_num_kv_slots, 1, 1}, {}, 3},
+              {sm_.s_part_o, TpcDtype::FP32, {256, n_splits, 16, M, 1}, {}, 4},
+              {sm_.s_part_ml, TpcDtype::FP32, {2, n_splits, 16, M, 1}, {}, 4},
+              {sm_.s_attn_out, TpcDtype::BF16, {256, 16, M, 1, 1}, {}, 3},
+              {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
+              {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
+              {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 1},
+              {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
+              {sm_.s_dummy, TpcDtype::INT32, {1, 1, 1, 1, 1}, {}, 2},
+          };
+          lsd.srfs = {B, V, bucket_blks, n_groups_cap, n_splits, is_dense_p ? 1u : 0u, 0u, f2u(0.0625f)};
+        }
         lsd.grid_size = {B * 2u * n_splits, 1, 1, 1, 1};
         lsd.num_cores = std::min(24u, B * 2u * n_splits);
         lsd.split_dim = 0;

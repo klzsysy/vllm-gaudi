@@ -1214,7 +1214,12 @@ def apply_model_specific_patches(model_runner):
         prime_moe_runners_for_compile(model_runner.model)
     if is_qwen4:
         from vllm_gaudi.models.qwen4_moe import prepare_qwen4_hc_weights
-        prepare_qwen4_hc_weights(model_runner.model)
+        skip_s0 = (
+            model_runner._can_enable_qwen4_direct_native()
+            if hasattr(model_runner, "_can_enable_qwen4_direct_native")
+            else None
+        )
+        prepare_qwen4_hc_weights(model_runner.model, skip_stage0_dups=skip_s0)
 
 
 def compute_prefix_caching_block_indices(num_reqs: int, num_computed_tokens, num_scheduled_tokens,
@@ -1529,7 +1534,7 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets', 'num_real_input_reqs',
         'qsa_block_table', 'qsa_logical_positions', 'qsa_seq_lens', 'qsa_max_vis_grp_cpu', 'qsa_max_phys_blk_cpu',
         'qsa_shadow_block_table', 'qsa_shadow_slot_mapping', 'qsa_shadow_valid_cpu', 'qsa_context_lens_cpu',
-        'qsa_max_active_blks_cpu', 'ple_token_ids_cpu', 'ple_query_lens_cpu', 'ple_load_slots_cpu',
+        'qsa_max_active_blks_cpu', 'qsa_req_tail_ids_cpu', 'ple_token_ids_cpu', 'ple_query_lens_cpu', 'ple_load_slots_cpu',
         'ple_store_slots_cpu', 'ple_has_init_cpu'
     ])
     return attention_metadata
@@ -1683,6 +1688,25 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._gemma4_mm_prefix = (self._get_model_type() == "gemma4"
                                   and getattr(model_config, "is_mm_prefix_lm", False))
         self.is_qwen4 = self._get_model_type() in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text")
+        self._qwen4_unified_fp8_kv = False
+        self._qwen4_direct_native_prepared = False
+        self._qwen4_tail_free_list: list[int] = list(range(31, -1, -1))
+        self._qwen4_req_to_tail_id: dict[str, int] = {}
+        self._qwen4_req_tail_blks: dict[str, list[int]] = {}
+        if (
+            self.is_qwen4
+            and os.environ.get("VLLM_QWEN4_UNIFIED_FP8_KV", "1").strip().lower() not in ("0", "false")
+            and self._can_enable_qwen4_direct_runtime()
+        ):
+            if cache_config.cache_dtype == "auto":
+                self.kv_cache_dtype = torch.float8_e4m3fn
+                self.kv_cache_dtype_str = HPU_TORCH_DTYPE_TO_STR_DTYPE[self.kv_cache_dtype]
+            if self.kv_cache_dtype == torch.float8_e4m3fn:
+                self._qwen4_unified_fp8_kv = True
+                logger.info(
+                    "Qwen4 Unified Per-Block Per-Head Safe FP8 Main KV enabled "
+                    "(VLLM_QWEN4_UNIFIED_FP8_KV=1; kv_cache_dtype=fp8_e4m3, shadow pool eliminated)."
+                )
         self.block_size = cache_config.block_size
         # Preferred Gaudi paged-attention kernel granularity.
         # Final kernel block size is selected per KV group during
@@ -3210,6 +3234,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 elif req_id in popped_known_reqs:
                     logger.warning("GDN_COMPACT free finished req=%s has NO slot! "
                                    "Possible leak.", req_id)
+        if self.is_qwen4 and dropped_req_ids:
+            for req_id in sorted(dropped_req_ids):
+                self._release_qwen4_tail_id(
+                    req_id, seal_for_apc=bool(self.use_prefix_caching)
+                )
 
         req_ids_to_add: list[str] = []
         # Add new requests to the cached states.
@@ -4696,6 +4725,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         qsa_shadow_slot_mapping_t = None
         qsa_shadow_valid_cpu = None
         qsa_context_lens_cpu = None
+        qsa_req_tail_ids_cpu = None
         ple_token_ids_cpu = None
         ple_query_lens_cpu = None
         ple_load_slots_cpu = None
@@ -4739,6 +4769,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 qsa_shadow_slot_mapping_t = async_h2d_copy(sh_slots_cpu, dtype=torch.int64)
                 qsa_shadow_valid_cpu = torch.tensor([1 if sh_valid else 0], dtype=torch.int32, device='cpu')
             qsa_context_lens_cpu = torch.tensor(context_lens, dtype=torch.int32, device='cpu')
+            tail_ids_pf = [-1] * target_bs
+            for r_i, rid in enumerate(req_ids[:target_bs]):
+                # Prefill kernels seal every completed 128-token block (off_hi == 128 -> col 4 = 0) on HPU;
+                # any trailing <128-token partial block is never cached in APC and must not be sealed with stale rows.
+                tail_ids_pf[r_i] = self._get_or_alloc_qwen4_tail_id(
+                    rid, [], replace_blks=True
+                )
+            qsa_req_tail_ids_cpu = torch.tensor(tail_ids_pf, dtype=torch.int32, device='cpu')
             ple_token_ids_cpu = torch.tensor(token_ids, dtype=torch.int32, device='cpu')
             ple_query_lens_cpu = torch.tensor(query_lens, dtype=torch.int32, device='cpu')
             if self.num_mamba_like_layers > 0:
@@ -4802,6 +4840,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_shadow_slot_mapping=qsa_shadow_slot_mapping_t,
             qsa_shadow_valid_cpu=qsa_shadow_valid_cpu,
             qsa_context_lens_cpu=qsa_context_lens_cpu,
+            qsa_req_tail_ids_cpu=qsa_req_tail_ids_cpu,
             ple_token_ids_cpu=ple_token_ids_cpu,
             ple_query_lens_cpu=ple_query_lens_cpu,
             ple_load_slots_cpu=ple_load_slots_cpu,
@@ -5367,6 +5406,22 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 max_lpos_p = int(padded_index[:num_decodes, -1].max().item()) if num_decodes > 0 else 0
                 need_extra_blk = ((max_lpos_p + K + 1) // decode_block_size + 1) > active_blks
                 mtp_eff_blks = max(1, min(active_blks + (1 if need_extra_blk else 0), fixed_qsa_blks))
+                tail_ids_fgd = [-1] * B
+                for r_i, rid in enumerate(req_ids_dec[:num_decodes]):
+                    ni_r = n_list[r_i]
+                    cand_b = self._qwen4_boundary_seal_cand_blks(
+                        block_table_cpu_tensor[r_i],
+                        ni_r,
+                        int(padded_index[r_i, 0]),
+                        int(padded_index[r_i, -1]),
+                        K,
+                        decode_block_size,
+                        defrag_active=defrag_active,
+                    )
+                    tail_ids_fgd[r_i] = self._get_or_alloc_qwen4_tail_id(
+                        rid, cand_b, replace_blks=True
+                    )
+                qsa_req_tail_ids_fgd = torch.tensor(tail_ids_fgd, dtype=torch.int32, device='cpu')
 
                 attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
                     block_list=None,
@@ -5383,6 +5438,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     chunked_block_groups=None,
                     qsa_block_table=qsa_block_table_t,
                     qsa_max_active_blks_cpu=torch.tensor([active_blks], dtype=torch.int32, device='cpu'),
+                    qsa_req_tail_ids_cpu=qsa_req_tail_ids_fgd,
                 )
                 if _direct_use_topkp:
                     _rng = getattr(self, "_qwen4_direct_rng", None)
@@ -5413,6 +5469,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     "qsa_bt": qsa_block_table_t,
                     "qsa_bt_copied": qsa_bt_copied,
                     "num_draft_tokens": num_draft_tokens_np.tolist(),
+                    "req_tail_ids": tail_ids_fgd,
                     "use_topkp": _direct_use_topkp,
                     "temp": _direct_temps,
                     "top_k": _direct_topks,
@@ -5567,6 +5624,22 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_max_active_blks_cpu = torch.tensor(
                 [max(n_list, default=1)], dtype=torch.int32, device='cpu'
             )
+            tail_ids_dec = [-1] * B
+            for r_i, rid in enumerate(req_ids_dec[:num_decodes]):
+                ni_r = n_list[r_i]
+                cand_b = self._qwen4_boundary_seal_cand_blks(
+                    block_table_cpu_tensor[r_i],
+                    ni_r,
+                    int(padded_index[r_i, 0]),
+                    int(padded_index[r_i, -1]),
+                    K,
+                    decode_block_size,
+                    defrag_active=defrag_active,
+                )
+                tail_ids_dec[r_i] = self._get_or_alloc_qwen4_tail_id(
+                    rid, cand_b, replace_blks=True
+                )
+            qsa_req_tail_ids_dec = torch.tensor(tail_ids_dec, dtype=torch.int32, device='cpu')
             attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
                 block_list=None,
                 block_usage=None,
@@ -5594,6 +5667,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 qsa_seq_lens=None,
                 qsa_max_vis_grp_cpu=None,
                 qsa_max_active_blks_cpu=qsa_max_active_blks_cpu,
+                qsa_req_tail_ids_cpu=qsa_req_tail_ids_dec,
                 ple_token_ids_cpu=token_ids_2d_cpu.to(torch.int32),
                 ple_query_lens_cpu=torch.tensor(num_tokens_per_req, dtype=torch.int32, device='cpu'),
                 ple_load_slots_cpu=load_state_indices_cpu,
@@ -5909,6 +5983,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         qsa_shadow_slot_mapping_t = None
         qsa_shadow_valid_cpu = None
         qsa_max_active_blks_cpu = None
+        qsa_req_tail_ids_cpu = None
         ple_token_ids_cpu = None
         ple_query_lens_cpu = None
         ple_load_slots_cpu = None
@@ -5946,6 +6021,27 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_max_active_blks_cpu = torch.tensor([max_active_blks], dtype=torch.int32, device='cpu')
             qsa_bt_cpu[:num_decodes].clamp_(min=0)
             qsa_block_table_t = async_h2d_copy(qsa_bt_cpu, dtype=torch.int32)
+            tail_ids_std = [-1] * padded_batch_size
+            std_spec_k = int(getattr(self, "num_spec_tokens", 0) or 0) if self.use_async_spec_decode else 0
+            for r_i, rid in enumerate(self.input_batch.req_ids[:num_decodes]):
+                n_alloc = int(nb_per_row[r_i]) if r_i < len(nb_per_row) else 0
+                n_need = int(num_blocks[r_i]) if r_i < len(num_blocks) else 1
+                ni_r = max(1, min(max(n_alloc, n_need), max_cols))
+                nt_r = max(1, int(num_tokens_per_req[r_i])) if num_tokens > 1 else 1
+                back_k = int(delta[r_i].item()) if async_spec_shift else std_spec_k
+                cand_b = self._qwen4_boundary_seal_cand_blks(
+                    qsa_bt_cpu[r_i],
+                    ni_r,
+                    int(padded_index[r_i, 0]),
+                    int(padded_index[r_i, min(nt_r, int(padded_index.shape[1])) - 1]),
+                    back_k,
+                    decode_block_size,
+                    defrag_active=False,
+                )
+                tail_ids_std[r_i] = self._get_or_alloc_qwen4_tail_id(
+                    rid, cand_b, replace_blks=True
+                )
+            qsa_req_tail_ids_cpu = torch.tensor(tail_ids_std, dtype=torch.int32, device='cpu')
 
             qsa_pos_cpu = padded_index.to(torch.int32).clone()
             if num_decodes < padded_batch_size:
@@ -6006,6 +6102,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_shadow_slot_mapping=qsa_shadow_slot_mapping_t,
             qsa_shadow_valid_cpu=qsa_shadow_valid_cpu,
             qsa_max_active_blks_cpu=qsa_max_active_blks_cpu,
+            qsa_req_tail_ids_cpu=qsa_req_tail_ids_cpu,
             ple_token_ids_cpu=ple_token_ids_cpu,
             ple_query_lens_cpu=ple_query_lens_cpu,
             ple_load_slots_cpu=ple_load_slots_cpu,
@@ -7366,6 +7463,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 fargs.qsa_bt = int(_hpu_ptr(qsa_bt_t))
                 fargs.draft_scratch_base = scratch_base
                 fargs.num_draft_tokens = b_d["num_draft_tokens"]
+                if "req_tail_ids" in b_d:
+                    fargs.req_tail_ids = b_d["req_tail_ids"]
                 if b_d.get("use_topkp", False):
                     fargs.use_topkp = True
                     fargs.temp = b_d["temp"]
@@ -10344,6 +10443,204 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         htorch.hpu.synchronize()
 
+    def _qwen4_boundary_seal_cand_blks(
+        self,
+        bt_row: Any,
+        n_blks_row: int,
+        lpos0_opt: int,
+        lpos_hi_opt: int,
+        max_backshift: int,
+        block_size: int,
+        *,
+        defrag_active: bool = False,
+    ) -> list[int]:
+        """Return the single full block (if any) whose last slot `block_size - 1` may be reached on this Decode step."""
+        if lpos_hi_opt < block_size - 1 or n_blks_row <= 0:
+            return []
+        lo_pos = max(0, int(lpos0_opt) - max(0, int(max_backshift)))
+        c_lo = lo_pos // block_size
+        c_hi_next = (int(lpos_hi_opt) + 1) // block_size
+        if c_lo >= c_hi_next or c_lo >= n_blks_row:
+            return []
+        pb = int(bt_row[c_lo])
+        if defrag_active and hasattr(self, "_resolve_block"):
+            pb = int(self._resolve_block(pb))
+        return [pb] if pb > 0 else []
+
+    def _get_or_alloc_qwen4_tail_id(
+        self,
+        req_id: str,
+        latest_blks: Optional[list[int]] = None,
+        *,
+        replace_blks: bool = False,
+    ) -> int:
+        tid = self._qwen4_req_to_tail_id.get(req_id)
+        if tid is None:
+            if self._qwen4_tail_free_list:
+                tid = self._qwen4_tail_free_list.pop()
+            else:
+                logger.warning_once(
+                    "Qwen4 Path-1 active-tail ring slots exhausted (>32 active requests); "
+                    "falling back to direct Safe FP8 Main KV (tid=-2, zero collision with active slots)."
+                )
+                tid = -2
+            self._qwen4_req_to_tail_id[req_id] = tid
+        pad_blk = getattr(self, "_PAD_BLOCK_ID", -1)
+        if replace_blks:
+            clean: list[int] = []
+            if latest_blks:
+                for b_id in latest_blks:
+                    bi = int(b_id)
+                    if bi > 0 and bi != pad_blk and bi not in clean:
+                        clean.append(bi)
+            self._qwen4_req_tail_blks[req_id] = clean[-4:]
+        elif latest_blks:
+            cur = self._qwen4_req_tail_blks.get(req_id)
+            if cur is None:
+                cur = []
+                self._qwen4_req_tail_blks[req_id] = cur
+            for b_id in latest_blks:
+                bi = int(b_id)
+                if bi > 0 and bi != pad_blk and bi not in cur:
+                    cur.append(bi)
+            if len(cur) > 4:
+                del cur[:-4]
+        return tid
+
+    def _release_qwen4_tail_id(self, req_id: str, seal_for_apc: bool = False) -> None:
+        tid = self._qwen4_req_to_tail_id.pop(req_id, None)
+        blks = self._qwen4_req_tail_blks.pop(req_id, None)
+        if tid is None:
+            return
+        if tid >= 0 and seal_for_apc and blks and self._qwen4_unified_fp8_kv:
+            adapter = getattr(self, "_qwen4_direct_adapter", None)
+            if adapter is not None:
+                adapter.decode_engine.wait_all_async()
+                if hasattr(adapter, "seal_open_tail_blocks"):
+                    adapter.seal_open_tail_blocks(blks)
+                else:
+                    from vllm_gaudi.models.qwen4_moe import seal_qsa_open_tail_blocks
+                    seal_qsa_open_tail_blocks(self.model, blks)
+                    if hasattr(self, "drafter") and hasattr(self.drafter, "model"):
+                        seal_qsa_open_tail_blocks(self.drafter.model, blks)
+            else:
+                from vllm_gaudi.models.qwen4_moe import seal_qsa_open_tail_blocks
+                seal_qsa_open_tail_blocks(self.model, blks)
+                if hasattr(self, "drafter") and hasattr(self.drafter, "model"):
+                    seal_qsa_open_tail_blocks(self.drafter.model, blks)
+        # FIFO recycle (insert at index 0, pop from end) delays reuse by 32 request lifetimes!
+        # Never insert negative exhaustion sentinels (tid < 0) into the 0..31 free list.
+        if tid >= 0 and tid not in self._qwen4_tail_free_list:
+            self._qwen4_tail_free_list.insert(0, tid)
+
+    def _get_qwen4_direct_max_prefill_tokens(self) -> int:
+        batched = int(getattr(self.scheduler_config, "max_num_batched_tokens", 8192) or 8192)
+        env_cap = os.environ.get("VLLM_HPU_PREFILL_CHUNK_CAP", "").strip()
+        if env_cap:
+            cap = int(env_cap)
+            if batched <= 32768:
+                cap = max(cap, batched)
+            return max(128, min(32768, cap))
+        return max(8192, min(32768, batched))
+
+    def _can_enable_qwen4_direct_runtime(self) -> bool:
+        """Single source-of-truth eligibility check for Qwen4 Direct 3-Engine Decode + Prefill runtime."""
+        if not self.is_qwen4:
+            return False
+        if (
+            os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() in ("0", "false")
+            or os.environ.get("VLLM_QWEN4_DIRECT_PREFILL", "1").strip().lower() in ("0", "false")
+            or os.environ.get("VLLM_QWEN4_PLE_MODE", "auto").strip().lower() in ("cpu", "disk")
+            or self.parallel_config.tensor_parallel_size != 1
+            or self.parallel_config.pipeline_parallel_size != 1
+            or self.lora_config is not None
+        ):
+            return False
+        max_model_len = int(
+            getattr(self, "max_model_len", 0)
+            or getattr(self.model_config, "max_model_len", 0)
+            or 0
+        )
+        max_pf_toks = self._get_qwen4_direct_max_prefill_tokens()
+        max_batched = int(getattr(self.scheduler_config, "max_num_batched_tokens", 8192) or 8192)
+        max_seqs = int(getattr(self.scheduler_config, "max_num_seqs", 1) or 1)
+        num_spec = (
+            int(getattr(self.speculative_config, "num_speculative_tokens", 0) or 0)
+            if self.speculative_config is not None
+            else 0
+        )
+        vis_cfg = getattr(self.model_config.hf_config, "vision_config", None)
+        has_deepstack = bool(getattr(vis_cfg, "deepstack_visual_indexes", None))
+        if (
+            has_deepstack
+            or max_model_len > 1048576
+            or max_batched > max_pf_toks
+            or max_seqs > 16
+            or num_spec > 3
+        ):
+            return False
+        try:
+            from vllm_gaudi.ops import hpu_direct as _hpu_direct
+            return bool(_hpu_direct.is_available())
+        except Exception:
+            return False
+
+    def _can_enable_qwen4_direct_native(self) -> bool:
+        """Single source-of-truth eligibility check for Qwen4 Direct-Native BF16 weight deduplication."""
+        if os.environ.get("VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS", "1").strip().lower() in ("0", "false"):
+            return False
+        return self._can_enable_qwen4_direct_runtime()
+
+    def prepare_qwen4_direct_native_weights(self) -> bool:
+        """Pre-quantize target LM dense BF16 weights into Direct FP8 & release redundant copies before KV sizing."""
+        if self._qwen4_direct_native_prepared or not self.is_qwen4:
+            return self._qwen4_direct_native_prepared
+        if not self._can_enable_qwen4_direct_native():
+            return False
+        try:
+            from vllm_gaudi.ops.hpu_direct.qwen4_direct_adapter import prequantize_direct_native_weights
+            from vllm_gaudi.models.qwen4_moe import (
+                HpuQwen4MoeForCausalLM,
+                HpuQwen4MoeForConditionalGeneration,
+                HpuQwen4MoeModel,
+                prepare_qwen4_hc_weights,
+            )
+        except Exception:
+            return False
+
+        root = self.model.model if isinstance(self.model, HpuModelAdapter) else self.model
+        causal_lm = root.language_model if isinstance(root, HpuQwen4MoeForConditionalGeneration) else (
+            root if isinstance(root, HpuQwen4MoeForCausalLM) else None
+        )
+        if causal_lm is None or not isinstance(getattr(causal_lm, "model", None), HpuQwen4MoeModel):
+            prepare_qwen4_hc_weights(self.model, skip_stage0_dups=False)
+            return False
+        target_lm = causal_lm.model
+        for ple_mod in getattr(target_lm, "_ple_refs", {}).values():
+            emb = getattr(ple_mod, "ple_embedding", None)
+            if emb is not None:
+                thp_buf = getattr(emb, "_thp_ple_buf", None)
+                if not (
+                    (thp_buf is not None and getattr(thp_buf, "dev_va", 0))
+                    or getattr(emb, "hbm_weight", None) is not None
+                ):
+                    prepare_qwen4_hc_weights(self.model, skip_stage0_dups=False)
+                    return False
+                break
+
+        bundle = prequantize_direct_native_weights(target_lm, release_bf16=True)
+        self._qwen4_direct_native_prepared = True
+        net_mb = (bundle["freed_bytes"] - bundle["alloc_bytes"]) / (1024.0 * 1024.0)
+        logger.info(
+            "Qwen4 Direct-Native weight dedup ready in %.1f ms: "
+            "alloc=%.1f MiB FP8, freed=%.1f MiB BF16, net_reclaimed=%.1f MiB (Vision/Embed/LMHead/MTP intact).",
+            bundle["elapsed_ms"],
+            bundle["alloc_bytes"] / (1024.0 * 1024.0),
+            bundle["freed_bytes"] / (1024.0 * 1024.0),
+            net_mb,
+        )
+        return True
+
     def _init_qwen4_direct_adapter(self) -> None:
         """Initialize the Gaudi2 Direct 3-Engine adapter for Qwen4-35B-A3B if enabled."""
         if os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() in ("0", "false"):
@@ -10407,10 +10704,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         enable_prefill = os.environ.get(
             "VLLM_QWEN4_DIRECT_PREFILL", "1"
         ).strip().lower() not in ("0", "false")
-        max_pf_toks = max(
-            128,
-            min(8192, int(os.environ.get("VLLM_HPU_PREFILL_CHUNK_CAP", "8192") or 8192)),
-        )
+        max_pf_toks = self._get_qwen4_direct_max_prefill_tokens()
         try:
             adapter = Qwen4DirectAdapter(
                 target_lm,
@@ -10422,6 +10716,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 max_prefill_tokens=max_pf_toks,
             )
         except Exception as exc:
+            if self._qwen4_direct_native_prepared:
+                raise RuntimeError(
+                    "Qwen4DirectAdapter initialization failed after Direct-Native BF16 weights were released; "
+                    "cannot fall back to Stage 0 PyTorch path."
+                ) from exc
             logger.warning(
                 "Qwen4DirectAdapter initialization failed (%s); falling back to Stage 0 PyTorch/TPC-C path.",
                 exc,
@@ -10447,10 +10746,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 drafter_mtp.model._direct_adapter = adapter
         logger.info(
             "Qwen4 Direct 3-Engine ready in %.1f ms (decode=on, prefill=%s[max_T=%d], "
-            "mtp=%s, ple=%s, pinned_sram=%.2f MiB, gids=%d/%d/%d, scratch=%d)",
+            "kv=%s, direct_native=%s, mtp=%s, ple=%s, pinned_sram=%.2f MiB, gids=%d/%d/%d, scratch=%d)",
             adapter.init_ms,
             "on" if adapter.prefill_engine is not None else "off",
             adapter.max_prefill_tokens,
+            "unified_fp8" if adapter.unified_fp8_kv else "bf16_shadow",
+            "on" if adapter.direct_native_weights else "off",
             "on" if adapter.cfg.mtp.enabled else "off",
             ple_mode_str,
             adapter.decode_engine.pinned_sram_bytes() / (1024 * 1024),

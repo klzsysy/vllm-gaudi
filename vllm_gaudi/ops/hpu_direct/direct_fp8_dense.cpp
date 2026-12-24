@@ -195,7 +195,8 @@ DirectDenseRunStats DirectFp8Dense::run_linear_fp8(
     auto wp = std::make_unique<DirectPlan>(rt_, "fp8_dense_1w_pp");
     DirectPlan& plan = *wp;
 
-    auto emit_q = [&](uint32_t mi, uint32_t flags) -> SyncToken {
+    auto emit_q = [&](uint32_t mi, uint32_t flags,
+                      const std::vector<SyncToken>& waits = {}) -> SyncToken {
       const uint32_t xs = mi & (nx_slots - 1u);
       const uint32_t row_base = mi * M_slot;
       const uint32_t m_act = std::min(M_slot, M - row_base);
@@ -212,7 +213,7 @@ DirectDenseRunStats DirectFp8Dense::run_linear_fp8(
       lq.num_cores = 24;
       lq.split_dim = 0;
       lq.tpc_cmd_flags = flags;
-      return plan.add_tpc_grid(lq, {});
+      return plan.add_tpc_grid(lq, waits);
     };
 
     auto emit_mme = [&](uint32_t mi, uint32_t ni, uint32_t ys,
@@ -262,21 +263,29 @@ DirectDenseRunStats DirectFp8Dense::run_linear_fp8(
     SyncToken tk_q = emit_q(0, 0x0Fu);
     SyncToken tk_mme = emit_mme(0, 0, 0, {tk_q});
     SyncToken tk_prev_epi[2] = {{}, {}};
+    SyncToken tk_x_last_epi[2] = {{}, {}};
     SyncToken tk_tail{};
     for (uint32_t k = 0; k < total_tiles; ++k) {
       const uint32_t mi = k / n_n_tiles;
       const uint32_t ni = k % n_n_tiles;
+      const uint32_t xs = mi & (nx_slots - 1u);
       const uint32_t ys = k & (ny_slots - 1u);
       if (k + 1u < total_tiles) {
         const uint32_t nmi = (k + 1u) / n_n_tiles;
         const uint32_t nni = (k + 1u) % n_n_tiles;
+        const uint32_t nxs = nmi & (nx_slots - 1u);
         const uint32_t nys = (k + 1u) & (ny_slots - 1u);
         const bool new_m = (nni == 0u);
         if (new_m) {
-          tk_q = emit_q(nmi, 0x0Eu);
+          // Wait on all 24 TPC cores finishing the last epilogue reading s_x_sc[nxs]
+          // (TPC->TPC FENCE2, disjoint from MME->TPC FENCE3) before overwriting s_x[nxs]!
+          std::vector<SyncToken> qw;
+          if (tk_x_last_epi[nxs].valid()) qw.push_back(tk_x_last_epi[nxs]);
+          tk_q = emit_q(nmi, 0x0Eu, qw);
         }
         tk_tail = emit_epi(mi, ni, ys, tk_mme);
         tk_prev_epi[ys] = tk_tail;
+        tk_x_last_epi[xs] = tk_tail;
         std::vector<SyncToken> mw;
         if (new_m) {
           mw.push_back(tk_q);
@@ -1048,7 +1057,8 @@ DirectDenseRunStats DirectFp8Dense::run_hc_combine_and_mix(
   DirectPlan& plan = *wp;
   const uint32_t n_tiles = (T + T_slot - 1u) / T_slot;
 
-  auto emit_l1 = [&](uint32_t p, uint32_t ti, uint32_t flags) -> SyncToken {
+  auto emit_l1 = [&](uint32_t p, uint32_t ti, uint32_t flags,
+                     const std::vector<SyncToken>& waits = {}) -> SyncToken {
     const uint32_t tok_base = ti * T_slot;
     const uint32_t t_act = std::min(T_slot, T - tok_base);
     const uint32_t t_mme = pad_hc_bucket(t_act);
@@ -1069,7 +1079,7 @@ DirectDenseRunStats DirectFp8Dense::run_hc_combine_and_mix(
     l1.num_cores = 24;
     l1.split_dim = 0;
     l1.tpc_cmd_flags = flags;
-    return plan.add_tpc_grid(l1, {});
+    return plan.add_tpc_grid(l1, waits);
   };
 
   auto emit_di = [&](uint32_t p, uint32_t ti, SyncToken tk_l1) -> SyncToken {
@@ -1163,19 +1173,29 @@ DirectDenseRunStats DirectFp8Dense::run_hc_combine_and_mix(
   } else {
     // True-Alternating Dual-Slot Ping-Pong (strict 1-in-flight MME<->TPC credit!):
     //   l1(0) -> di(0) -> [l3(0) -> up(0) || l1(1)] -> [l5(0) || di(1)] -> [l3(1) -> up(1) || l1(2)] -> ...
+    // IMPORTANT: Because s_xn_fp8 (1B/elem) aliases s_up_raw (2B/elem), fast 29-row TPC cores
+    // (cores 8..23 on T_slot=704) can finish l5(q, ti-1) & l3(p, ti) ahead of 30-row cores (0..7)
+    // and overwrite s_xn_fp8[2*r] == s_up_raw[r] while cores 6..7 are still reading s_up_raw[r]
+    // in l5(q, ti-1)! Waiting on tk_l5_slot[q] (TPC->TPC FENCE2, disjoint from MME->TPC FENCE3)
+    // guarantees all 24 TPC cores finish reading slots[q] before l1(q, ti+1) reuses slots[q].
     SyncToken tk_l1 = emit_l1(0, 0, 0x0Fu);
     SyncToken tk_di = emit_di(0, 0, tk_l1);
+    SyncToken tk_l5_slot[2] = {{}, {}};
     for (uint32_t ti = 0; ti < n_tiles; ++ti) {
       const uint32_t p = ti & 1u;
       const uint32_t q = p ^ 1u;
       SyncToken tk_l3 = emit_l3(p, ti, tk_di);
       SyncToken tk_up = emit_up(p, ti, tk_l3);
       if (ti + 1u < n_tiles) {
-        tk_l1 = emit_l1(q, ti + 1u, 0x0Eu);   // || MME up(p)!
-        tk_tail = emit_l5(p, ti, tk_up);      // consumes up(p) FENCE3!
-        tk_di = emit_di(q, ti + 1u, tk_l1);   // || TPC l5(p)!
+        std::vector<SyncToken> l1_w;
+        if (tk_l5_slot[q].valid()) l1_w.push_back(tk_l5_slot[q]);
+        tk_l1 = emit_l1(q, ti + 1u, 0x0Eu, l1_w);  // || MME up(p)!
+        tk_tail = emit_l5(p, ti, tk_up);           // consumes up(p) FENCE3!
+        tk_l5_slot[p] = tk_tail;
+        tk_di = emit_di(q, ti + 1u, tk_l1);        // || TPC l5(p)!
       } else {
         tk_tail = emit_l5(p, ti, tk_up);
+        tk_l5_slot[p] = tk_tail;
       }
     }
   }

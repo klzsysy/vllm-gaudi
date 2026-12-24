@@ -329,7 +329,18 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
            py::arg("d_scale_k_addr"), py::arg("d_scale_v_addr"),
            py::arg("out_addr"), py::arg("total_tiles"),
            py::arg("q_tile"), py::arg("m_sel"),
-           py::arg("sh_grps"), py::arg("attn_scale") = 0.0625f);
+           py::arg("sh_grps"), py::arg("attn_scale") = 0.0625f,
+           py::arg("kv_blk_sc_addr") = 0, py::arg("num_blks_p1") = 0)
+      .def("write_kv_fp8_blk", &DirectSramQsaPrefill::write_kv_fp8_blk,
+           py::arg("k_bf16_addr"), py::arg("v_bf16_addr"), py::arg("bt_row_addr"),
+           py::arg("k_cache_fp8_addr"), py::arg("v_cache_fp8_addr"),
+           py::arg("kv_tail_bf16_addr"), py::arg("kv_blk_sc_addr"),
+           py::arg("T_tot"), py::arg("tok_offset"), py::arg("tok_len"),
+           py::arg("lpos_start"), py::arg("max_blks"), py::arg("num_blks_p1"),
+           py::arg("num_kv_slots"), py::arg("req_tail_id"),
+           py::arg("num_tail_slots"), py::arg("fp8_max") = 224.0f)
+      .def("seal_open_tail_blocks", &DirectSramQsaPrefill::seal_open_tail_blocks,
+           py::arg("layer_specs"), py::arg("phys_blks"), py::arg("fp8_max") = 224.0f);
 
   py::class_<DirectDenseRunStats>(m, "DirectDenseRunStats")
       .def_readonly("build_us", &DirectDenseRunStats::build_us)
@@ -437,6 +448,11 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
       .def_readwrite("qsa_fp8_k_sc", &DirectLayerWeights::qsa_fp8_k_sc)
       .def_readwrite("qsa_fp8_v_sc", &DirectLayerWeights::qsa_fp8_v_sc)
       .def_readwrite("qsa_fp8_sh_blks", &DirectLayerWeights::qsa_fp8_sh_blks)
+      .def_readwrite("qsa_kv_is_fp8", &DirectLayerWeights::qsa_kv_is_fp8)
+      .def_readwrite("qsa_kv_blk_sc", &DirectLayerWeights::qsa_kv_blk_sc)
+      .def_readwrite("qsa_kv_def_sc", &DirectLayerWeights::qsa_kv_def_sc)
+      .def_readwrite("qsa_kv_tail_bf16", &DirectLayerWeights::qsa_kv_tail_bf16)
+      .def_readwrite("qsa_num_tail_slots", &DirectLayerWeights::qsa_num_tail_slots)
       .def_readwrite("moe_w_rt_se_fp8", &DirectLayerWeights::moe_w_rt_se_fp8)
       .def_readwrite("moe_w_rt_se_sc", &DirectLayerWeights::moe_w_rt_se_sc)
       .def_readwrite("moe_w_se_dn_fp8", &DirectLayerWeights::moe_w_se_dn_fp8)
@@ -531,7 +547,8 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
       .def_readwrite("ple_actual_lens", &DirectDecodeStepArgs::ple_actual_lens)
       .def_readwrite("sample_hidden_out", &DirectDecodeStepArgs::sample_hidden_out)
       .def_readwrite("multi_hidden_out", &DirectDecodeStepArgs::multi_hidden_out)
-      .def_readwrite("logits_out", &DirectDecodeStepArgs::logits_out);
+      .def_readwrite("logits_out", &DirectDecodeStepArgs::logits_out)
+      .def_readwrite("req_tail_ids", &DirectDecodeStepArgs::req_tail_ids);
 
   py::class_<DirectMtpMultiStepArgs>(m, "DirectMtpMultiStepArgs")
       .def(py::init<>())
@@ -555,7 +572,8 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
       .def_readwrite("qsa_load_slots", &DirectMtpMultiStepArgs::qsa_load_slots)
       .def_readwrite("qsa_store_slots", &DirectMtpMultiStepArgs::qsa_store_slots)
       .def_readwrite("draft_scratch_slots", &DirectMtpMultiStepArgs::draft_scratch_slots)
-      .def_readwrite("draft_ids_out", &DirectMtpMultiStepArgs::draft_ids_out);
+      .def_readwrite("draft_ids_out", &DirectMtpMultiStepArgs::draft_ids_out)
+      .def_readwrite("req_tail_ids", &DirectMtpMultiStepArgs::req_tail_ids);
 
   py::class_<DirectFusedGreedyDecodeArgs>(m, "DirectFusedGreedyDecodeArgs")
       .def(py::init<>())
@@ -602,6 +620,7 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
       .def_readwrite("draft_scratch_slots", &DirectFusedGreedyDecodeArgs::draft_scratch_slots)
       .def_readwrite("draft_scratch_base", &DirectFusedGreedyDecodeArgs::draft_scratch_base)
       .def_readwrite("num_draft_tokens", &DirectFusedGreedyDecodeArgs::num_draft_tokens)
+      .def_readwrite("req_tail_ids", &DirectFusedGreedyDecodeArgs::req_tail_ids)
       .def_readwrite("use_topkp", &DirectFusedGreedyDecodeArgs::use_topkp)
       .def_readwrite("temp", &DirectFusedGreedyDecodeArgs::temp)
       .def_readwrite("top_k", &DirectFusedGreedyDecodeArgs::top_k)
@@ -690,7 +709,8 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
       .def_readwrite("qsa_store_slot", &DirectPrefillSeq::qsa_store_slot)
       .def_readwrite("ple_load_slot", &DirectPrefillSeq::ple_load_slot)
       .def_readwrite("ple_store_slot", &DirectPrefillSeq::ple_store_slot)
-      .def_readwrite("ple_has_init", &DirectPrefillSeq::ple_has_init);
+      .def_readwrite("ple_has_init", &DirectPrefillSeq::ple_has_init)
+      .def_readwrite("req_tail_id", &DirectPrefillSeq::req_tail_id);
 
   py::class_<DirectPrefillStepArgs>(m, "DirectPrefillStepArgs")
       .def(py::init<>())

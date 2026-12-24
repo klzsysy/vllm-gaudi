@@ -31,7 +31,11 @@ struct SdpaSlot {
   uint64_t s_m_run;     // 16 KiB   [1024, B_t*2] FP32
   uint64_t s_l_run;     // 16 KiB   [1024, B_t*2] FP32
   uint64_t s_alpha;     // 16 KiB   [1024, B_t*2] FP32
-  uint64_t s_tok_pos;   // 8 KiB    [1024, B_t] INT32
+  uint64_t s_tok_pos;   // 8 KiB    [1024, B_t] INT32/INT16
+  uint64_t s_k_sc;      // 8 KiB    [1024, B_t*2] BF16 (per-block FP8 K scales)
+  uint64_t s_v_sc;      // 8 KiB    [1024, B_t*2] BF16 (per-block FP8 V scales)
+  uint64_t s_v_max;     // 1 KiB    [64, B_t*2] FP32 (256B-isolated per bh)
+  uint64_t s_v_max0;    // 1 KiB    [64, B_t*2] FP32 (256B-isolated per bh)
 };
 
 SdpaSlot alloc_sdpa_slot(SramArena& sram) {
@@ -51,7 +55,11 @@ SdpaSlot alloc_sdpa_slot(SramArena& sram) {
   a.s_l_run   = sram.alloc(16ull * KiB, 256);
   a.s_alpha   = sram.alloc(16ull * KiB, 256);
   a.s_tok_pos = sram.alloc(8ull * KiB, 256);
-  return a;  // Total = 23.07 MiB -> 2 slots = 46.14 MiB <= 47.99 MiB SRAM!
+  a.s_k_sc    = sram.alloc(8ull * KiB, 256);
+  a.s_v_sc    = sram.alloc(8ull * KiB, 256);
+  a.s_v_max   = sram.alloc(1ull * KiB, 256);
+  a.s_v_max0  = sram.alloc(1ull * KiB, 256);
+  return a;  // Total = 23.09 MiB -> 2 slots = 46.18 MiB <= 47.99 MiB SRAM!
 }
 }  // namespace
 
@@ -67,10 +75,14 @@ DirectSramQsaPrefill::DirectSramQsaPrefill(DirectRuntime& rt,
   k_idx_gather_kc_    = load("direct_qsa_idx_gather_kc.o");
   k_idx_relu_tmax_    = load("direct_qsa_idx_relu_tilemax.o");
   k_idx_tile_topk_    = load("direct_qsa_idx_tile_topk.o");
-  k_sdpa_quant_q_     = load("direct_qsa_quant_q.o");
-  k_sdpa_gather_kv_   = load("direct_qsa_gather_kv_fp8.o");
-  k_sdpa_softmax_fp8_ = load("direct_qsa_online_softmax_fp8.o");
-  k_sdpa_online_acc_  = load("direct_qsa_online_acc.o");
+  k_sdpa_quant_q_         = load("direct_qsa_quant_q.o");
+  k_sdpa_gather_kv_       = load("direct_qsa_gather_kv_fp8.o");
+  k_sdpa_gather_kv_blk_   = load("direct_qsa_gather_kv_fp8_blk.o");
+  k_sdpa_softmax_fp8_     = load("direct_qsa_online_softmax_fp8.o");
+  k_sdpa_softmax_fp8_blk_ = load("direct_qsa_online_softmax_fp8_blk.o");
+  k_sdpa_online_acc_      = load("direct_qsa_online_acc.o");
+  k_sdpa_online_acc_blk_  = load("direct_qsa_online_acc_blk.o");
+  k_qsa_kv_fp8_blk_       = load("direct_qsa_prefill_kv_fp8_blk.o");
   cache_gen_ = rt_.hbm_cache_gen();
 }
 
@@ -171,7 +183,8 @@ DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax(
     for (uint32_t q_blk = 0; q_blk < n_tiles; q_blk += kMaxTilesResident) {
       const uint32_t nt_blk = std::min(kMaxTilesResident, n_tiles - q_blk);
       const uint32_t n_qs = (nt_blk + kMaxTilesSlice - 1u) / kMaxTilesSlice;
-      const uint32_t kChunksPerWave = std::max(1u, 1248u / std::max(26u, n_qs * 26u));
+      // Reserve >=48 SM2 fence monitors for the 2-stage SOF-fenced tile_topk (mode 0 + mode 1).
+      const uint32_t kChunksPerWave = std::max(1u, 1180u / std::max(26u, n_qs * 26u));
 
       // Pre-resolve MME programs and SRAM offsets for each Q-slice in [q_blk, q_blk + nt_blk).
       std::array<uint32_t, 4> qs_tbase{};
@@ -260,7 +273,12 @@ DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax(
         } else {
           // OUTER = K-chunk (1 gather_kc/chunk), INNER = Q-slice (2..4 slices/chunk):
           // Strict monotonic 2-slot ping-pong on BOTH s_kc[2] and s_sc[2]:
-          //   100% of gather_kc and 100% of rmax overlap behind MME!
+          // Emit gather_kc(ci+1) AFTER rmax(ci, n_qs-2) on the last Q-slice (si == n_qs-1)
+          // so ALL TPC->MME FENCE3 waits remain strictly monotonic in TPC issue order
+          // (no out-of-order FENCE3 wake of MME(ci, 3) by gather(ci+1)!) AND waiting on
+          // tk_kc_cur at (ci+1, si=0) guarantees BOTH s_kc[(ci+1)&1] is loaded AND
+          // rmax(ci, n_qs-2) has finished reading s_sc[step&1] (all 24 TPC cores execute
+          // both kernels with per-core EB+MB!). Still 100% hidden behind MME(ci, n_qs-1).
           SyncToken tk_kc_cur = emit_gather(c_start, 0x0Fu);
           SyncToken tk_mme_prev{};
           uint32_t prev_ci = 0, prev_si = 0, prev_sc_slot = 0;
@@ -281,7 +299,7 @@ DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax(
               if (step >= 1u) {
                 tk_last_rmax = emit_rmax(prev_ci, prev_si, prev_sc_slot, tk_mme_prev);
               }
-              if (si == 1u && ci + 1u < c_end) {
+              if (si + 1u == n_qs && ci + 1u < c_end) {
                 tk_kc_cur = emit_gather(ci + 1u, 0x0Eu);
               }
               tk_mme_prev = tk_mme;
@@ -305,12 +323,16 @@ DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax(
               {gids_b, TpcDtype::INT32, {m_sel, n_tiles, 1, 1, 1}, {}, 2},
               {slots_b, TpcDtype::INT32, {m_sel, n_tiles, 1, 1, 1}, {}, 2},
           };
-          l_tk.srfs = {b, n_tiles, m_sel, gpb, max_blocks, total_grps_cap};
+          l_tk.srfs = {b, n_tiles, m_sel, gpb, max_blocks, total_grps_cap, 0u};
           l_tk.grid_size = {n_tiles, 1, 1, 1, 1};
           l_tk.num_cores = 24;
           l_tk.split_dim = 0;
           l_tk.tpc_cmd_flags = 0x0Eu;
-          tk_term = plan.add_tpc_grid(l_tk, {tk_last_rmax});
+          SyncToken tk_topk = plan.add_tpc_grid(l_tk, {tk_last_rmax});
+
+          TpcKernelLaunch l_res = l_tk;
+          l_res.srfs[6] = 1u;
+          tk_term = plan.add_tpc_grid(l_res, {tk_topk});
         }
 
         plan.set_terminals({tk_term});
@@ -355,7 +377,8 @@ DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8(
     uint64_t q_pos_addr, uint64_t fp8_k_addr, uint64_t fp8_v_addr,
     uint64_t d_scale_k_addr, uint64_t d_scale_v_addr, uint64_t out_addr,
     uint32_t total_tiles, uint32_t q_tile, uint32_t m_sel,
-    uint32_t sh_grps, float attn_scale) {
+    uint32_t sh_grps, float attn_scale,
+    uint64_t kv_blk_sc_addr, uint32_t num_blks_p1) {
   using Clock = std::chrono::steady_clock;
   auto t0 = Clock::now();
   DirectQsaRunStats stats{};
@@ -363,6 +386,7 @@ DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8(
   if (q_tile != 128u) {
     throw std::runtime_error("DirectSramQsaPrefill::run_sparse_sdpa_fp8 expects q_tile=128");
   }
+  const bool use_blk_sc = (kv_blk_sc_addr != 0 && num_blks_p1 > 0);
   if (!p_qk_b4_) prewarm_mme_shapes();
 
   if (rt_.hbm_cache_gen() != cache_gen_) {
@@ -371,8 +395,12 @@ DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8(
     cache_gen_ = rt_.hbm_cache_gen();
   }
   SdpaCacheKey ck{q_addr, tile_slots_addr, tile_gids_addr, q_pos_addr,
-                  fp8_k_addr, fp8_v_addr, d_scale_k_addr, d_scale_v_addr, out_addr,
-                  total_tiles, m_sel, sh_grps, f2u(attn_scale)};
+                  fp8_k_addr, fp8_v_addr,
+                  use_blk_sc ? kv_blk_sc_addr : d_scale_k_addr,
+                  use_blk_sc ? uint64_t(num_blks_p1) : d_scale_v_addr,
+                  out_addr,
+                  total_tiles, m_sel, sh_grps, f2u(attn_scale),
+                  use_blk_sc ? 1u : 0u};
   auto it = sdpa_cache_.find(ck);
   if (it != sdpa_cache_.end()) {
     auto t1 = Clock::now();
@@ -454,17 +482,34 @@ DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8(
                                 const std::vector<SyncToken>& waits) -> SyncToken {
         const SdpaSlot& s = slots[p];
         TpcKernelLaunch l;
-        l.kernel_addr = k_sdpa_gather_kv_;
-        l.tensors = {
-            {fp8_k_addr, TpcDtype::FP8_143, {256, 2, 4, sh_grps, 1}, {}, 4, 0, true},
-            {fp8_v_addr, TpcDtype::FP8_143, {256, 2, 4, sh_grps, 1}, {}, 4, 0, true},
-            {tile_slots_addr, TpcDtype::INT32, {m_sel, total_tiles, 1, 1, 1}, {}, 2},
-            {tile_gids_addr, TpcDtype::INT32, {m_sel, total_tiles, 1, 1, 1}, {}, 2},
-            {q_pos_addr, TpcDtype::INT32, {q_tile, total_tiles, 1, 1, 1}, {}, 2},
-            {s.s_K_fp8, TpcDtype::FP8_143, {256, 1024, bt * 2u, 1, 1}, {}, 3},
-            {s.s_V_fp8, TpcDtype::FP8_143, {256, 1024, bt * 2u, 1, 1}, {}, 3},
-            {s.s_tok_pos, TpcDtype::INT16, {1024, bt, 1, 1, 1}, {}, 2},
-        };
+        if (use_blk_sc) {
+          l.kernel_addr = k_sdpa_gather_kv_blk_;
+          l.tensors = {
+              {fp8_k_addr, TpcDtype::FP8_143, {256, 2, 4, sh_grps, 1}, {}, 4, 0, true},
+              {fp8_v_addr, TpcDtype::FP8_143, {256, 2, 4, sh_grps, 1}, {}, 4, 0, true},
+              {kv_blk_sc_addr, TpcDtype::FP32, {8, num_blks_p1, 1, 1, 1}, {}, 2},
+              {tile_slots_addr, TpcDtype::INT32, {m_sel, total_tiles, 1, 1, 1}, {}, 2},
+              {tile_gids_addr, TpcDtype::INT32, {m_sel, total_tiles, 1, 1, 1}, {}, 2},
+              {q_pos_addr, TpcDtype::INT32, {q_tile, total_tiles, 1, 1, 1}, {}, 2},
+              {s.s_K_fp8, TpcDtype::FP8_143, {256, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_V_fp8, TpcDtype::FP8_143, {256, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_tok_pos, TpcDtype::INT16, {1024, bt, 1, 1, 1}, {}, 2},
+              {s.s_k_sc, TpcDtype::BF16, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_v_sc, TpcDtype::BF16, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+          };
+        } else {
+          l.kernel_addr = k_sdpa_gather_kv_;
+          l.tensors = {
+              {fp8_k_addr, TpcDtype::FP8_143, {256, 2, 4, sh_grps, 1}, {}, 4, 0, true},
+              {fp8_v_addr, TpcDtype::FP8_143, {256, 2, 4, sh_grps, 1}, {}, 4, 0, true},
+              {tile_slots_addr, TpcDtype::INT32, {m_sel, total_tiles, 1, 1, 1}, {}, 2},
+              {tile_gids_addr, TpcDtype::INT32, {m_sel, total_tiles, 1, 1, 1}, {}, 2},
+              {q_pos_addr, TpcDtype::INT32, {q_tile, total_tiles, 1, 1, 1}, {}, 2},
+              {s.s_K_fp8, TpcDtype::FP8_143, {256, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_V_fp8, TpcDtype::FP8_143, {256, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_tok_pos, TpcDtype::INT16, {1024, bt, 1, 1, 1}, {}, 2},
+          };
+        }
         l.srfs = {tb, kb * kGrpsPerBlk, m_sel, bt};
         l.grid_size = {bt * kGrpsPerBlk, 1, 1, 1, 1};
         l.num_cores = 24;
@@ -476,18 +521,36 @@ DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8(
       auto emit_softmax = [&](uint32_t p, uint32_t tb, uint32_t bt, uint32_t kb, SyncToken tk_qk) -> SyncToken {
         const SdpaSlot& s = slots[p];
         TpcKernelLaunch l;
-        l.kernel_addr = k_sdpa_softmax_fp8_;
-        l.tensors = {
-            {s.s_S_bf16, TpcDtype::BF16, {1024, 1024, bt * 2u, 1, 1}, {}, 3},
-            {s.s_Q_scale, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
-            {d_scale_k_addr, TpcDtype::FP32, {1, 1, 1, 1, 1}, {}, 1},
-            {q_pos_addr, TpcDtype::INT32, {q_tile, total_tiles, 1, 1, 1}, {}, 2},
-            {s.s_tok_pos, TpcDtype::INT16, {1024, bt, 1, 1, 1}, {}, 2},
-            {s.s_m_run, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
-            {s.s_l_run, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
-            {s.s_alpha, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
-            {s.s_P_fp8, TpcDtype::FP8_143, {1024, 1024, bt * 2u, 1, 1}, {}, 3},
-        };
+        if (use_blk_sc) {
+          l.kernel_addr = k_sdpa_softmax_fp8_blk_;
+          l.tensors = {
+              {s.s_S_bf16, TpcDtype::BF16, {1024, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_Q_scale, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_k_sc, TpcDtype::BF16, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_v_sc, TpcDtype::BF16, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_v_max, TpcDtype::FP32, {64, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_v_max0, TpcDtype::FP32, {64, bt * 2u, 1, 1, 1}, {}, 2},
+              {q_pos_addr, TpcDtype::INT32, {q_tile, total_tiles, 1, 1, 1}, {}, 2},
+              {s.s_tok_pos, TpcDtype::INT16, {1024, bt, 1, 1, 1}, {}, 2},
+              {s.s_m_run, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_l_run, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_alpha, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_P_fp8, TpcDtype::FP8_143, {1024, 1024, bt * 2u, 1, 1}, {}, 3},
+          };
+        } else {
+          l.kernel_addr = k_sdpa_softmax_fp8_;
+          l.tensors = {
+              {s.s_S_bf16, TpcDtype::BF16, {1024, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_Q_scale, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {d_scale_k_addr, TpcDtype::FP32, {1, 1, 1, 1, 1}, {}, 1},
+              {q_pos_addr, TpcDtype::INT32, {q_tile, total_tiles, 1, 1, 1}, {}, 2},
+              {s.s_tok_pos, TpcDtype::INT16, {1024, bt, 1, 1, 1}, {}, 2},
+              {s.s_m_run, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_l_run, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_alpha, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_P_fp8, TpcDtype::FP8_143, {1024, 1024, bt * 2u, 1, 1}, {}, 3},
+          };
+        }
         l.srfs = {tb, bt, f2u(attn_scale), (kb == 0u) ? 1u : 0u};
         l.grid_size = {bt * 512u, 1, 1, 1, 1};  // 4-head interleaved work items!
         l.num_cores = 24;
@@ -500,16 +563,30 @@ DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8(
                           uint32_t prev_mode, SyncToken tk_pv) -> SyncToken {
         const SdpaSlot& s = slots[p];
         TpcKernelLaunch l;
-        l.kernel_addr = k_sdpa_online_acc_;
-        l.tensors = {
-            {s.s_O_f32, TpcDtype::FP32, {256, 1024, bt * 2u, 1, 1}, {}, 3},
-            {s.s_O_bf16, TpcDtype::BF16, {256, 1024, bt * 2u, 1, 1}, {}, 3},
-            {s.s_PV_bf16, TpcDtype::BF16, {256, 1024, bt * 2u, 1, 1}, {}, 3},
-            {s.s_alpha, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
-            {s.s_l_run, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
-            {d_scale_v_addr, TpcDtype::FP32, {1, 1, 1, 1, 1}, {}, 1},
-            {out_addr, TpcDtype::BF16, {256, 16, T_total, 1, 1}, {}, 3, 0, true},
-        };
+        if (use_blk_sc) {
+          l.kernel_addr = k_sdpa_online_acc_blk_;
+          l.tensors = {
+              {s.s_O_f32, TpcDtype::FP32, {256, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_O_bf16, TpcDtype::BF16, {256, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_PV_bf16, TpcDtype::BF16, {256, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_alpha, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_l_run, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_v_max, TpcDtype::FP32, {64, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_v_max0, TpcDtype::FP32, {64, bt * 2u, 1, 1, 1}, {}, 2},
+              {out_addr, TpcDtype::BF16, {256, 16, T_total, 1, 1}, {}, 3, 0, true},
+          };
+        } else {
+          l.kernel_addr = k_sdpa_online_acc_;
+          l.tensors = {
+              {s.s_O_f32, TpcDtype::FP32, {256, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_O_bf16, TpcDtype::BF16, {256, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_PV_bf16, TpcDtype::BF16, {256, 1024, bt * 2u, 1, 1}, {}, 3},
+              {s.s_alpha, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {s.s_l_run, TpcDtype::FP32, {1024, bt * 2u, 1, 1, 1}, {}, 2},
+              {d_scale_v_addr, TpcDtype::FP32, {1, 1, 1, 1, 1}, {}, 1},
+              {out_addr, TpcDtype::BF16, {256, 16, T_total, 1, 1}, {}, 3, 0, true},
+          };
+        }
         l.srfs = {tb * q_tile, bt, prev_mode, (kb + 1u == n_kv_blks) ? 1u : 0u};
         l.grid_size = {bt * 512u, 1, 1, 1, 1};  // 4-head interleaved work items!
         l.num_cores = 24;
@@ -609,6 +686,100 @@ DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8(
   stats.exec_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
   stats.total_us = std::chrono::duration<double, std::micro>(t2 - t0).count();
   return stats;
+}
+
+void DirectSramQsaPrefill::write_kv_fp8_blk(
+    uint64_t k_bf16_addr, uint64_t v_bf16_addr, uint64_t bt_row_addr,
+    uint64_t k_cache_fp8_addr, uint64_t v_cache_fp8_addr,
+    uint64_t kv_tail_bf16_addr, uint64_t kv_blk_sc_addr,
+    uint32_t T_tot, uint32_t tok_offset, uint32_t tok_len, uint32_t lpos_start,
+    uint32_t max_blks, uint32_t num_blks_p1, uint32_t num_kv_slots,
+    int32_t req_tail_id, uint32_t num_tail_slots, float fp8_max) {
+  if (tok_len == 0u || T_tot == 0u) return;
+  const uint32_t first_blk = lpos_start >> 7;
+  const uint32_t last_blk = (lpos_start + tok_len - 1u) >> 7;
+  const uint32_t n_blks = last_blk - first_blk + 1u;
+  const uint64_t tail_addr = kv_tail_bf16_addr ? kv_tail_bf16_addr : k_bf16_addr;
+  const uint32_t tail_cap = std::max(1u, num_tail_slots);
+
+  rt_.reset_hbm_scratch();
+  DirectPlan p(rt_, "qsa_write_kv_fp8_blk");
+  TpcKernelLaunch lf8;
+  lf8.kernel_addr = k_qsa_kv_fp8_blk_;
+  lf8.tensors = {
+      {k_bf16_addr, TpcDtype::BF16, {512, T_tot, 1, 1, 1}, {}, 2, 0, true},
+      {v_bf16_addr, TpcDtype::BF16, {512, T_tot, 1, 1, 1}, {}, 2, 0, true},
+      {bt_row_addr, TpcDtype::INT32, {max_blks, 1, 1, 1, 1}, {}, 1, 0, true},
+      {k_cache_fp8_addr, TpcDtype::FP8_143, {512, num_kv_slots, 1, 1, 1}, {}, 2, 0, true},
+      {v_cache_fp8_addr, TpcDtype::FP8_143, {512, num_kv_slots, 1, 1, 1}, {}, 2, 0, true},
+      {tail_addr, TpcDtype::BF16, {512, 2, 128, tail_cap, 1}, {}, 4, 0, true},
+      {kv_blk_sc_addr, TpcDtype::FP32, {8, num_blks_p1, 1, 1, 1}, {}, 2, 0, true},
+  };
+  lf8.srfs = {tok_offset, tok_len, lpos_start, max_blks, num_blks_p1, num_kv_slots,
+              static_cast<uint32_t>(req_tail_id), num_tail_slots, 0u, f2u(fp8_max)};
+  lf8.grid_size = {n_blks, 1, 1, 1, 1};
+  lf8.num_cores = std::min(24u, n_blks);
+  lf8.split_dim = 0;
+  lf8.tpc_cmd_flags = 0x0Fu;
+  SyncToken tk = p.add_tpc_grid(lf8, {});
+  p.set_terminals({tk});
+  p.finalize(/*transient=*/true);
+  p.run();
+}
+
+void DirectSramQsaPrefill::seal_open_tail_blocks(
+    const std::vector<std::array<uint64_t, 7>>& layer_specs,
+    const std::vector<int32_t>& phys_blks,
+    float fp8_max) {
+  if (layer_specs.empty() || phys_blks.empty()) return;
+  const uint32_t n_seal = static_cast<uint32_t>(phys_blks.size());
+  rt_.reset_hbm_scratch();
+  const DirectHbmBlock bt_blk =
+      rt_.alloc_hbm_scratch(static_cast<uint64_t>(n_seal) * sizeof(int32_t), 256);
+  rt_.h2d_sync(bt_blk.dev_addr, phys_blks.data(),
+               static_cast<uint64_t>(n_seal) * sizeof(int32_t));
+
+  DirectPlan p(rt_, "qsa_seal_open_tail_blks");
+  SyncToken tk_prev{};
+  bool any_launched = false;
+  for (const auto& sp : layer_specs) {
+    const uint64_t kc_addr = sp[0];
+    const uint64_t vc_addr = sp[1];
+    const uint64_t tail_addr = sp[2];
+    const uint64_t sc_addr = sp[3];
+    const uint32_t n_blks_p1 = static_cast<uint32_t>(sp[4]);
+    const uint32_t n_kv_slots = static_cast<uint32_t>(sp[5]);
+    const uint32_t n_tail_slots = static_cast<uint32_t>(sp[6]);
+    if (!kc_addr || !vc_addr || !tail_addr || !sc_addr || n_tail_slots == 0u) {
+      continue;
+    }
+    TpcKernelLaunch lf8;
+    lf8.kernel_addr = k_qsa_kv_fp8_blk_;
+    lf8.tensors = {
+        {tail_addr, TpcDtype::BF16, {512, 1, 1, 1, 1}, {}, 2, 0, true},
+        {tail_addr, TpcDtype::BF16, {512, 1, 1, 1, 1}, {}, 2, 0, true},
+        {bt_blk.dev_addr, TpcDtype::INT32, {n_seal, 1, 1, 1, 1}, {}, 1, 0, true},
+        {kc_addr, TpcDtype::FP8_143, {512, n_kv_slots, 1, 1, 1}, {}, 2, 0, true},
+        {vc_addr, TpcDtype::FP8_143, {512, n_kv_slots, 1, 1, 1}, {}, 2, 0, true},
+        {tail_addr, TpcDtype::BF16, {512, 2, 128, n_tail_slots, 1}, {}, 4, 0, true},
+        {sc_addr, TpcDtype::FP32, {8, n_blks_p1, 1, 1, 1}, {}, 2, 0, true},
+    };
+    const int32_t neg_len = -static_cast<int32_t>(n_seal);
+    lf8.srfs = {0u, static_cast<uint32_t>(neg_len), 0u, n_seal,
+                n_blks_p1, n_kv_slots, 0u, n_tail_slots, 0u, f2u(fp8_max)};
+    lf8.grid_size = {n_seal, 1, 1, 1, 1};
+    lf8.num_cores = std::min(24u, n_seal);
+    lf8.split_dim = 0;
+    lf8.tpc_cmd_flags = any_launched ? 0x0Au : 0x0Bu;
+    std::vector<SyncToken> waits;
+    if (tk_prev.valid()) waits.push_back(tk_prev);
+    tk_prev = p.add_tpc_grid(lf8, waits);
+    any_launched = true;
+  }
+  if (!any_launched) return;
+  p.set_terminals({tk_prev});
+  p.finalize(/*transient=*/true);
+  p.run();
 }
 
 }  // namespace vllm_direct
