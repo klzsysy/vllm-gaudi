@@ -76,30 +76,34 @@ services:
       - PT_HPU_ACC_THREAD_VERSION=${PT_HPU_ACC_THREAD_VERSION:-1}
       - CACHE_BASE=/cache/vllm-gaudi-qwen4
       - HF_HOME=/root/.cache/huggingface
-      # Optional pass-through variables (read from shell env or local .env when set;
-      # GPU_MEMORY_UTILIZATION defaults in serve_qwen4_35b_a3b_gaudi2.sh to 0.94 under
-      # Direct-Native + Unified FP8 Main KV and 0.88 under fallback modes).
+      # Dynamic default in serve_qwen4_35b_a3b_gaudi2.sh: 0.94 under Direct-Native +
+      # Unified FP8 Main KV and 0.88 under fallback modes (leave unset unless overriding).
       - GPU_MEMORY_UTILIZATION
-      - ENABLE_PREFIX_CACHING
-      - VLLM_QWEN4_DIRECT_ENGINE
-      - VLLM_QWEN4_DIRECT_PREFILL
-      - VLLM_QWEN4_UNIFIED_FP8_KV
-      - VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS
-      - VLLM_QWEN4_PREFIX_CACHE
-      - VLLM_QWEN4_PREFIX_CKPT_STRIDE
-      - VLLM_QWEN4_PREFIX_L1_CKPTS
-      - VLLM_QWEN4_PREFIX_RAM_LIMIT
-      - VLLM_QWEN4_PREFIX_RAM_GB
-      - VLLM_QWEN4_PREFIX_SSD_GB
-      - VLLM_QWEN4_PREFIX_SSD_DIR
-      - VLLM_QWEN4_PREFIX_L2_PMMU
-      - VLLM_QWEN4_PREFIX_MSG_BOUNDARY
-      - VLLM_QWEN4_PREFIX_TAIL_SUBSTRIDE
-      - VLLM_QWEN4_PREFIX_TAIL_WINDOW
-      - VLLM_QWEN4_DISABLE_TPC
-      - VLLM_QWEN4_FP8_KV_SHADOW
-      - VLLM_QWEN4_FP8_KV_SHADOW_BLOCKS
-      - VLLM_QWEN4_LIGHT_WARMUP
+      # Default 0 disables upstream APC in favor of Qwen4 L1/L2 sparse prefix cache (set 1 to force upstream APC).
+      - ENABLE_PREFIX_CACHING=${ENABLE_PREFIX_CACHING:-0}
+      # Direct 3-Engine, Phase 13 P0 Unified FP8 Main KV & Direct-Native weights.
+      - VLLM_QWEN4_DIRECT_ENGINE=${VLLM_QWEN4_DIRECT_ENGINE:-1}
+      - VLLM_QWEN4_DIRECT_PREFILL=${VLLM_QWEN4_DIRECT_PREFILL:-1}
+      - VLLM_QWEN4_UNIFIED_FP8_KV=${VLLM_QWEN4_UNIFIED_FP8_KV:-1}
+      - VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS=${VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS:-1}
+      # Phase 13 P1: Configurable L1 HBM + L2 PMMU zero-copy Host RAM sparse prefix cache (L3 NVMe TODO).
+      - VLLM_QWEN4_PREFIX_CACHE=${VLLM_QWEN4_PREFIX_CACHE:-1}
+      - VLLM_QWEN4_PREFIX_CKPT_STRIDE=${VLLM_QWEN4_PREFIX_CKPT_STRIDE:-32768}
+      - VLLM_QWEN4_PREFIX_L1_CKPTS=${VLLM_QWEN4_PREFIX_L1_CKPTS:-16}
+      - VLLM_QWEN4_PREFIX_RAM_LIMIT=${VLLM_QWEN4_PREFIX_RAM_LIMIT:-50%}
+      - VLLM_QWEN4_PREFIX_RAM_GB=${VLLM_QWEN4_PREFIX_RAM_GB:-}
+      - VLLM_QWEN4_PREFIX_SSD_GB=${VLLM_QWEN4_PREFIX_SSD_GB:-0}
+      - VLLM_QWEN4_PREFIX_SSD_DIR=${VLLM_QWEN4_PREFIX_SSD_DIR:-}
+      - VLLM_QWEN4_PREFIX_L2_PMMU=${VLLM_QWEN4_PREFIX_L2_PMMU:-1}
+      - VLLM_QWEN4_PREFIX_MSG_BOUNDARY=${VLLM_QWEN4_PREFIX_MSG_BOUNDARY:-1}
+      - VLLM_QWEN4_PREFIX_TAIL_SUBSTRIDE=${VLLM_QWEN4_PREFIX_TAIL_SUBSTRIDE:-0}
+      - VLLM_QWEN4_PREFIX_TAIL_WINDOW=${VLLM_QWEN4_PREFIX_TAIL_WINDOW:-8192}
+      # Fallback / legacy & startup warmup knobs (FP8 KV shadow applies only when VLLM_QWEN4_UNIFIED_FP8_KV=0).
+      - VLLM_QWEN4_DISABLE_TPC=${VLLM_QWEN4_DISABLE_TPC:-0}
+      - VLLM_QWEN4_FP8_KV_SHADOW=${VLLM_QWEN4_FP8_KV_SHADOW:-1}
+      - VLLM_QWEN4_FP8_KV_SHADOW_BLOCKS=${VLLM_QWEN4_FP8_KV_SHADOW_BLOCKS:-8192}
+      - VLLM_QWEN4_LIGHT_WARMUP=${VLLM_QWEN4_LIGHT_WARMUP:-1}
+      # Optional host credentials and proxy pass-through (read from shell env or local .env when set).
       - HF_TOKEN
       - HF_ENDPOINT
       - http_proxy
