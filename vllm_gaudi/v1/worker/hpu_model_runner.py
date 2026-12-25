@@ -1326,6 +1326,7 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
         self._rotary_embed_module = self._get_rotary_embedding_module(self.model)
         self._rotary_prepare_cos_sin = self._get_prepare_cos_sin()
         self.flatten_input = get_config().flatten_input
+        self.use_merged_prefill = get_config().merged_prefill
         self.is_mm_optimized = is_mm_optimized(self.model)
         self.sliding_window = vllm_config.model_config.get_sliding_window()
         self.interleaved_sliding_window = (is_interleaved(vllm_config.model_config.hf_text_config)
@@ -1383,6 +1384,75 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
         if hasattr(self._rotary_embed_module, "sin"):
             delattr(self._rotary_embed_module, "sin")
 
+    def _should_skip_rotary_prepare_cos_sin(self, attn_meta, input_ids, kwargs) -> bool:
+        """Skip eager mRoPE cos/sin prep when Qwen4 Direct Prefill handles the batch.
+
+        DirectQwen4PrefillEngine computes mRoPE natively inside C++ k_mrope_kv_;
+        running RotaryEmbedding.prepare_cos_sin() on dynamic [bs, seq] Direct
+        Prefill shapes would otherwise trigger redundant Synapse graph compiles.
+        Returns False whenever any Stage-0 fallback condition applies so the
+        PyTorch/Synapse fallback path stays 100% lossless.
+        """
+        if attn_meta is None or not getattr(attn_meta, 'is_prompt', False):
+            return False
+        if self.use_merged_prefill or not gaudi_envs.VLLM_QWEN4_DIRECT_PREFILL:
+            return False
+        if getattr(getattr(self.vllm_config, 'parallel_config', None), 'pipeline_parallel_size', 1) != 1:
+            return False
+        if (kwargs.get('inputs_embeds') is not None
+                or kwargs.get('model_mm_kwargs') is not None
+                or kwargs.get('deepstack_input_embeds') is not None
+                or kwargs.get('pixel_values') is not None
+                or kwargs.get('pixel_values_videos') is not None):
+            return False
+        if input_ids is None or input_ids.device.type != 'hpu':
+            return False
+        adapter = getattr(self.model, '_direct_adapter', None)
+        if adapter is None or getattr(adapter, 'prefill_engine', None) is None:
+            return False
+        target_lm = self.model
+        if hasattr(target_lm, 'language_model'):
+            target_lm = target_lm.language_model
+        if hasattr(target_lm, 'model'):
+            target_lm = target_lm.model
+        if not hasattr(target_lm, '_try_direct_forward'):
+            return False
+        qsa_bt = getattr(attn_meta, 'qsa_block_table', None)
+        qsa_pos = getattr(attn_meta, 'qsa_logical_positions', None)
+        slot_map = getattr(attn_meta, 'slot_mapping', None)
+        if qsa_bt is None or qsa_pos is None or slot_map is None or qsa_pos.ndim < 2:
+            return False
+        bsz, target_seq = int(qsa_pos.shape[0]), int(qsa_pos.shape[1])
+        num_tokens = int(input_ids.numel())
+        if num_tokens < 1 or bsz * target_seq != num_tokens:
+            return False
+        q_lens_cpu = getattr(attn_meta, 'ple_query_lens_cpu', None)
+        ctx_lens_cpu = getattr(attn_meta, 'qsa_context_lens_cpu', None)
+        if q_lens_cpu is None or ctx_lens_cpu is None:
+            return False
+        q_lens_list = q_lens_cpu.reshape(-1).tolist()
+        if len(q_lens_list) < bsz or int(ctx_lens_cpu.numel()) < bsz:
+            return False
+        real_tokens = 0
+        for bi in range(bsz):
+            ql = int(q_lens_list[bi])
+            if ql > target_seq:
+                return False
+            if ql > 0:
+                real_tokens += ql
+        if real_tokens < 1 or real_tokens > int(adapter.max_prefill_tokens):
+            return False
+        if not bool(getattr(adapter, 'unified_fp8_kv', False)):
+            sh_valid_cpu = getattr(attn_meta, 'qsa_shadow_valid_cpu', None)
+            if (sh_valid_cpu is None
+                    or int(sh_valid_cpu.item()) != 1
+                    or getattr(attn_meta, 'qsa_shadow_block_table', None) is None
+                    or getattr(attn_meta, 'qsa_shadow_slot_mapping', None) is None):
+                return False
+        if getattr(attn_meta, 'ple_load_slots_cpu', None) is None:
+            return False
+        return True
+
     def forward(self, *args, **kwargs):
         # TODO(kzawora): something goes VERY WRONG when operating on
         # kwargs['attn_metadata'].slot_mapping, compared to untrimmed metadata
@@ -1408,7 +1478,13 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
             if (attn_md is not None and getattr(attn_md, 'is_prompt', False)
                     and getattr(attn_md, 'block_list', None) is not None):
                 _mark_unbacked_dim0(attn_md.block_list)
-        if self._rotary_prepare_cos_sin is not None:
+        skip_rotary_prepare = (
+            self._rotary_prepare_cos_sin is not None
+            and self._should_skip_rotary_prepare_cos_sin(
+                kwargs.get('attn_metadata'), input_ids, kwargs
+            )
+        )
+        if self._rotary_prepare_cos_sin is not None and not skip_rotary_prepare:
             self._rotary_prepare_cos_sin(kwargs['positions'], recompute_cos_sin=self.recompute_cos_sin)
         attn_meta = kwargs.pop('attn_metadata', None)
         if 'kv_caches' in kwargs:
@@ -1436,7 +1512,7 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
                                  num_tokens_across_dp=self.dummy_num_tokens_across_dp_cpu), set_hpu_dp_metadata(
                                      self.vllm_config, num_real_tokens):
             hidden_states = self.model(*args, **kwargs)
-            if self._rotary_prepare_cos_sin is not None:
+            if self._rotary_prepare_cos_sin is not None and not skip_rotary_prepare:
                 self._reset_rotary_cos_sin()
         return hidden_states
 
@@ -3839,6 +3915,22 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         model_mm_kwargs = None
         # Later pipeline stages start from the previous stage's hidden states, not from embeddings.
         if self.supports_mm_inputs and self.is_first_pp_rank:
+            # Pure-text Qwen4 Direct Prefill batches (including multi-request [bs > 1, seq] batches
+            # where padded bs * seq can exceed self.max_num_tokens) embed token_ids directly inside
+            # the C++ 24-TPC Direct prologue with zero PyTorch embedding graph compile or HBM copy.
+            if (
+                self._qwen4_direct_prefill_active()
+                and self.is_last_pp_rank
+                and not any(self._qwen4_req_has_multimodal(rid) for rid in req_ids)
+            ):
+                sched_map = getattr(scheduler_output, "num_scheduled_tokens", None)
+                real_sched_tokens = (
+                    sum(int(sched_map.get(rid, 0)) for rid in req_ids)
+                    if sched_map is not None
+                    else int(token_ids.numel())
+                )
+                if 0 < real_sched_tokens <= int(self._qwen4_direct_adapter.max_prefill_tokens):
+                    return None, None
             # Run the multimodal encoder if any.
             with self.profiler.record_event('internal', 'prepare_input_encoders'):
                 self._execute_mm_encoder(scheduler_output, req_ids)
@@ -4268,7 +4360,44 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return bool(gaudi_envs.HPU_KIMI_PREFILL_MERGE and self.is_kimi_k3 and not self.use_prefix_caching
                     and not self.use_merged_prefill)
 
+    def _qwen4_direct_prefill_active(self) -> bool:
+        adapter = getattr(self, "_qwen4_direct_adapter", None)
+        return bool(self.is_qwen4 and not self.use_merged_prefill and adapter is not None
+                    and getattr(adapter, "prefill_engine", None) is not None)
+
+    def _qwen4_direct_prefill_merge_enabled(self) -> bool:
+        return bool(gaudi_envs.VLLM_QWEN4_MULTI_PREFILL and not self.use_prefix_caching
+                    and self._qwen4_direct_prefill_active())
+
+    def _qwen4_req_has_multimodal(self, req_id: str) -> bool:
+        requests = getattr(self, "requests", None)
+        if not requests:
+            return False
+        req = requests.get(req_id)
+        if req is None:
+            return False
+        return bool(
+            getattr(req, "mm_features", None)
+            or getattr(req, "mm_kwargs", None)
+            or getattr(req, "mm_positions", None)
+        )
+
     def _can_merge_prefill_contents(self, lhs, rhs):
+        if self._qwen4_direct_prefill_merge_enabled():
+            if len(lhs.req_ids) == 0 or len(rhs.req_ids) == 0:
+                return True
+            num_prompt_logprobs = getattr(getattr(self, "input_batch", None), "num_prompt_logprobs", None) or ()
+            for rid in (*lhs.req_ids, *rhs.req_ids):
+                if self._qwen4_req_has_multimodal(rid):
+                    return False
+                if rid in num_prompt_logprobs:
+                    return False
+            merged_bs = len(lhs.req_ids) + len(rhs.req_ids)
+            if merged_bs > min(8, int(self.max_num_seqs)):
+                return False
+            combined_real_tokens = sum(lhs.get_num_tokens()) + sum(rhs.get_num_tokens())
+            max_pf_cap = min(int(self.max_num_tokens), int(self._qwen4_direct_adapter.max_prefill_tokens))
+            return combined_real_tokens <= max_pf_cap
         # Mamba/hybrid models require single-request prefill batches on HPU: the
         # mamba2 prefill path is built around single-sequence chunks (see the
         # "Chunks contain tokens from a *single* sequence only" invariant in
@@ -4451,20 +4580,38 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Bucketing uses self.block_size so that file-based buckets
         # (generated at the original block_size) continue to match.
         bucketing_ctx_blocks = [round_up(ctx_len, self.block_size) // self.block_size for ctx_len in context_lens]
-        target_bs, target_seq, target_blocks = self._get_prompt_bucketing_fn()(query_lens, bucketing_ctx_blocks)
-        if self.is_qwen4:
-            # Qwen4 QSA layers consume qsa_block_table directly and never read dense
-            # block_list or set_attn_bias(). Setting target_blocks=0 collapses ALL
-            # context lengths 0..1M into one prompt graph per query bucket and avoids
-            # allocating unused 4-16 GiB dense attn_bias masks at 262K-1M.
+        max_ql = max(query_lens, default=0)
+        qwen4_direct_pf_eligible = (
+            self._qwen4_direct_prefill_active()
+            and not any(self._qwen4_req_has_multimodal(rid) for rid in req_ids)
+            and sum(query_lens) <= int(self._qwen4_direct_adapter.max_prefill_tokens)
+        )
+        if qwen4_direct_pf_eligible and (len(req_ids) > 1 or max_ql > 8192):
+            target_bs = len(req_ids)
+            target_seq = max(128, round_up(max_ql, 128))
             target_blocks = 0
-            if not self.use_merged_prefill and query_lens:
-                max_ql = max(query_lens)
-                prompt_cap = getattr(self, "prompt_max_batched_tokens", self.max_num_batched_tokens)
-                for q_bkt in (128, 512, 2048, 4096, 5120, 6144, 8192, 16384):
-                    if max_ql <= q_bkt <= prompt_cap:
-                        target_seq = q_bkt
-                        break
+        else:
+            try:
+                target_bs, target_seq, target_blocks = self._get_prompt_bucketing_fn()(query_lens, bucketing_ctx_blocks)
+            except BucketingFailedException:
+                if not qwen4_direct_pf_eligible:
+                    raise
+                target_bs = len(req_ids)
+                target_seq = max(128, round_up(max_ql, 128))
+                target_blocks = 0
+            else:
+                if self.is_qwen4:
+                    # Qwen4 QSA layers consume qsa_block_table directly and never read dense
+                    # block_list or set_attn_bias(). Setting target_blocks=0 collapses ALL
+                    # context lengths 0..1M into one prompt graph per query bucket and avoids
+                    # allocating unused 4-16 GiB dense attn_bias masks at 262K-1M.
+                    target_blocks = 0
+                    if not self.use_merged_prefill and query_lens:
+                        prompt_cap = getattr(self, "prompt_max_batched_tokens", self.max_num_batched_tokens)
+                        for q_bkt in (128, 512, 2048, 4096, 5120, 6144, 8192, 16384, 24576, 32768):
+                            if max_ql <= q_bkt <= prompt_cap:
+                                target_seq = q_bkt
+                                break
         # target_blocks is in self.block_size units (from the bucket file).
         # Scale to attn_block_size units so context_blocks padding matches the
         # block_table entries which use kernel_block_size = attn_block_size.
@@ -6399,7 +6546,46 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     def _num_blocks(self, attn_metadata):
         return attn_metadata.num_blocks()
 
-    def _check_config(self, batch_size, seq_len, num_blocks, attn_metadata, warmup_mode):
+    def _is_qwen4_direct_prefill_batch(self,
+                                       batch_size: int,
+                                       seq_len: int,
+                                       attn_metadata: Any,
+                                       is_mm_prompt: bool = False) -> bool:
+        if not getattr(attn_metadata, "is_prompt", False) or is_mm_prompt:
+            return False
+        if not self._qwen4_direct_prefill_active() or not gaudi_envs.VLLM_QWEN4_DIRECT_PREFILL:
+            return False
+        if not (self.is_first_pp_rank and self.is_last_pp_rank):
+            return False
+        adapter = self._qwen4_direct_adapter
+        q_lens_cpu = getattr(attn_metadata, "ple_query_lens_cpu", None)
+        ctx_lens_cpu = getattr(attn_metadata, "qsa_context_lens_cpu", None)
+        if q_lens_cpu is None or ctx_lens_cpu is None:
+            return False
+        q_lens_list = q_lens_cpu.reshape(-1).tolist()
+        if len(q_lens_list) < batch_size or int(ctx_lens_cpu.numel()) < batch_size:
+            return False
+        real_tokens = 0
+        for bi in range(batch_size):
+            ql = int(q_lens_list[bi])
+            if ql > seq_len:
+                return False
+            if ql > 0:
+                real_tokens += ql
+        if real_tokens < 1 or real_tokens > int(adapter.max_prefill_tokens):
+            return False
+        if not bool(getattr(adapter, "unified_fp8_kv", False)):
+            sh_valid_cpu = getattr(attn_metadata, "qsa_shadow_valid_cpu", None)
+            if (sh_valid_cpu is None
+                    or int(sh_valid_cpu.item()) != 1
+                    or getattr(attn_metadata, "qsa_shadow_block_table", None) is None
+                    or getattr(attn_metadata, "qsa_shadow_slot_mapping", None) is None):
+                return False
+        if getattr(attn_metadata, "ple_load_slots_cpu", None) is None:
+            return False
+        return True
+
+    def _check_config(self, batch_size, seq_len, num_blocks, attn_metadata, warmup_mode, is_mm_prompt=False):
         cfg: tuple[Any, ...] | None = None
         phase = "prompt" if attn_metadata.is_prompt else "decode"
         cfg = (phase, batch_size, seq_len, num_blocks)
@@ -6412,7 +6598,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         seen = cfg in self.seen_configs
         self.seen_configs.add(cfg)
         if not seen and not warmup_mode:
-            logger.warning("Configuration: %s was not warmed-up!", cfg)
+            if not self._is_qwen4_direct_prefill_batch(
+                    batch_size, seq_len, attn_metadata, is_mm_prompt=is_mm_prompt):
+                logger.warning("Configuration: %s was not warmed-up!", cfg)
 
     def _execute_model_generic(self,
                                token_ids,
@@ -6429,7 +6617,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         batch_size = token_ids.size(0)
         seq_len = self._seq_len(attn_metadata)
         num_blocks = self._num_blocks(attn_metadata)
-        self._check_config(batch_size, seq_len, num_blocks, attn_metadata, warmup_mode)
+        is_mm_prompt = inputs_embeds is not None or model_mm_kwargs is not None
+        self._check_config(batch_size, seq_len, num_blocks, attn_metadata, warmup_mode, is_mm_prompt=is_mm_prompt)
         additional_kwargs = {}
         if htorch.utils.internal.is_lazy():
             use_graphs = self._use_graphs(attn_metadata, batch_size)

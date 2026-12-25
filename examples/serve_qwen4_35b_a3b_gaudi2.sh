@@ -21,6 +21,12 @@
 #   MTP_TOKENS=2  # Default: peak single-user & concurrent latency across 8K-262K
 set -euo pipefail
 
+# On bare-metal single-card launches (world_size=1), Habana HCCL skips HABANA_VISIBLE_MODULES;
+# auto-mirror a single numeric module ID to HLS_MODULE_ID unless already explicitly set.
+if [[ -z "${HLS_MODULE_ID:-}" && "${HABANA_VISIBLE_MODULES:-}" =~ ^[0-9]+$ ]]; then
+    export HLS_MODULE_ID="${HABANA_VISIBLE_MODULES}"
+fi
+
 MODEL_PATH="${MODEL_PATH:-Qwen/Qwen4-35B-A3B}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B}"
 HOST="${HOST:-0.0.0.0}"
@@ -30,10 +36,26 @@ ALLOWED_METHODS="${ALLOWED_METHODS:-[\"*\"]}"
 ALLOWED_HEADERS="${ALLOWED_HEADERS:-[\"*\"]}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-12}"
-# Reserve +128 decode-token headroom above the 8192 prefill chunk cap (65*128=8320) so mixed
-# decode+prefill steps under MTP=2 (<=36 decode tokens at MAX_NUM_SEQS=12) always schedule full
-# 8192-token prefill chunks instead of truncating to 8064 and spawning extra tail chunks.
-MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8320}"
+# Phase 13 P2: Decode-aware dynamic idle prefill batching.
+# When no active decodes exist, expand per-step prefill budget to 16384 (1x16K for C=1,
+# 2x8K or 4x4K for C>=2 on single-card Gaudi2) with lockstep least-computed-first fairness.
+# As soon as any active decode exists, immediately revert to active-decode P1 limits
+# (budget=8320, max_prefills=1, chunk_cap=8192, interval=4).
+# Set VLLM_HPU_IDLE_PREFILL_BATCHING=0 to revert 100% to pure P1 scheduling (8320 / 1 / 8192).
+VLLM_HPU_IDLE_PREFILL_BATCHING="${VLLM_HPU_IDLE_PREFILL_BATCHING:-1}"
+VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET="${VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET:-16384}"
+VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP="${VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP:-4}"
+VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP="${VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP:-16384}"
+if [[ -z "${MAX_NUM_BATCHED_TOKENS:-}" ]]; then
+  if [[ "${VLLM_HPU_IDLE_PREFILL_BATCHING}" != "0" && "${VLLM_HPU_IDLE_PREFILL_BATCHING}" != "false" ]]; then
+    MAX_NUM_BATCHED_TOKENS="${VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET:-16384}"
+  else
+    # Reserve +128 decode-token headroom above the 8192 prefill chunk cap (65*128=8320) so mixed
+    # decode+prefill steps under MTP=2 (<=36 decode tokens at MAX_NUM_SEQS=12) always schedule full
+    # 8192-token prefill chunks instead of truncating to 8064 and spawning extra tail chunks.
+    MAX_NUM_BATCHED_TOKENS="8320"
+  fi
+fi
 VLLM_HPU_PREFILL_CHUNK_CAP="${VLLM_HPU_PREFILL_CHUNK_CAP:-8192}"
 # Prevent tiny leftover-budget head slivers (e.g. 15 tokens after an 8177-token prompt) from
 # burning a full extra 40-layer hybrid prefill pass under high concurrency (Conc=2..8).
@@ -52,6 +74,10 @@ VLLM_HPU_PREFILL_CHUNK_ALIGN="${VLLM_HPU_PREFILL_CHUNK_ALIGN:-128}"
 LONG_PREFILL_TOKEN_THRESHOLD="${LONG_PREFILL_TOKEN_THRESHOLD:-0}"
 export VLLM_QWEN4_DIRECT_ENGINE="${VLLM_QWEN4_DIRECT_ENGINE:-1}"
 export VLLM_QWEN4_DIRECT_PREFILL="${VLLM_QWEN4_DIRECT_PREFILL:-1}"
+export VLLM_QWEN4_MULTI_PREFILL="${VLLM_QWEN4_MULTI_PREFILL:-1}"
+export VLLM_QWEN4_MOE_SINGLE_STAGE="${VLLM_QWEN4_MOE_SINGLE_STAGE:-0}"
+export VLLM_QWEN4_PREFILL_CHAIN="${VLLM_QWEN4_PREFILL_CHAIN:-1}"
+export VLLM_QWEN4_GDN_SCAN4="${VLLM_QWEN4_GDN_SCAN4:-0}"
 export VLLM_QWEN4_UNIFIED_FP8_KV="${VLLM_QWEN4_UNIFIED_FP8_KV:-1}"
 export VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS="${VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS:-1}"
 # Phase 13 P1: Configurable L1 HBM + L2 Host RAM Sparse-Checkpoint Prefix Cache
@@ -62,6 +88,9 @@ export VLLM_QWEN4_PREFIX_CACHE="${VLLM_QWEN4_PREFIX_CACHE:-1}"
 export VLLM_QWEN4_PREFIX_CKPT_STRIDE="${VLLM_QWEN4_PREFIX_CKPT_STRIDE:-32768}"
 export VLLM_QWEN4_PREFIX_L1_CKPTS="${VLLM_QWEN4_PREFIX_L1_CKPTS:-16}"
 export VLLM_QWEN4_PREFIX_RAM_LIMIT="${VLLM_QWEN4_PREFIX_RAM_LIMIT:-50%}"
+# Default MADV_NOHUGEPAGE (0) for L2 Host RAM slabs to avoid multi-second kernel compaction
+# stalls under host transparent_hugepage/defrag=madvise; set 1 to opt back into 2 MiB THP.
+export VLLM_QWEN4_PREFIX_L2_THP="${VLLM_QWEN4_PREFIX_L2_THP:-0}"
 # TODO(Phase13-P1-L3): NVMe SSD L3 cold tier deferred; placeholders reserved.
 export VLLM_QWEN4_PREFIX_SSD_GB="${VLLM_QWEN4_PREFIX_SSD_GB:-0}"
 export VLLM_QWEN4_PREFIX_SSD_DIR="${VLLM_QWEN4_PREFIX_SSD_DIR:-}"
@@ -142,6 +171,10 @@ export VLLM_HPU_MAX_PREFILLS_PER_STEP
 export VLLM_HPU_PREFILL_SCHEDULE_INTERVAL
 export VLLM_HPU_PREFILL_CHUNK_ALIGN
 export VLLM_HPU_PREFILL_CHUNK_CAP
+export VLLM_HPU_IDLE_PREFILL_BATCHING
+export VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET
+export VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP
+export VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
 export VLLM_SKIP_WARMUP

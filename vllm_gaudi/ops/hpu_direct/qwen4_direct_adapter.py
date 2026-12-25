@@ -727,6 +727,7 @@ class Qwen4DirectAdapter:
     def run_prefill_step(self, args: Any) -> Any:
         """Execute full 40-layer Direct Prefill step and mark Decode pinned SRAM weights dirty."""
         assert self.prefill_engine is not None, "DirectQwen4PrefillEngine not initialized"
+        torch.hpu.synchronize()
         stats = self.prefill_engine.run_prefill_step(args)
         self.decode_engine.mark_sram_weights_dirty()
         return stats
@@ -772,6 +773,7 @@ class Qwen4DirectAdapter:
         v = int(self._lm_head_f8.shape[0])
         if out_logits is None:
             out_logits = torch.empty((m, v), dtype=torch.bfloat16, device=hidden.device)
+        torch.hpu.synchronize()
         if m <= 64:
             self.decode_engine.run_lm_head(
                 _hpu_ptr(hidden),

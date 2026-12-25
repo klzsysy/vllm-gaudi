@@ -58,6 +58,29 @@ def offline_model_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return model_dir
 
 
+@pytest.fixture(scope="module")
+def offline_long_model_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Create a tiny local OPT config supporting 64K context for idle prefill batching tests."""
+    model_dir = tmp_path_factory.mktemp("offline_opt_long")
+    cfg = {
+        "architectures": ["OPTForCausalLM"],
+        "model_type": "opt",
+        "vocab_size": 1024,
+        "hidden_size": 64,
+        "num_attention_heads": 2,
+        "num_hidden_layers": 2,
+        "ffn_dim": 128,
+        "max_position_embeddings": 65536,
+        "word_embed_proj_dim": 64,
+        "do_layer_norm_before": True,
+        "eos_token_id": 2,
+        "bos_token_id": 2,
+        "pad_token_id": 1,
+    }
+    (model_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    return model_dir
+
+
 def _make_scheduler(
     cls,
     model_dir: Path,
@@ -65,6 +88,8 @@ def _make_scheduler(
     max_num_batched_tokens: int = MNBT,
     max_model_len: int = 4096,
     max_num_seqs: int = 16,
+    block_size: int = BLOCK_SIZE,
+    num_blocks: int = 2048,
 ):
     model_config = ModelConfig(
         model=str(model_dir),
@@ -83,7 +108,7 @@ def _make_scheduler(
         watermark=0.0,
     )
     cache_config = CacheConfig(
-        block_size=BLOCK_SIZE,
+        block_size=block_size,
         cache_dtype="auto",
         enable_prefix_caching=False,
     )
@@ -94,7 +119,6 @@ def _make_scheduler(
         device_config=DeviceConfig("cpu"),
         parallel_config=ParallelConfig(),
     )
-    num_blocks = 2048
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
@@ -102,7 +126,7 @@ def _make_scheduler(
             KVCacheGroup.from_layers({
                 "layer": FullAttentionManager.layer_config(
                     AttentionSpec(
-                        block_size=BLOCK_SIZE,
+                        block_size=block_size,
                         num_kv_heads=1,
                         head_size=1,
                         dtype=torch.float32,
@@ -115,15 +139,17 @@ def _make_scheduler(
     return cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        block_size=BLOCK_SIZE,
+        block_size=block_size,
         collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
 
 
-def _make_requests(*prompt_lens: int, max_tokens: int = 16, prefix: str = "r") -> list[Request]:
+def _make_requests(
+    *prompt_lens: int, max_tokens: int = 16, prefix: str = "r", block_size: int = BLOCK_SIZE
+) -> list[Request]:
     init_none_hash(sha256)
-    hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
+    hasher = get_request_block_hasher(block_size, sha256)
     reqs: list[Request] = []
     for i, length in enumerate(prompt_lens):
         params = SamplingParams(ignore_eos=True, max_tokens=max_tokens)
@@ -148,6 +174,10 @@ def _clear_hpu_sched_envs(monkeypatch):
         "VLLM_HPU_PREFILL_SCHEDULE_INTERVAL",
         "VLLM_HPU_PREFILL_CHUNK_ALIGN",
         "VLLM_HPU_PREFILL_CHUNK_CAP",
+        "VLLM_HPU_IDLE_PREFILL_BATCHING",
+        "VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET",
+        "VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP",
+        "VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -429,3 +459,279 @@ def test_tiny_continuation_tail_waits_proportionally_not_full_interval(
     assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1}
     assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 9}
     assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1}
+
+
+def _set_qwen4_idle_prefill_envs(
+    monkeypatch: pytest.MonkeyPatch, *, enabled: str = "1"
+) -> None:
+    monkeypatch.setenv("VLLM_HPU_IDLE_PREFILL_BATCHING", enabled)
+    monkeypatch.setenv("VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET", "16384")
+    monkeypatch.setenv("VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP", "4")
+    monkeypatch.setenv("VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP", "16384")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_CAP", "8192")
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_SCHEDULE_INTERVAL", "4")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_ALIGN", "128")
+    monkeypatch.setenv("VLLM_HPU_MIN_PREFILL_CHUNK", "2048")
+
+
+def test_idle_prefill_batching_c1_runs_16384_chunks(
+    monkeypatch: pytest.MonkeyPatch, offline_long_model_dir: Path
+):
+    """Single idle prefill expands to 1x16384 when no active decodes exist."""
+    _set_qwen4_idle_prefill_envs(monkeypatch, enabled="1")
+    sched = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_long_model_dir,
+        max_num_batched_tokens=16384,
+        max_model_len=65536,
+        max_num_seqs=12,
+        block_size=128,
+        num_blocks=2048,
+    )
+    for req in _make_requests(32768, max_tokens=20, block_size=128):
+        sched.add_request(req)
+
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 16384}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 16384}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1}
+    assert sched.max_num_scheduled_tokens == 16384
+
+
+def test_idle_prefill_batching_c2_runs_2x8192_in_lockstep(
+    monkeypatch: pytest.MonkeyPatch, offline_long_model_dir: Path
+):
+    """C=2 idle prefills share the 16384 budget as optimal 2x8192 chunks and enter decode together."""
+    _set_qwen4_idle_prefill_envs(monkeypatch, enabled="1")
+    sched = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_long_model_dir,
+        max_num_batched_tokens=16384,
+        max_model_len=65536,
+        max_num_seqs=12,
+        block_size=128,
+        num_blocks=2048,
+    )
+    for req in _make_requests(32768, 32768, max_tokens=20, block_size=128):
+        sched.add_request(req)
+
+    for _ in range(4):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 8192, "r1": 8192}
+    # Both finish simultaneously -> immediate BS=2 decode with zero INTERVAL=4 stall.
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1}
+
+
+def test_idle_prefill_batching_c4_4k_and_short_tails_single_step(
+    monkeypatch: pytest.MonkeyPatch, offline_long_model_dir: Path
+):
+    """C=4x4096 completes in a single 16384-token step; short tails (< min_chunk) are never rejected."""
+    _set_qwen4_idle_prefill_envs(monkeypatch, enabled="1")
+    sched = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_long_model_dir,
+        max_num_batched_tokens=16384,
+        max_model_len=65536,
+        max_num_seqs=12,
+        block_size=128,
+        num_blocks=2048,
+    )
+    for req in _make_requests(4096, 4096, 4096, 4096, max_tokens=20, block_size=128):
+        sched.add_request(req)
+
+    assert dict(sched.schedule().num_scheduled_tokens) == {
+        "r0": 4096,
+        "r1": 4096,
+        "r2": 4096,
+        "r3": 4096,
+    }
+    assert dict(sched.schedule().num_scheduled_tokens) == {
+        "r0": 1,
+        "r1": 1,
+        "r2": 1,
+        "r3": 1,
+    }
+
+    # Verify short requests/tails (< min_prefill_chunk=2048) all join cleanly in 1 step.
+    sched_tail = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_long_model_dir,
+        max_num_batched_tokens=16384,
+        max_model_len=65536,
+        max_num_seqs=12,
+        block_size=128,
+        num_blocks=2048,
+    )
+    for req in _make_requests(1300, 1300, 1300, 1300, max_tokens=20, block_size=128):
+        sched_tail.add_request(req)
+    assert dict(sched_tail.schedule().num_scheduled_tokens) == {
+        "r0": 1300,
+        "r1": 1300,
+        "r2": 1300,
+        "r3": 1300,
+    }
+
+
+def test_idle_prefill_batching_c4_32k_lockstep_alternation(
+    monkeypatch: pytest.MonkeyPatch, offline_long_model_dir: Path
+):
+    """C=4x32K alternates [r0,r1] -> [r2,r3] -> [r0,r1] -> [r2,r3] in lockstep to the end."""
+    _set_qwen4_idle_prefill_envs(monkeypatch, enabled="1")
+    sched = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_long_model_dir,
+        max_num_batched_tokens=16384,
+        max_model_len=65536,
+        max_num_seqs=12,
+        block_size=128,
+        num_blocks=2048,
+    )
+    for req in _make_requests(32768, 32768, 32768, 32768, max_tokens=20, block_size=128):
+        sched.add_request(req)
+
+    # Lockstep 2x8K waves: all 4 requests advance 0 -> 8K -> 16K -> 24K before any enters decode.
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 8192, "r1": 8192}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r2": 8192, "r3": 8192}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 8192, "r1": 8192}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r2": 8192, "r3": 8192}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 8192, "r1": 8192}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r2": 8192, "r3": 8192}
+    # Step 6: r0 & r1 finish their final 8192 chunk and transition to active decode.
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 8192, "r1": 8192}
+
+    # Immediately upon active decode, INTERVAL=4 + max_prefills=1 + budget=8320 takes over.
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1, "r2": 8192}
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 1, "r1": 1, "r2": 1}
+    assert dict(sched.schedule().num_scheduled_tokens) == {
+        "r0": 1,
+        "r1": 1,
+        "r2": 1,
+        "r3": 8192,
+    }
+    assert dict(sched.schedule().num_scheduled_tokens) == {
+        "r0": 1,
+        "r1": 1,
+        "r2": 1,
+        "r3": 1,
+    }
+
+
+def test_idle_prefill_batching_active_decode_reverts_to_p1_caps(
+    monkeypatch: pytest.MonkeyPatch, offline_long_model_dir: Path
+):
+    """Any active decode immediately reverts budget=8320, max_prefills=1, chunk_cap=8192, INTERVAL=4."""
+    _set_qwen4_idle_prefill_envs(monkeypatch, enabled="1")
+    sched = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_long_model_dir,
+        max_num_batched_tokens=16384,
+        max_model_len=65536,
+        max_num_seqs=12,
+        block_size=128,
+        num_blocks=2048,
+    )
+    r0 = _make_requests(4096, max_tokens=40, prefix="a", block_size=128)[0]
+    sched.add_request(r0)
+
+    # r0 prefills while idle, then accrues 3 decode steps (full INTERVAL=4 credit).
+    assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 4096}
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 1}
+
+    # Two new 16K prompts arrive while a0 is actively decoding.
+    b0, b1 = _make_requests(16384, 16384, max_tokens=40, prefix="b", block_size=128)
+    sched.add_request(b0)
+    sched.add_request(b1)
+
+    # Release step: MUST cap to single 8192 chunk (not 16384, not b0+b1) and restore base budget.
+    s_rel = dict(sched.schedule().num_scheduled_tokens)
+    assert s_rel == {"a0": 1, "b0": 8192}
+    assert sched.max_num_scheduled_tokens == 16384
+
+    # INTERVAL=4 strictly enforces 3 decode-only steps before b0's second 8192 chunk.
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 1}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 1, "b0": 8192}
+
+    # Even with two short waiting prompts, max_prefills=1 admits only 1 per release step.
+    for _ in range(3):
+        assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 1, "b0": 1}
+    assert dict(sched.schedule().num_scheduled_tokens) == {"a0": 1, "b0": 1, "b1": 8192}
+
+
+def test_idle_prefill_batching_waiting_unadmittable_zero_deadlock_fallback(
+    monkeypatch: pytest.MonkeyPatch, offline_long_model_dir: Path
+):
+    """When KV pressure blocks admitting waiting requests, retry clears waiting_reserve with zero deadlock."""
+    _set_qwen4_idle_prefill_envs(monkeypatch, enabled="1")
+    # block_size=128: r0(9216) and r1(9216) take 64 blocks each on step 0 (128 blocks total).
+    # With num_blocks=160, only 32 blocks (4096 tokens) remain free:
+    # waiting r2(16384) & r3(16384) need 64 blocks (8192 tokens) each and cannot be admitted,
+    # while running r0 & r1 only need 8 blocks (1024 tokens) each to finish!
+    sched = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_long_model_dir,
+        max_num_batched_tokens=16384,
+        max_model_len=65536,
+        max_num_seqs=12,
+        block_size=128,
+        num_blocks=160,
+    )
+    for req in _make_requests(9216, 9216, 16384, 16384, max_tokens=20, block_size=128):
+        sched.add_request(req)
+
+    # Step 0: r0(8192) + r1(8192) allocated (128 blocks used, 32 blocks free).
+    assert dict(sched.schedule().num_scheduled_tokens) == {"r0": 8192, "r1": 8192}
+
+    # Step 1: waiting_reserve=16384 initially defers r0/r1, waiting r2 fails KV allocation
+    # (needs 64 blocks > 32 free), fallback clears waiting_reserve and retries -> r0 & r1 finish!
+    s1 = sched.schedule()
+    assert s1.total_num_scheduled_tokens > 0
+    assert dict(s1.num_scheduled_tokens) == {"r0": 1024, "r1": 1024}
+    assert sched.max_num_scheduled_tokens == 16384
+
+
+def test_idle_prefill_batching_disabled_matches_pure_p1(
+    monkeypatch: pytest.MonkeyPatch, offline_long_model_dir: Path
+):
+    """VLLM_HPU_IDLE_PREFILL_BATCHING=0 reverts 100% identically to pure P1 scheduling."""
+    # Baseline pure P1 (no IDLE_* env vars set)
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_CAP", "8192")
+    monkeypatch.setenv("VLLM_HPU_MAX_PREFILLS_PER_STEP", "1")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_SCHEDULE_INTERVAL", "4")
+    monkeypatch.setenv("VLLM_HPU_PREFILL_CHUNK_ALIGN", "128")
+    monkeypatch.setenv("VLLM_HPU_MIN_PREFILL_CHUNK", "2048")
+    p1_sched = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_long_model_dir,
+        max_num_batched_tokens=8320,
+        max_model_len=65536,
+        max_num_seqs=12,
+        block_size=128,
+        num_blocks=2048,
+    )
+    for req in _make_requests(16384, 16384, 16384, max_tokens=20, block_size=128):
+        p1_sched.add_request(req)
+    p1_trace = [dict(p1_sched.schedule().num_scheduled_tokens) for _ in range(12)]
+
+    # Explicitly disabled IDLE_PREFILL_BATCHING=0 with idle budgets populated
+    _set_qwen4_idle_prefill_envs(monkeypatch, enabled="0")
+    off_sched = _make_scheduler(
+        HPUAsyncScheduler,
+        offline_long_model_dir,
+        max_num_batched_tokens=8320,
+        max_model_len=65536,
+        max_num_seqs=12,
+        block_size=128,
+        num_blocks=2048,
+    )
+    for req in _make_requests(16384, 16384, 16384, max_tokens=20, block_size=128):
+        off_sched.add_request(req)
+    off_trace = [dict(off_sched.schedule().num_scheduled_tokens) for _ in range(12)]
+
+    assert off_trace == p1_trace
+    assert off_trace[0] == {"r0": 8192}
+    assert off_trace[1] == {"r0": 8192}
+    assert off_trace[2] == {"r0": 1}

@@ -31,10 +31,19 @@ if TYPE_CHECKING:
     VLLM_HPU_MAX_PREFILLS_PER_STEP: str = ""
     VLLM_HPU_PREFILL_SCHEDULE_INTERVAL: str = ""
     VLLM_HPU_PREFILL_CHUNK_ALIGN: str = ""
+    VLLM_HPU_PREFILL_CHUNK_CAP: str = ""
+    VLLM_HPU_IDLE_PREFILL_BATCHING: bool = False
+    VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET: str = "0"
+    VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP: str = "0"
+    VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP: str = "0"
     VLLM_QWEN4_QSA_PREFILL_MODE: str = "tilemax"
     VLLM_QWEN4_QSA_TILEMAX_QTILE: int = 128
     VLLM_QWEN4_QSA_TILEMAX_MSEL: int = 768
     VLLM_QWEN4_MOE_TRANSPOSED: bool = True
+    VLLM_QWEN4_MOE_SINGLE_STAGE: bool = False
+    VLLM_QWEN4_PREFILL_CHAIN: bool = True
+    VLLM_QWEN4_MULTI_PREFILL: bool = True
+    VLLM_QWEN4_PREFIX_L2_THP: bool = False
 
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
@@ -184,6 +193,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HPU_PREFILL_CHUNK_CAP":
     lambda: os.environ.get("VLLM_HPU_PREFILL_CHUNK_CAP", ""),
 
+    # Decode-aware dynamic idle prefill batching (Phase 13 P2):
+    # When enabled ("1") and no active decode requests exist, expand per-step prefill token
+    # budget and request concurrency (e.g. 16384 total: 1x16K for C=1, 2x8K or 4x4K for C>=2)
+    # with lockstep least-computed-first progression. Immediately reverts to active-decode caps
+    # (chunk_cap + 128, VLLM_HPU_MAX_PREFILLS_PER_STEP, VLLM_HPU_PREFILL_SCHEDULE_INTERVAL)
+    # as soon as any active decode request exists. Set "0" (default) to keep pure P1 behavior.
+    "VLLM_HPU_IDLE_PREFILL_BATCHING":
+    lambda: os.environ.get("VLLM_HPU_IDLE_PREFILL_BATCHING", "0").strip().lower() in ("1", "true", "on", "yes"),
+    # Per-step token budget when idle prefill batching is active (integer, "0" = do not override).
+    "VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET":
+    lambda: os.environ.get("VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET", "0"),
+    # Max distinct prefill requests per step when idle prefill batching is active ("0" = inherit).
+    "VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP":
+    lambda: os.environ.get("VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP", "0"),
+    # Single-request prefill chunk cap when exactly 1 pending prefill exists and no active decodes
+    # exist ("0" = inherit VLLM_HPU_PREFILL_CHUNK_CAP; multi-prefill steps still use CHUNK_CAP).
+    "VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP":
+    lambda: os.environ.get("VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP", "0"),
+
     # Qwen4 QSA long-context (>16K) prefill selection mode:
     # - "tilemax" (default, calibrated on Gaudi2 64K-256K: 1.44-1.64x faster, 9/9 3-NIAH,
     #   40% lower KL than Q_TILE=256/M_sel=640) pools indexer scores per query tile and attends
@@ -214,6 +242,35 @@ environment_variables: dict[str, Callable[[], Any]] = {
     lambda: os.environ.get("VLLM_QWEN4_DIRECT_ENGINE", "1").strip().lower() not in ("0", "false"),
     "VLLM_QWEN4_DIRECT_PREFILL":
     lambda: os.environ.get("VLLM_QWEN4_DIRECT_PREFILL", "1").strip().lower() not in ("0", "false"),
+    # Phase 13 P2: Merge multiple co-scheduled Qwen4 Direct Prefill requests (including
+    # continuation chunks and sparse-prefix-cache resumed requests) into one [bs, seq] batch.
+    "VLLM_QWEN4_MULTI_PREFILL":
+    lambda: os.environ.get("VLLM_QWEN4_MULTI_PREFILL", "1").strip().lower() not in ("0", "false"),
+    # Phase 13 P2.3: Optional single-stage 48 MiB SRAM fused MoE (2x12MiB active-expert weight banks +
+    # 2x2304-row aliased activation sub-slots; eliminates gu_bf16/act_fp8/y2_bf16 HBM traffic and saves
+    # >1.16 GiB HBM scratch at T=32K). Defaults to "0" (2-stage 44 MiB Rolling-SRAM MoE, ~8.7-9.1 ms faster
+    # per 8K chunk across 8K..256K); set to "1" as a lossless HBM scratch-saving option.
+    "VLLM_QWEN4_MOE_SINGLE_STAGE":
+    lambda: os.environ.get("VLLM_QWEN4_MOE_SINGLE_STAGE", "0").strip().lower() in ("1", "true"),
+    # Phase 13 P2.2: Zero-drain submit_chain_async prefill chaining across layers (~581 -> 41 Host syncs/step).
+    # Set to "0" to fall back to per-module synchronous execution.
+    "VLLM_QWEN4_PREFILL_CHAIN":
+    lambda: os.environ.get("VLLM_QWEN4_PREFILL_CHAIN", "1").strip().lower() not in ("0", "false"),
+    # Optional 0-LUT 4-chunk associative parallel prefix scan for DirectSramGdnPrefill
+    # (cuts T=8192 Phase 2 serial MME<->FENCE3<->TPC recurrence depth 4x from 64 -> 16 steps
+    # and speeds up Phase 2 recurrence 2.11x in 10 TB/s SRAM with cos_out=0.99999997; defaults
+    # to "0" per Gaudi2 silicon A/B gating because v10 3-slot streaming overlap hides 1-step
+    # recurrence without the 2-level binary-tree precompute work, ~0.7 ms faster across 30L).
+    "VLLM_QWEN4_GDN_SCAN4":
+    lambda: os.environ.get("VLLM_QWEN4_GDN_SCAN4", "0").strip().lower() in ("1", "true"),
+
+    # Opt-in 2 MiB THP (MADV_HUGEPAGE) for Qwen4 L2 Host RAM prefix slabs.
+    # Defaults to "0" (MADV_NOHUGEPAGE + 4 KiB page touch) to prevent multi-second
+    # synchronous kernel compaction stalls (compact_stall) under fragmented host
+    # page cache when transparent_hugepage/defrag=madvise; set to "1" to restore
+    # legacy MADV_HUGEPAGE allocation for comparison/fallback.
+    "VLLM_QWEN4_PREFIX_L2_THP":
+    lambda: os.environ.get("VLLM_QWEN4_PREFIX_L2_THP", "0").strip().lower() in ("1", "true", "on", "yes"),
 }
 
 # end-env-vars-definition

@@ -37,7 +37,16 @@ class DirectFp8Dense {
   DirectDenseRunStats run_linear_fp8(
       uint64_t x_bf16_addr, uint64_t w_fp8_addr, uint64_t w_scale_addr,
       uint64_t out_bf16_addr, uint32_t M, uint32_t K, uint32_t N,
-      float extra_scale = 1.0f, float fp8_max = 224.0f, bool linear_f8 = false);
+      float extra_scale = 1.0f, float fp8_max = 224.0f, bool linear_f8 = false) {
+    return run_linear_fp8_chained(x_bf16_addr, w_fp8_addr, w_scale_addr,
+                                  out_bf16_addr, M, K, N, extra_scale, fp8_max,
+                                  linear_f8, nullptr);
+  }
+  DirectDenseRunStats run_linear_fp8_chained(
+      uint64_t x_bf16_addr, uint64_t w_fp8_addr, uint64_t w_scale_addr,
+      uint64_t out_bf16_addr, uint32_t M, uint32_t K, uint32_t N,
+      float extra_scale, float fp8_max, bool linear_f8,
+      DirectChainSink* sink);
 
   // 3-Engine (5xEDMA || 2xMME || 24xTPC) Ping-Pong FP8 Dense Linear from pre-quantized HBM FP8 input!
   // Eliminates quant_rows TPC kernel completely when upstream op (e.g. fused HC) already wrote x_fp8 + x_sc!
@@ -45,7 +54,16 @@ class DirectFp8Dense {
       uint64_t x_fp8_addr, uint64_t x_sc_addr,
       uint64_t w_fp8_addr, uint64_t w_scale_addr,
       uint64_t out_bf16_addr, uint32_t M, uint32_t K, uint32_t N,
-      float extra_scale = 1.0f, float fp8_max = 224.0f);
+      float extra_scale = 1.0f, float fp8_max = 224.0f) {
+    return run_linear_fp8_prequant_chained(x_fp8_addr, x_sc_addr, w_fp8_addr,
+                                           w_scale_addr, out_bf16_addr, M, K, N,
+                                           extra_scale, fp8_max, nullptr);
+  }
+  DirectDenseRunStats run_linear_fp8_prequant_chained(
+      uint64_t x_fp8_addr, uint64_t x_sc_addr,
+      uint64_t w_fp8_addr, uint64_t w_scale_addr,
+      uint64_t out_bf16_addr, uint32_t M, uint32_t K, uint32_t N,
+      float extra_scale, float fp8_max, DirectChainSink* sink);
 
   // 2-Slot SRAM Ping-Pong FP8 Dense Linear + SharedExpert Sigmoid-Gated Residual Add!
   //   out[M, N] = routed_out[M, N] + sigmoid(se_gate[M, 1]) * (x[M, K] @ W[N, K]^T)
@@ -83,7 +101,26 @@ class DirectFp8Dense {
       float eps = 1e-6f, float fp8_max = 224.0f,
       uint64_t out_fp8_addr = 0, uint64_t out_sc_addr = 0,
       bool write_bf16 = true, bool native_f8 = true,
-      bool w_up_sc_is_bf16 = false);
+      bool w_up_sc_is_bf16 = false) {
+    return run_hc_combine_and_mix_chained(
+        hyper_addr, prev_out_addr, prev_inj_addr, hc_norm_w_p1_addr,
+        w_di_fp8_addr, w_di_sc_addr, w_up_fp8_addr, w_up_sc_addr,
+        mixed_out_addr, inj_out_addr, T, has_prev, use_combine, eps, fp8_max,
+        out_fp8_addr, out_sc_addr, write_bf16, native_f8, w_up_sc_is_bf16,
+        nullptr);
+  }
+  DirectDenseRunStats run_hc_combine_and_mix_chained(
+      uint64_t hyper_addr, uint64_t prev_out_addr, uint64_t prev_inj_addr,
+      uint64_t hc_norm_w_p1_addr,
+      uint64_t w_di_fp8_addr, uint64_t w_di_sc_addr,
+      uint64_t w_up_fp8_addr, uint64_t w_up_sc_addr,
+      uint64_t mixed_out_addr, uint64_t inj_out_addr,
+      uint32_t T, bool has_prev, bool use_combine,
+      float eps, float fp8_max,
+      uint64_t out_fp8_addr, uint64_t out_sc_addr,
+      bool write_bf16, bool native_f8,
+      bool w_up_sc_is_bf16,
+      DirectChainSink* sink);
 
   // Kernel address accessors for DirectQwen4DecodeEngine / DirectQwen4Prefill plan fusion
   uint64_t k_quant_rows() const { return k_quant_rows_; }
@@ -129,8 +166,12 @@ class DirectFp8Dense {
   uint64_t k_hc_gate_mix_ = 0;
   uint64_t k_hc_gate_mix_q_ = 0;
 
+  struct CachedDensePlan {
+    std::vector<std::unique_ptr<DirectPlan>> waves;
+    std::vector<const DirectPlan*> run_ptrs;
+  };
   uint64_t cache_gen_ = 0;
-  std::unordered_map<DensePlanKey, std::unique_ptr<DirectPlan>, DensePlanKeyHash> plan_cache_;
+  std::unordered_map<DensePlanKey, CachedDensePlan, DensePlanKeyHash> plan_cache_;
 };
 
 }  // namespace vllm_direct

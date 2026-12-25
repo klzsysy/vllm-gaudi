@@ -99,13 +99,14 @@ void DirectSramQsaPrefill::prewarm_mme_shapes() {
   p_pv_b2_  = &rt_.mme_cache().get({1024, 1024, 256, MmeDtype::FP8_E4M3, MmeDtype::BF16, false, false, 7, 7, 2});
 }
 
-DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax(
+DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax_chained(
     uint64_t q_idx_addr, uint64_t comp_addr, uint64_t bt_addr,
     uint64_t tile_loc0_addr, uint64_t tile_end_g_addr,
     uint64_t out_gids_addr, uint64_t out_slots_addr,
     uint32_t B, uint32_t n_tiles, uint32_t q_tile, uint32_t m_sel,
     uint32_t active_blks, uint32_t max_blocks, uint32_t num_blks_cap,
-    uint32_t gpb, uint32_t total_grps_cap, bool is_packed) {
+    uint32_t gpb, uint32_t total_grps_cap, bool is_packed,
+    DirectChainSink* sink) {
   using Clock = std::chrono::steady_clock;
   auto t0 = Clock::now();
   DirectQsaRunStats stats{};
@@ -129,7 +130,11 @@ DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax(
     stats.build_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
     stats.num_waves = static_cast<uint32_t>(iit->second.waves.size());
     stats.cache_hit = true;
-    rt_.run_chain(iit->second.run_ptrs);
+    if (sink) {
+      sink->push_cached_chain(iit->second.run_ptrs);
+    } else {
+      rt_.run_chain(iit->second.run_ptrs);
+    }
     auto t2 = Clock::now();
     stats.exec_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
     stats.total_us = std::chrono::duration<double, std::micro>(t2 - t0).count();
@@ -167,7 +172,7 @@ DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax(
   if (tscores_bytes <= 12ull * MiB && sram.scratch_free() >= tscores_bytes + 512ull) {
     tile_scores_addr = sram.alloc(tscores_bytes, 256);
   } else {
-    tile_scores_addr = rt_.ensure_data_scratch_hbm(tscores_bytes);
+    tile_scores_addr = rt_.ensure_data_scratch_hbm(std::max<uint64_t>(tscores_bytes, 112ull * MiB));
   }
 
   CachedSdpaPlan cp;
@@ -350,7 +355,7 @@ DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax(
   const bool use_cache = (mut_ptrs.size() <= 16u) && (rt_.hbm_cache_free() >= idx_need);
   if (use_cache) {
     DirectPlan::finalize_batch_mode(rt_, mut_ptrs, DirectPlan::AllocMode::CACHE);
-  } else {
+  } else if (!sink) {
     rt_.reset_hbm_scratch();
     DirectPlan::finalize_batch(rt_, mut_ptrs, /*transient=*/true);
   }
@@ -361,9 +366,17 @@ DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax(
 
   if (use_cache) {
     auto [ins_it, _] = idx_cache_.emplace(ik, std::move(cp));
-    rt_.run_chain(ins_it->second.run_ptrs);
+    if (sink) {
+      sink->push_cached_chain(ins_it->second.run_ptrs);
+    } else {
+      rt_.run_chain(ins_it->second.run_ptrs);
+    }
   } else {
-    rt_.run_chain(cp.run_ptrs);
+    if (sink) {
+      sink->finalize_and_push_transient_batch(cp.waves);
+    } else {
+      rt_.run_chain(cp.run_ptrs);
+    }
   }
 
   auto t2 = Clock::now();
@@ -372,13 +385,14 @@ DirectQsaRunStats DirectSramQsaPrefill::run_indexer_tilemax(
   return stats;
 }
 
-DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8(
+DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8_chained(
     uint64_t q_addr, uint64_t tile_slots_addr, uint64_t tile_gids_addr,
     uint64_t q_pos_addr, uint64_t fp8_k_addr, uint64_t fp8_v_addr,
     uint64_t d_scale_k_addr, uint64_t d_scale_v_addr, uint64_t out_addr,
     uint32_t total_tiles, uint32_t q_tile, uint32_t m_sel,
     uint32_t sh_grps, float attn_scale,
-    uint64_t kv_blk_sc_addr, uint32_t num_blks_p1) {
+    uint64_t kv_blk_sc_addr, uint32_t num_blks_p1,
+    DirectChainSink* sink) {
   using Clock = std::chrono::steady_clock;
   auto t0 = Clock::now();
   DirectQsaRunStats stats{};
@@ -407,14 +421,20 @@ DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8(
     stats.build_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
     stats.num_waves = static_cast<uint32_t>(it->second.waves.size());
     stats.cache_hit = true;
-    rt_.run_chain(it->second.run_ptrs);
+    if (sink) {
+      sink->push_cached_chain(it->second.run_ptrs);
+    } else {
+      rt_.run_chain(it->second.run_ptrs);
+    }
     auto t2 = Clock::now();
     stats.exec_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
     stats.total_us = std::chrono::duration<double, std::micro>(t2 - t0).count();
     return stats;
   }
 
-  if (rt_.ensure_hbm_cache_headroom(4ull * 1024ull * 1024ull)) {
+  const bool evicted_sdpa = sink ? sink->ensure_cache_headroom_safe(4ull * 1024ull * 1024ull)
+                                 : rt_.ensure_hbm_cache_headroom(4ull * 1024ull * 1024ull);
+  if (evicted_sdpa) {
     idx_cache_.clear();
     sdpa_cache_.clear();
     cache_gen_ = rt_.hbm_cache_gen();
@@ -680,7 +700,11 @@ DirectQsaRunStats DirectSramQsaPrefill::run_sparse_sdpa_fp8(
 
   CachedSdpaPlan cp{std::move(waves), std::move(run_ptrs)};
   auto [ins_it, _] = sdpa_cache_.emplace(ck, std::move(cp));
-  rt_.run_chain(ins_it->second.run_ptrs);
+  if (sink) {
+    sink->push_cached_chain(ins_it->second.run_ptrs);
+  } else {
+    rt_.run_chain(ins_it->second.run_ptrs);
+  }
 
   auto t2 = Clock::now();
   stats.exec_us = std::chrono::duration<double, std::micro>(t2 - t1).count();

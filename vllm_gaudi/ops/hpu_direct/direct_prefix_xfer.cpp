@@ -19,6 +19,7 @@ namespace vllm_direct {
 
 namespace {
 
+constexpr uint64_t k4KiB = 4ull * 1024ull;
 constexpr uint64_t k2MiB = 2ull * 1024ull * 1024ull;
 
 inline uint64_t align_up_64(uint64_t x, uint64_t a) {
@@ -84,6 +85,19 @@ bool parse_pmmu_env() {
     return false;
   }
   return true;
+}
+
+bool parse_l2_thp_env() {
+  const char* env = std::getenv("VLLM_QWEN4_PREFIX_L2_THP");
+  if (!env || env[0] == '\0') return false;
+  if ((env[0] == '1' && env[1] == '\0') ||
+      std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0 ||
+      std::strcmp(env, "True") == 0 || std::strcmp(env, "on") == 0 ||
+      std::strcmp(env, "ON") == 0 || std::strcmp(env, "yes") == 0 ||
+      std::strcmp(env, "YES") == 0) {
+    return true;
+  }
+  return false;
 }
 
 void push_pdma_coalesced(std::vector<DirectRuntime::PdmaAsyncCopy>& vec,
@@ -288,13 +302,27 @@ DirectPrefixTransfer::L2HostSlab DirectPrefixTransfer::alloc_l2_slab(size_t raw_
   const uintptr_t aligned_u = (raw_u + (k2MiB - 1u)) & ~uintptr_t(k2MiB - 1u);
   auto* aligned_ptr = reinterpret_cast<uint8_t*>(aligned_u);
 
+  const bool use_thp = parse_l2_thp_env();
+  if (use_thp) {
 #ifdef MADV_HUGEPAGE
-  (void)madvise(aligned_ptr, static_cast<size_t>(mapped_bytes), MADV_HUGEPAGE);
+    (void)madvise(aligned_ptr, static_cast<size_t>(mapped_bytes), MADV_HUGEPAGE);
 #endif
-  // Single-thread touch 1 byte per 2 MiB THP page (never stalls foreground with thread spawns).
-  volatile uint8_t* vp = aligned_ptr;
-  for (uint64_t off = 0; off < mapped_bytes; off += k2MiB) {
-    vp[off] = 0;
+    // Opt-in legacy THP path: touch 1 byte per 2 MiB page.
+    volatile uint8_t* vp = aligned_ptr;
+    for (uint64_t off = 0; off < mapped_bytes; off += k2MiB) {
+      vp[off] = 0;
+    }
+  } else {
+#ifdef MADV_NOHUGEPAGE
+    // Prevent synchronous kernel THP compaction stalls (compact_stall) under
+    // fragmented page cache even when host transparent_hugepage/enabled=always.
+    (void)madvise(aligned_ptr, static_cast<size_t>(mapped_bytes), MADV_NOHUGEPAGE);
+#endif
+    // Populate 4 KiB page tables prior to hlthunk_host_memory_map() pinning.
+    volatile uint8_t* vp = aligned_ptr;
+    for (uint64_t off = 0; off < mapped_bytes; off += k4KiB) {
+      vp[off] = 0;
+    }
   }
 
   uint64_t dev_va = 0ull;

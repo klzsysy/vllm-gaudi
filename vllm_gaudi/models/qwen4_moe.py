@@ -7459,20 +7459,29 @@ class HpuQwen4MoeModel(nn.Module):
             return sample_out
 
         # ---- 2. Direct 40L Prefill fast path (Unified FP8 KV or legacy shadow) ----
-        if adapter.prefill_engine is None:
+        if adapter.prefill_engine is None or num_tokens < 1:
             return None
-        if not (1 <= num_tokens <= adapter.max_prefill_tokens):
+        bsz, target_seq = int(qsa_pos.shape[0]), int(qsa_pos.shape[1])
+        q_lens_cpu = getattr(attn_metadata, "ple_query_lens_cpu", None)
+        ctx_lens_cpu = getattr(attn_metadata, "qsa_context_lens_cpu", None)
+        q_lens_list = q_lens_cpu.reshape(-1).tolist() if q_lens_cpu is not None else None
+        real_tokens = (
+            sum(max(0, int(x)) for x in q_lens_list[:bsz])
+            if (q_lens_list is not None and len(q_lens_list) >= bsz)
+            else int(num_tokens)
+        )
+        if real_tokens > adapter.max_prefill_tokens:
             logger.warning_once(
-                "Qwen4 Direct Prefill skipped: num_tokens=%d exceeds adapter.max_prefill_tokens=%d "
-                "(set VLLM_HPU_PREFILL_CHUNK_CAP >= max_num_batched_tokens to avoid Stage 0 fallback).",
+                "Qwen4 Direct Prefill skipped: run_t=%d (padded num_tokens=%d) exceeds "
+                "adapter.max_prefill_tokens=%d (set VLLM_HPU_PREFILL_CHUNK_CAP >= max_num_batched_tokens "
+                "to avoid Stage 0 fallback).",
+                real_tokens,
                 num_tokens,
                 adapter.max_prefill_tokens,
             )
             return None
         unified_fp8 = bool(getattr(adapter, "unified_fp8_kv", False))
-        q_lens_cpu = getattr(attn_metadata, "ple_query_lens_cpu", None)
-        ctx_lens_cpu = getattr(attn_metadata, "qsa_context_lens_cpu", None)
-        if q_lens_cpu is None or ctx_lens_cpu is None:
+        if q_lens_list is None or ctx_lens_cpu is None:
             return None
         if not unified_fp8:
             sh_valid_cpu = getattr(attn_metadata, "qsa_shadow_valid_cpu", None)
@@ -7489,10 +7498,8 @@ class HpuQwen4MoeModel(nn.Module):
             sh_bt = None
             sh_slots = None
 
-        bsz, target_seq = int(qsa_pos.shape[0]), int(qsa_pos.shape[1])
         if bsz * target_seq != num_tokens:
             return None
-        q_lens_list = q_lens_cpu.reshape(-1).tolist()
         ctx_lens_list = ctx_lens_cpu.reshape(-1).tolist()
         if len(q_lens_list) < bsz or len(ctx_lens_list) < bsz:
             return None
@@ -7537,13 +7544,17 @@ class HpuQwen4MoeModel(nn.Module):
         )
         matched_snap_entries: list[int] = []
         seqs = []
+        seq_spans: list[tuple[int, int]] = []
         for bi in range(bsz):
             ql = int(q_lens_list[bi])
             if ql <= 0:
                 continue
+            if ql > target_seq:
+                return None
             cl = int(ctx_lens_list[bi])
+            row_start = bi * target_seq
             s = adapter.ext.DirectPrefillSeq()
-            s.tok_offset = bi * target_seq
+            s.tok_offset = row_start
             s.tok_len = ql
             s.lpos_start = cl
             s.has_init = (
@@ -7575,35 +7586,116 @@ class HpuQwen4MoeModel(nn.Module):
                         s.snap_ckpt_base = int(snap_addr)
                         matched_snap_entries.append(int(snap_eid))
             seqs.append(s)
+            seq_spans.append((row_start, ql))
 
         if not seqs:
             return None
 
-        # When a single real sequence sits at offset 0, unpad trailing bucket tokens!
-        run_t = int(seqs[0].tok_len) if (len(seqs) == 1 and seqs[0].tok_offset == 0) else int(num_tokens)
-        ids_i32 = ids_src.reshape(-1)[:run_t].to(torch.int32).contiguous()
-        pos_i32 = (
-            positions[:, :run_t] if is_mrope3 else positions.reshape(-1)[:run_t]
-        ).to(torch.int32).contiguous()
-        slot_i32 = slot_map.reshape(-1)[:run_t].to(torch.int32).contiguous()
-        sh_slot_i32 = (
-            sh_slots.reshape(-1)[:run_t].to(torch.int32).contiguous()
-            if (not unified_fp8 and sh_slots is not None)
-            else None
-        )
-        emb_bf16 = inputs_embeds[:run_t].to(torch.bfloat16).contiguous() if use_embeds else None
-
-        alloc_fn = torch.zeros if run_t < num_tokens else torch.empty
-        sample_out = alloc_fn((num_tokens, self.config.hidden_size), dtype=torch.bfloat16, device=device)
-        multi_out = (
-            alloc_fn(
-                (num_tokens, self.config.hc_count * self.config.hidden_size),
-                dtype=torch.bfloat16,
-                device=device,
+        total_ql = sum(ql for _, ql in seq_spans)
+        if total_ql > adapter.max_prefill_tokens:
+            logger.warning_once(
+                "Qwen4 Direct Prefill skipped: run_t=%d (padded num_tokens=%d) exceeds "
+                "adapter.max_prefill_tokens=%d (set VLLM_HPU_PREFILL_CHUNK_CAP >= max_num_batched_tokens "
+                "to avoid Stage 0 fallback).",
+                total_ql,
+                num_tokens,
+                adapter.max_prefill_tokens,
             )
-            if self._return_mtp_multi_hidden
-            else None
-        )
+            return None
+
+        # Fast zero-copy path when single active sequence starts at row 0 or all rows are full;
+        # otherwise compact multi-sequence uneven spans into [run_t, ...] and scatter outputs back.
+        run_t = int(total_ql)
+        zero_copy = (total_ql == num_tokens) or (len(seqs) == 1 and seq_spans[0][0] == 0)
+        if zero_copy:
+            ids_i32 = ids_src.reshape(-1)[:run_t].to(torch.int32).contiguous()
+            pos_i32 = (
+                positions[:, :run_t] if is_mrope3 else positions.reshape(-1)[:run_t]
+            ).to(torch.int32).contiguous()
+            slot_i32 = slot_map.reshape(-1)[:run_t].to(torch.int32).contiguous()
+            sh_slot_i32 = (
+                sh_slots.reshape(-1)[:run_t].to(torch.int32).contiguous()
+                if (not unified_fp8 and sh_slots is not None)
+                else None
+            )
+            emb_bf16 = inputs_embeds[:run_t].to(torch.bfloat16).contiguous() if use_embeds else None
+
+            alloc_fn = torch.zeros if run_t < num_tokens else torch.empty
+            sample_out = alloc_fn(
+                (num_tokens, self.config.hidden_size), dtype=torch.bfloat16, device=device
+            )
+            multi_out = (
+                alloc_fn(
+                    (num_tokens, self.config.hc_count * self.config.hidden_size),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                if self._return_mtp_multi_hidden
+                else None
+            )
+            sample_target = sample_out
+            multi_target = multi_out
+        else:
+            compact_off = 0
+            for s, (_, ql) in zip(seqs, seq_spans):
+                s.tok_offset = compact_off
+                compact_off += ql
+            ids_flat = ids_src.reshape(-1)
+            ids_i32 = (
+                torch.cat([ids_flat[rs : rs + ql] for rs, ql in seq_spans], dim=0)
+                .to(torch.int32)
+                .contiguous()
+            )
+            if is_mrope3:
+                pos_i32 = (
+                    torch.cat([positions[:, rs : rs + ql] for rs, ql in seq_spans], dim=1)
+                    .to(torch.int32)
+                    .contiguous()
+                )
+            else:
+                pos_flat = positions.reshape(-1)
+                pos_i32 = (
+                    torch.cat([pos_flat[rs : rs + ql] for rs, ql in seq_spans], dim=0)
+                    .to(torch.int32)
+                    .contiguous()
+                )
+            slot_flat = slot_map.reshape(-1)
+            slot_i32 = (
+                torch.cat([slot_flat[rs : rs + ql] for rs, ql in seq_spans], dim=0)
+                .to(torch.int32)
+                .contiguous()
+            )
+            if not unified_fp8 and sh_slots is not None:
+                sh_flat = sh_slots.reshape(-1)
+                sh_slot_i32 = (
+                    torch.cat([sh_flat[rs : rs + ql] for rs, ql in seq_spans], dim=0)
+                    .to(torch.int32)
+                    .contiguous()
+                )
+            else:
+                sh_slot_i32 = None
+            emb_bf16 = (
+                torch.cat([inputs_embeds[rs : rs + ql] for rs, ql in seq_spans], dim=0)
+                .to(torch.bfloat16)
+                .contiguous()
+                if use_embeds
+                else None
+            )
+
+            sample_target = torch.empty(
+                (run_t, self.config.hidden_size), dtype=torch.bfloat16, device=device
+            )
+            multi_target = (
+                torch.empty(
+                    (run_t, self.config.hc_count * self.config.hidden_size),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                if self._return_mtp_multi_hidden
+                else None
+            )
+            sample_out = None
+            multi_out = None
 
         pargs = adapter.ext.DirectPrefillStepArgs()
         pargs.T = run_t
@@ -7615,16 +7707,35 @@ class HpuQwen4MoeModel(nn.Module):
         pargs.positions = int(_hpu_ptr(pos_i32))
         pargs.slot_mapping = int(_hpu_ptr(slot_i32))
         pargs.fp8_slot_mapping = int(_hpu_ptr(sh_slot_i32)) if sh_slot_i32 is not None else 0
-        pargs.sample_hidden_out = int(_hpu_ptr(sample_out))
-        pargs.multi_hidden_out = int(_hpu_ptr(multi_out)) if multi_out is not None else 0
+        pargs.sample_hidden_out = int(_hpu_ptr(sample_target))
+        pargs.multi_hidden_out = int(_hpu_ptr(multi_target)) if multi_target is not None else 0
         pargs.seqs = seqs
 
         torch.hpu.synchronize()
         adapter.run_prefill_step(pargs)
+        if not zero_copy:
+            sample_out = torch.zeros(
+                (num_tokens, self.config.hidden_size), dtype=torch.bfloat16, device=device
+            )
+            multi_out = (
+                torch.zeros(
+                    (num_tokens, self.config.hc_count * self.config.hidden_size),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                if self._return_mtp_multi_hidden
+                else None
+            )
+            for s, (rs, ql) in zip(seqs, seq_spans):
+                co = int(s.tok_offset)
+                sample_out[rs : rs + ql].copy_(sample_target[co : co + ql])
+                if multi_out is not None and multi_target is not None:
+                    multi_out[rs : rs + ql].copy_(multi_target[co : co + ql])
         if matched_snap_entries:
             done_set = getattr(self, "_direct_mid_snaps_done", None)
             if isinstance(done_set, set):
                 done_set.update(matched_snap_entries)
+        assert sample_out is not None
         if self._return_mtp_multi_hidden:
             assert multi_out is not None
             return sample_out, (multi_out,)
@@ -8948,6 +9059,21 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
             self._prefill_kv_only_by_key[cache_key] = fn
         return fn
 
+    _MTP_PREFILL_SINGLE_SEQ_BUCKETS: tuple[int, ...] = (
+        128,
+        256,
+        384,
+        512,
+        768,
+        1024,
+        1536,
+        2048,
+        2944,
+        4096,
+        5888,
+        8192,
+    )
+
     def forward_qwen4_prefill_fast(
         self,
         input_ids: torch.Tensor,
@@ -8960,7 +9086,10 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
         """Fast bit-exact 1-layer Qwen4 MTP prefill: full KV populate + last-token-only tail.
 
         Populates L40 KV/compressed/ring caches for all prefill tokens. When
-        ``skip_extra_drafts=True`` (non-final chunked prefill chunks), skips all QSA
+        ``bsz > 1`` or ``seq_len > 8192``, slices each active request into ``[1, <=8192]``
+        single-sequence buckets so peak dynamic HBM workspace never exceeds ``[1, 8192]``
+        and zero ``bsz > 1`` / ``>8192`` Synapse graphs are compiled.
+        When ``skip_extra_drafts=True`` (non-final chunked prefill chunks), skips all QSA
         attention, MoE, and HC mixer compute completely (~2.5 ms vs ~115 ms). When
         ``skip_extra_drafts=False`` (final chunk), runs attention + MoE + HC mixer ONLY
         on ``last_token_indices`` ([B] tokens instead of [8192]).
@@ -8971,76 +9100,196 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
             return None
         if not getattr(attn_metadata, "is_prompt", False):
             return None
-        qsa_meta = self.model._build_qsa_step_meta(attn_metadata, hidden_states.device)
+        if last_token_indices.numel() == 0:
+            return None
+        device = hidden_states.device
+        qsa_meta = self.model._build_qsa_step_meta(attn_metadata, device)
         if qsa_meta is None:
             return None
         qsa_bt, qsa_pos, slot_map, q_load, q_store, has_init_p, _is_p, block_size = qsa_meta
-        bsz, seq_len = qsa_pos.shape
-        is_mrope = positions.ndim == 2 and positions.shape[0] == 3
-        kv_fn = self._ensure_prefill_kv_only_fn(
-            (int(bsz), int(seq_len), int(qsa_bt.shape[1]), bool(is_mrope))
+        bsz, seq_len = int(qsa_pos.shape[0]), int(qsa_pos.shape[1])
+        num_tokens_tot = bsz * seq_len
+        is_mrope = (
+            positions.ndim == 2
+            and positions.shape[0] == 3
+            and positions.shape[1] == num_tokens_tot
         )
-        if kv_fn is None:
-            return None
         has_init_t = (
             has_init_p.bool()
             if has_init_p is not None
-            else torch.ones((bsz,), dtype=torch.bool, device=hidden_states.device)
+            else torch.ones((bsz,), dtype=torch.bool, device=device)
         )
-        (
-            h_last,
-            inj_last,
-            q_last,
-            gate_last,
-            idx_q_last,
-            pos_last,
-            lpos_last,
-            bt_last,
-            k_pf,
-            v_pf,
-        ) = kv_fn(
-            input_ids,
-            positions,
-            hidden_states,
-            last_token_indices,
-            qsa_bt,
-            qsa_pos,
-            slot_map,
-            q_load,
-            q_store,
-            has_init_t,
-            int(block_size),
-        )
-        num_reqs = h_last.shape[0]
         adapter = getattr(self, "_direct_adapter", None)
         mtp_model = self.model
         orig_layer0 = getattr(mtp_model.layers[0], "_orig_mod", mtp_model.layers[0])
         self_attn_pf = orig_layer0.self_attn
-        if (
-            isinstance(self_attn_pf, HpuQwen4MoeQSAAttention)
-            and self_attn_pf._key_cache is not None
-            and self_attn_pf._key_cache.dtype == torch.float8_e4m3fn
-            and self_attn_pf._kv_block_scales is not None
-        ):
+
+        if bsz == 1 and seq_len <= 8192:
+            kv_fn = self._ensure_prefill_kv_only_fn(
+                (int(bsz), int(seq_len), int(qsa_bt.shape[1]), bool(is_mrope))
+            )
+            if kv_fn is None:
+                return None
+            (
+                h_last,
+                inj_last,
+                q_last,
+                gate_last,
+                idx_q_last,
+                pos_last,
+                lpos_last,
+                bt_last,
+                k_pf,
+                v_pf,
+            ) = kv_fn(
+                input_ids,
+                positions,
+                hidden_states,
+                last_token_indices,
+                qsa_bt,
+                qsa_pos,
+                slot_map,
+                q_load,
+                q_store,
+                has_init_t,
+                int(block_size),
+            )
+            num_reqs = h_last.shape[0]
+            if (
+                isinstance(self_attn_pf, HpuQwen4MoeQSAAttention)
+                and self_attn_pf._key_cache is not None
+                and self_attn_pf._key_cache.dtype == torch.float8_e4m3fn
+                and self_attn_pf._kv_block_scales is not None
+            ):
+                tail_cpu = getattr(attn_metadata, "qsa_req_tail_ids_cpu", None)
+                tail_list = tail_cpu.reshape(-1).tolist() if tail_cpu is not None else None
+                q_lens_cpu = getattr(attn_metadata, "ple_query_lens_cpu", None)
+                ctx_lens_cpu = getattr(attn_metadata, "qsa_context_lens_cpu", None)
+                if (
+                    adapter is not None
+                    and hasattr(adapter, "qsa_prefill")
+                    and self_attn_pf._key_cache.device.type == "hpu"
+                    and q_lens_cpu is not None
+                    and ctx_lens_cpu is not None
+                ):
+                    from vllm_gaudi.ops.hpu_direct import tensor_device_ptr as _hpu_ptr
+
+                    k_c = k_pf.contiguous() if not k_pf.is_contiguous() else k_pf
+                    v_c = v_pf.contiguous() if not v_pf.is_contiguous() else v_pf
+                    bt_i32 = qsa_bt.to(torch.int32).contiguous()
+                    bt_ptr = int(_hpu_ptr(bt_i32))
+                    max_blks_bt = int(bt_i32.shape[1])
+                    t_tot = int(k_c.shape[0])
+                    kc_ptr = int(_hpu_ptr(self_attn_pf._key_cache))
+                    vc_ptr = int(_hpu_ptr(self_attn_pf._value_cache))
+                    tail_t = self_attn_pf._kv_tail_bf16
+                    tail_ptr = int(_hpu_ptr(tail_t)) if tail_t is not None else 0
+                    n_tail = int(tail_t.shape[0]) if tail_t is not None else 0
+                    bsc_ptr = int(_hpu_ptr(self_attn_pf._kv_block_scales))
+                    n_blks_p1 = int(self_attn_pf._kv_block_scales.shape[0])
+                    n_kv_slots = int(self_attn_pf._key_cache.shape[0])
+                    ql_list = q_lens_cpu.reshape(-1).tolist()
+                    cl_list = ctx_lens_cpu.reshape(-1).tolist()
+                    torch.hpu.synchronize()
+                    for bi in range(min(int(bsz), len(ql_list), len(cl_list))):
+                        ql_i = int(ql_list[bi])
+                        if ql_i <= 0:
+                            continue
+                        cl_i = int(cl_list[bi])
+                        tid_i = (
+                            int(tail_list[bi])
+                            if (tail_list is not None and bi < len(tail_list))
+                            else bi
+                        )
+                        adapter.qsa_prefill.write_kv_fp8_blk(
+                            int(_hpu_ptr(k_c)),
+                            int(_hpu_ptr(v_c)),
+                            bt_ptr + bi * max_blks_bt * 4,
+                            kc_ptr,
+                            vc_ptr,
+                            tail_ptr,
+                            bsc_ptr,
+                            t_tot,
+                            bi * int(seq_len),
+                            ql_i,
+                            cl_i,
+                            max_blks_bt,
+                            n_blks_p1,
+                            n_kv_slots,
+                            tid_i,
+                            n_tail,
+                            224.0,
+                        )
+                else:
+                    dead_slot = self_attn_pf._key_cache.shape[0] - 1
+                    safe_slots = torch.where(
+                        slot_map >= 0,
+                        slot_map.long(),
+                        torch.full_like(slot_map, dead_slot, dtype=torch.long),
+                    )
+                    _save_qsa_unified_fp8_kv_path1(
+                        key_cache=self_attn_pf._key_cache,
+                        value_cache=self_attn_pf._value_cache,
+                        slots_l=safe_slots,
+                        k_val=k_pf,
+                        v_val=v_pf,
+                        kv_block_scales=self_attn_pf._kv_block_scales,
+                        kv_tail_bf16=self_attn_pf._kv_tail_bf16,
+                        kv_default_scales=self_attn_pf._kv_default_scales,
+                        qsa_block_table=qsa_bt,
+                        logical_pos=qsa_pos,
+                        req_tail_ids=tail_list,
+                        block_size=int(block_size),
+                    )
+        else:
+            # Slice bsz > 1 and/or seq_len > 8192 into [1, <=8192] single-request buckets.
+            q_lens_cpu = getattr(attn_metadata, "ple_query_lens_cpu", None)
+            if q_lens_cpu is not None:
+                ql_list = [int(x) for x in q_lens_cpu.reshape(-1).tolist()]
+            else:
+                ql_list = [int(x) for x in (qsa_pos >= 0).sum(dim=1).detach().cpu().tolist()]
+            ctx_lens_cpu = getattr(attn_metadata, "qsa_context_lens_cpu", None)
+            if ctx_lens_cpu is not None:
+                cl_list = [int(x) for x in ctx_lens_cpu.reshape(-1).tolist()]
+            else:
+                cl_list = [max(0, int(x)) for x in qsa_pos[:, 0].detach().cpu().tolist()]
             tail_cpu = getattr(attn_metadata, "qsa_req_tail_ids_cpu", None)
             tail_list = tail_cpu.reshape(-1).tolist() if tail_cpu is not None else None
-            q_lens_cpu = getattr(attn_metadata, "ple_query_lens_cpu", None)
-            ctx_lens_cpu = getattr(attn_metadata, "qsa_context_lens_cpu", None)
-            if (
-                adapter is not None
+
+            num_reqs = int(last_token_indices.shape[0])
+            last_idx_list = [
+                int(x) for x in last_token_indices.detach().cpu().reshape(-1).tolist()
+            ]
+            chunk_targets: dict[tuple[int, int], list[tuple[int, int]]] = {}
+            for ri, idx_val in enumerate(last_idx_list):
+                if 0 <= idx_val < num_tokens_tot:
+                    bi_t = idx_val // seq_len
+                    col_t = idx_val % seq_len
+                    ql_t = int(ql_list[bi_t]) if bi_t < len(ql_list) else 0
+                    if 0 <= col_t < ql_t:
+                        c_off_t = (col_t // 8192) * 8192
+                        chunk_targets.setdefault((bi_t, c_off_t), []).append(
+                            (ri, col_t - c_off_t)
+                        )
+
+            use_unified_fp8_kv = (
+                isinstance(self_attn_pf, HpuQwen4MoeQSAAttention)
+                and self_attn_pf._key_cache is not None
+                and self_attn_pf._key_cache.dtype == torch.float8_e4m3fn
+                and self_attn_pf._kv_block_scales is not None
+            )
+            use_direct_kv_writer = (
+                use_unified_fp8_kv
+                and adapter is not None
                 and hasattr(adapter, "qsa_prefill")
                 and self_attn_pf._key_cache.device.type == "hpu"
-                and q_lens_cpu is not None
-                and ctx_lens_cpu is not None
-            ):
+            )
+            if use_direct_kv_writer:
                 from vllm_gaudi.ops.hpu_direct import tensor_device_ptr as _hpu_ptr
 
-                k_c = k_pf.contiguous() if not k_pf.is_contiguous() else k_pf
-                v_c = v_pf.contiguous() if not v_pf.is_contiguous() else v_pf
                 bt_i32 = qsa_bt.to(torch.int32).contiguous()
                 bt_ptr = int(_hpu_ptr(bt_i32))
                 max_blks_bt = int(bt_i32.shape[1])
-                t_tot = int(k_c.shape[0])
                 kc_ptr = int(_hpu_ptr(self_attn_pf._key_cache))
                 vc_ptr = int(_hpu_ptr(self_attn_pf._value_cache))
                 tail_t = self_attn_pf._kv_tail_bf16
@@ -9049,55 +9298,240 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
                 bsc_ptr = int(_hpu_ptr(self_attn_pf._kv_block_scales))
                 n_blks_p1 = int(self_attn_pf._kv_block_scales.shape[0])
                 n_kv_slots = int(self_attn_pf._key_cache.shape[0])
-                ql_list = q_lens_cpu.reshape(-1).tolist()
-                cl_list = ctx_lens_cpu.reshape(-1).tolist()
-                torch.hpu.synchronize()
-                for bi in range(min(int(bsz), len(ql_list), len(cl_list))):
-                    ql_i = int(ql_list[bi])
-                    if ql_i <= 0:
-                        continue
-                    cl_i = int(cl_list[bi])
-                    tid_i = int(tail_list[bi]) if (tail_list is not None and bi < len(tail_list)) else bi
-                    adapter.qsa_prefill.write_kv_fp8_blk(
-                        int(_hpu_ptr(k_c)),
-                        int(_hpu_ptr(v_c)),
-                        bt_ptr + bi * max_blks_bt * 4,
-                        kc_ptr,
-                        vc_ptr,
-                        tail_ptr,
-                        bsc_ptr,
-                        t_tot,
-                        bi * int(seq_len),
-                        ql_i,
-                        cl_i,
-                        max_blks_bt,
-                        n_blks_p1,
-                        n_kv_slots,
-                        tid_i,
-                        n_tail,
-                        224.0,
+
+            hc_dim = int(mtp_model.hc_count) * int(mtp_model.hidden_size)
+            ids_flat = input_ids.reshape(-1)
+            h_flat = hidden_states.reshape(num_tokens_tot, hc_dim)
+            pos_flat = positions if is_mrope else positions.reshape(-1)
+            slot_flat = slot_map.reshape(-1)
+            true_1_bool = torch.ones((1,), dtype=torch.bool, device=device)
+
+            tail_per_req: list[tuple[torch.Tensor, ...] | None] = [None] * num_reqs
+            first_chunk_tail: tuple[torch.Tensor, ...] | None = None
+
+            for bi in range(bsz):
+                ql_i = min(int(ql_list[bi]), seq_len) if bi < len(ql_list) else 0
+                if ql_i <= 0:
+                    continue
+                cl_i = int(cl_list[bi]) if bi < len(cl_list) else 0
+                tid_i = (
+                    int(tail_list[bi])
+                    if (tail_list is not None and bi < len(tail_list))
+                    else bi
+                )
+                qsa_bt_sub = qsa_bt[bi : bi + 1].contiguous()
+                q_store_sub = q_store[bi : bi + 1].contiguous()
+
+                for c_off in range(0, ql_i, 8192):
+                    c_len = min(8192, ql_i - c_off)
+                    bkt_len = 8192
+                    for cand_bkt in self._MTP_PREFILL_SINGLE_SEQ_BUCKETS:
+                        if cand_bkt >= c_len:
+                            bkt_len = cand_bkt
+                            break
+                    kv_fn = self._ensure_prefill_kv_only_fn(
+                        (1, int(bkt_len), int(qsa_bt.shape[1]), bool(is_mrope))
                     )
+                    if kv_fn is None:
+                        return None
+
+                    s0 = bi * seq_len + c_off
+                    s1 = s0 + c_len
+                    pad_len = bkt_len - c_len
+
+                    ids_chunk = ids_flat[s0:s1]
+                    ids_1d = (
+                        F.pad(ids_chunk, (0, pad_len), value=0).contiguous()
+                        if pad_len > 0
+                        else ids_chunk.contiguous()
+                    )
+                    input_ids_sub = (
+                        ids_1d.view(1, bkt_len) if input_ids.ndim >= 2 else ids_1d
+                    )
+
+                    if is_mrope:
+                        pos_chunk = pos_flat[:, s0:s1]
+                        positions_sub = (
+                            F.pad(pos_chunk, (0, pad_len), value=-1).contiguous()
+                            if pad_len > 0
+                            else pos_chunk.contiguous()
+                        )
+                    else:
+                        pos_chunk = pos_flat[s0:s1]
+                        pos_1d = (
+                            F.pad(pos_chunk, (0, pad_len), value=-1).contiguous()
+                            if pad_len > 0
+                            else pos_chunk.contiguous()
+                        )
+                        positions_sub = (
+                            pos_1d.view(1, bkt_len) if positions.ndim == 2 else pos_1d
+                        )
+
+                    h_chunk = h_flat[s0:s1]
+                    if pad_len > 0:
+                        h_2d = torch.zeros(
+                            (bkt_len, hc_dim), dtype=hidden_states.dtype, device=device
+                        )
+                        h_2d[:c_len].copy_(h_chunk)
+                    else:
+                        h_2d = h_chunk.contiguous()
+                    hidden_states_sub = (
+                        h_2d.view(1, bkt_len, hc_dim)
+                        if hidden_states.ndim == 3
+                        else h_2d
+                    )
+
+                    qp_chunk = qsa_pos[bi, c_off : c_off + c_len]
+                    qsa_pos_sub = (
+                        F.pad(qp_chunk, (0, pad_len), value=-1)
+                        .view(1, bkt_len)
+                        .contiguous()
+                        if pad_len > 0
+                        else qp_chunk.view(1, bkt_len).contiguous()
+                    )
+
+                    sm_chunk = slot_flat[s0:s1]
+                    slot_map_sub = (
+                        F.pad(sm_chunk, (0, pad_len), value=-1).contiguous()
+                        if pad_len > 0
+                        else sm_chunk.contiguous()
+                    )
+
+                    if c_off == 0:
+                        q_load_sub = q_load[bi : bi + 1].contiguous()
+                        has_init_sub = has_init_t[bi : bi + 1].contiguous()
+                    else:
+                        q_load_sub = q_store_sub
+                        has_init_sub = true_1_bool
+
+                    targets = chunk_targets.get((bi, c_off), ())
+                    sub_idx_val = targets[0][1] if targets else (c_len - 1)
+                    last_sub = torch.full(
+                        (1,),
+                        sub_idx_val,
+                        dtype=last_token_indices.dtype,
+                        device=device,
+                    )
+
+                    (
+                        h_s,
+                        inj_s,
+                        q_s,
+                        gate_s,
+                        idx_q_s,
+                        pos_s,
+                        lpos_s,
+                        bt_s,
+                        k_pf,
+                        v_pf,
+                    ) = kv_fn(
+                        input_ids_sub,
+                        positions_sub,
+                        hidden_states_sub,
+                        last_sub,
+                        qsa_bt_sub,
+                        qsa_pos_sub,
+                        slot_map_sub,
+                        q_load_sub,
+                        q_store_sub,
+                        has_init_sub,
+                        int(block_size),
+                    )
+
+                    if use_direct_kv_writer:
+                        k_c = k_pf.contiguous() if not k_pf.is_contiguous() else k_pf
+                        v_c = v_pf.contiguous() if not v_pf.is_contiguous() else v_pf
+                        t_tot = int(k_c.shape[0])
+                        torch.hpu.synchronize()
+                        adapter.qsa_prefill.write_kv_fp8_blk(
+                            int(_hpu_ptr(k_c)),
+                            int(_hpu_ptr(v_c)),
+                            bt_ptr + bi * max_blks_bt * 4,
+                            kc_ptr,
+                            vc_ptr,
+                            tail_ptr,
+                            bsc_ptr,
+                            t_tot,
+                            0,
+                            c_len,
+                            cl_i + c_off,
+                            max_blks_bt,
+                            n_blks_p1,
+                            n_kv_slots,
+                            tid_i,
+                            n_tail,
+                            224.0,
+                        )
+                        del k_c, v_c
+                    elif use_unified_fp8_kv:
+                        dead_slot = self_attn_pf._key_cache.shape[0] - 1
+                        safe_slots_sub = torch.where(
+                            slot_map_sub >= 0,
+                            slot_map_sub.long(),
+                            torch.full_like(slot_map_sub, dead_slot, dtype=torch.long),
+                        )
+                        _save_qsa_unified_fp8_kv_path1(
+                            key_cache=self_attn_pf._key_cache,
+                            value_cache=self_attn_pf._value_cache,
+                            slots_l=safe_slots_sub,
+                            k_val=k_pf,
+                            v_val=v_pf,
+                            kv_block_scales=self_attn_pf._kv_block_scales,
+                            kv_tail_bf16=self_attn_pf._kv_tail_bf16,
+                            kv_default_scales=self_attn_pf._kv_default_scales,
+                            qsa_block_table=qsa_bt_sub,
+                            logical_pos=qsa_pos_sub,
+                            req_tail_ids=[tid_i],
+                            block_size=int(block_size),
+                        )
+                    del k_pf, v_pf
+
+                    tail_tuple = (
+                        h_s,
+                        inj_s,
+                        q_s,
+                        gate_s,
+                        idx_q_s,
+                        pos_s,
+                        lpos_s,
+                        bt_s,
+                    )
+                    if first_chunk_tail is None:
+                        first_chunk_tail = tail_tuple
+                    for ri_t, sc_t in targets:
+                        if sc_t == sub_idx_val:
+                            tail_per_req[ri_t] = tail_tuple
+
+            fallback_tail = next(
+                (t for t in tail_per_req if t is not None), first_chunk_tail
+            )
+            if fallback_tail is None:
+                return None
+            resolved_tails: list[tuple[torch.Tensor, ...]] = [
+                t if t is not None else fallback_tail for t in tail_per_req
+            ]
+            if num_reqs == 1:
+                (
+                    h_last,
+                    inj_last,
+                    q_last,
+                    gate_last,
+                    idx_q_last,
+                    pos_last,
+                    lpos_last,
+                    bt_last,
+                ) = resolved_tails[0]
             else:
-                dead_slot = self_attn_pf._key_cache.shape[0] - 1
-                safe_slots = torch.where(
-                    slot_map >= 0,
-                    slot_map.long(),
-                    torch.full_like(slot_map, dead_slot, dtype=torch.long),
+                h_last = torch.cat([t[0] for t in resolved_tails], dim=0)
+                inj_last = torch.cat([t[1] for t in resolved_tails], dim=0)
+                q_last = torch.cat([t[2] for t in resolved_tails], dim=0)
+                gate_last = torch.cat([t[3] for t in resolved_tails], dim=0)
+                idx_q_last = torch.cat([t[4] for t in resolved_tails], dim=0)
+                pos_last = torch.cat(
+                    [t[5] for t in resolved_tails], dim=1 if is_mrope else 0
                 )
-                _save_qsa_unified_fp8_kv_path1(
-                    key_cache=self_attn_pf._key_cache,
-                    value_cache=self_attn_pf._value_cache,
-                    slots_l=safe_slots,
-                    k_val=k_pf,
-                    v_val=v_pf,
-                    kv_block_scales=self_attn_pf._kv_block_scales,
-                    kv_tail_bf16=self_attn_pf._kv_tail_bf16,
-                    kv_default_scales=self_attn_pf._kv_default_scales,
-                    qsa_block_table=qsa_bt,
-                    logical_pos=qsa_pos,
-                    req_tail_ids=tail_list,
-                    block_size=int(block_size),
-                )
+                lpos_last = torch.cat([t[6] for t in resolved_tails], dim=0)
+                bt_last = torch.cat([t[7] for t in resolved_tails], dim=0)
         if adapter is not None:
             adapter.decode_engine.mark_sram_weights_dirty()
         if skip_extra_drafts:

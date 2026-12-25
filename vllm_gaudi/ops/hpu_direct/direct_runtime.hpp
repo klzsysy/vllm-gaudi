@@ -239,6 +239,9 @@ class DirectRuntime {
 
   // Allocate from transient scratch hbm_shared arena [size-32 MiB..size) (reset between dynamic plans).
   DirectHbmBlock alloc_hbm_scratch(uint64_t size, uint64_t align = 256);
+  uint64_t hbm_scratch_free() const {
+    return (hbm_arena_size_ > hbm_scratch_cur_) ? (hbm_arena_size_ - hbm_scratch_cur_) : 0;
+  }
   uint64_t save_hbm_scratch() const { return hbm_scratch_cur_; }
   void restore_hbm_scratch(uint64_t mark) { hbm_scratch_cur_ = mark; }
   void reset_hbm_scratch() { hbm_scratch_cur_ = hbm_scratch_base_off_; }
@@ -259,6 +262,11 @@ class DirectRuntime {
       uint64_t slot_bytes = 65536);
   std::pair<DirectHostBlock, DirectHostBlock> acquire_prefix_plan_host_slots(
       uint64_t per_slot_bytes = 65536);
+
+  // Acquire reusable pinned host_shared staging buffer for MoE cnt_host D2H + async plan upload
+  // + DirectChainSink zero-sync transient plan staging (allocated once per process).
+  DirectHostBlock acquire_moe_host_stage(
+      uint64_t min_bytes = 5ull * 1024ull * 1024ull + 262144ull + 4096ull);
 
   // Stage 3: 2 MiB THP Host RAM + Gaudi2 PMMU Zero-Copy Mapping (e.g., 19.07 GiB FP8 PLE -> 0 GiB HBM!).
   DirectHostBlock alloc_host_thp(uint64_t size);
@@ -337,7 +345,8 @@ class DirectRuntime {
                          bool single_static_chunk);
   void emit_sched_fence_wait(uint8_t fence_id, uint8_t target);
   void emit_pdma_batch_to_sob(const std::vector<PdmaAsyncCopy>& items,
-                              bool is_d2h, uint16_t sob_id);
+                              bool is_d2h, uint16_t sob_id,
+                              bool signal_each_batch = false);
   void submit_ccb();
   void wait_all_async_unlocked(uint64_t timeout_us = 10000000ull);
   DirectHbmBlock alloc_hbm_unlocked(uint8_t alloc_mode, uint64_t size, uint64_t align);
@@ -411,6 +420,7 @@ class DirectRuntime {
   bool prefix_host_stage_maxed_ = false;
   DirectHbmBlock prefix_plan_slots_[2]{};
   DirectHostBlock prefix_plan_host_slots_[2]{};
+  DirectHostBlock moe_host_stage_{};
 
   // Optional independent background PDMA D2H stream (vllm_direct1 + vllm_direct_fence1).
   bool has_bg_pdma_stream_ = false;
@@ -484,6 +494,11 @@ class DirectPlan {
   // Explicit batch of independent copies distributed round-robin across 5 EDMA engines.
   SyncToken add_edma_batch(const std::vector<EdmaCopyItem>& items,
                            const std::vector<SyncToken>& waits = {});
+
+  // Zero-alloc pre-partitioned per-engine EDMA batch (exact 5-EDMA byte balance, no sort/heap alloc).
+  SyncToken add_edma_per_engine(
+      const std::array<std::vector<EdmaCopyItem>, kNumEdmaEngines>& per_eng,
+      const std::vector<SyncToken>& waits = {});
 
   // --- 2xMME Engine Group (SCAL_MME_COMPUTE_GROUP) ---
   // Adds a 2-engine MME GEMM using the cached/compiled MmeGemmProgram.
@@ -642,6 +657,7 @@ class DirectPlan {
     uint32_t static_eng_stride_chunks = 0;
     bool single_static_chunk = true;
   };
+  friend struct DirectChainSink;
 
   DirectRuntime& rt_;
   std::string name_;
@@ -684,6 +700,73 @@ class DirectPlan {
   uint8_t active_eng_mask_ = 0;             // bit0=MME, bit1=TPC, bit2=EDMA
   uint16_t done_sob_ = 0;                   // Aggregated completion SOB for the whole plan
   uint16_t done_count_ = 0;
+};
+
+// Collector for zero-drain cross-module / cross-layer DirectPlan chaining via submit_chain_async().
+// Manages linear transient HBM scratch growth and safe pre-eviction draining so queued ECBs are
+// never overwritten mid-chain.
+struct DirectChainSink {
+  DirectRuntime* rt = nullptr;
+  uint64_t hbm_scratch_mark = 0;
+  size_t host_stage_cur = 0;
+  std::vector<DirectRuntime::PdmaAsyncCopy> pre_h2d;
+  std::vector<const DirectPlan*> plans;
+  std::vector<std::unique_ptr<DirectPlan>> owned_transient;
+
+  void reset_after_drain() {
+    plans.clear();
+    pre_h2d.clear();
+    owned_transient.clear();
+    host_stage_cur = 0;
+    if (rt) rt->restore_hbm_scratch(hbm_scratch_mark);
+  }
+
+  void flush_and_wait() {
+    if (!rt) return;
+    if (plans.empty()) {
+      rt->wait_all_async();
+      reset_after_drain();
+      return;
+    }
+    uint64_t tk = rt->submit_chain_async(pre_h2d, plans, {});
+    rt->wait_fence_target(tk);
+    reset_after_drain();
+  }
+
+  void ensure_transient_headroom(uint64_t need_bytes = 2ull * 1024ull * 1024ull) {
+    if (rt && rt->hbm_scratch_free() < need_bytes) {
+      flush_and_wait();
+    }
+  }
+
+  bool ensure_cache_headroom_safe(uint64_t min_bytes) {
+    if (!rt) return false;
+    if (rt->hbm_cache_free() < min_bytes) {
+      flush_and_wait();
+    }
+    return rt->ensure_hbm_cache_headroom(min_bytes);
+  }
+
+  void push_cached(const DirectPlan* p) { plans.push_back(p); }
+
+  void push_cached_chain(const std::vector<const DirectPlan*>& ps) {
+    plans.insert(plans.end(), ps.begin(), ps.end());
+  }
+
+  void push_transient(std::unique_ptr<DirectPlan> p) {
+    plans.push_back(p.get());
+    owned_transient.push_back(std::move(p));
+  }
+
+  // Zero-sync async transient plan finalization: packs into dedicated [4MiB+132KiB .. 5MiB+132KiB)
+  // pinned host_shared ring + linear hbm_scratch without calling h2d_sync/wait_all_async(),
+  // allowing CPU to build QSA/PLE/tail plans concurrently while Gaudi2 executes MoE!
+  void finalize_and_push_transient_batch(std::vector<std::unique_ptr<DirectPlan>>& batch);
+  void finalize_and_push_transient(std::unique_ptr<DirectPlan> p) {
+    std::vector<std::unique_ptr<DirectPlan>> one;
+    one.push_back(std::move(p));
+    finalize_and_push_transient_batch(one);
+  }
 };
 
 }  // namespace vllm_direct

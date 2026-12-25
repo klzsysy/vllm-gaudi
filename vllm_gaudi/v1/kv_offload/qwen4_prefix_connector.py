@@ -543,6 +543,7 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
         self._worker_l1_ready_saves: list[int] = []
         self._worker_polled_l2_saves: list[int] = []
         self._worker_failed_l2_saves: list[int] = []
+        self._worker_skipped_mid_snap_entries: set[int] = set()
 
         if kv_cache_config is not None:
             self._init_group_geometry(kv_cache_config)
@@ -2596,8 +2597,14 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
         if slot_idx is not None and self._stage_slot_inflight.get(slot_idx) == entry_id:
             self._stage_slot_inflight.pop(slot_idx, None)
 
-    def _acquire_snap_stage_slot(self, entry_id: int) -> tuple[int, int]:
-        """Acquire a dedicated HBM mid-chunk snapshot staging slot safe across async L2 D2H."""
+    def _acquire_snap_stage_slot(self, entry_id: int) -> tuple[int, int] | None:
+        """Acquire a dedicated HBM mid-chunk snapshot staging slot safe across async L2 D2H.
+
+        Never blocks EngineCore on wait_all_async_saves(): if all stage slots remain
+        pinned after one non-blocking poll, returns None so the caller gracefully skips
+        this best-effort mid-chunk snapshot and releases pending L2 slots via
+        failed_l2_entry_ids.
+        """
         for slot_idx in range(len(self._snap_stage_tensors)):
             if slot_idx not in self._stage_slot_inflight:
                 self._stage_slot_inflight[slot_idx] = entry_id
@@ -2607,7 +2614,8 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
         if len(self._snap_stage_tensors) < self._snap_stage_max_slots:
             return self._alloc_new_snap_stage_slot(entry_id)
 
-        # All allocated stage slots are held by in-flight async saves; poll first, then wait.
+        # All allocated stage slots are held by in-flight async saves; poll once
+        # non-blockingly to reclaim completed slots.
         p_ids, p_ms, f_ids = self._poll_bg_l2_saves()
         self._worker_polled_l2_saves.extend(p_ids)
         self._worker_failed_l2_saves.extend(f_ids)
@@ -2618,20 +2626,7 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
                 self._worker_entry_stage_slot[entry_id] = slot_idx
                 return slot_idx, self._snap_stage_ptrs[slot_idx]
 
-        if self._xfer is not None and hasattr(self._xfer, "wait_all_async_saves"):
-            self._xfer.wait_all_async_saves()
-            p_ids, p_ms, f_ids = self._poll_bg_l2_saves()
-            self._worker_polled_l2_saves.extend(p_ids)
-            self._worker_failed_l2_saves.extend(f_ids)
-            self._worker_save_ms += p_ms
-            for slot_idx in range(len(self._snap_stage_tensors)):
-                if slot_idx not in self._stage_slot_inflight:
-                    self._stage_slot_inflight[slot_idx] = entry_id
-                    self._worker_entry_stage_slot[entry_id] = slot_idx
-                    return slot_idx, self._snap_stage_ptrs[slot_idx]
-
-        # Still all busy (e.g. >4 concurrent prefill mid-snaps in one step): grow safely.
-        return self._alloc_new_snap_stage_slot(entry_id)
+        return None
 
     def _alloc_new_snap_stage_slot(self, entry_id: int) -> tuple[int, int]:
         assert self._runner is not None
@@ -2720,6 +2715,7 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
         self._worker_l1_ready_saves = []
         self._worker_polled_l2_saves = []
         self._worker_failed_l2_saves = []
+        self._worker_skipped_mid_snap_entries = set()
         self._worker_load_ms = 0.0
         self._worker_save_ms = 0.0
         self._pending_worker_meta = None
@@ -2753,7 +2749,11 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
                             + int(sop.l1_ckpt_slot) * self._ckpt_total_bytes
                         )
                     else:
-                        _, snap_base = self._acquire_snap_stage_slot(int(sop.entry_id))
+                        acquired = self._acquire_snap_stage_slot(int(sop.entry_id))
+                        if acquired is None:
+                            self._worker_skipped_mid_snap_entries.add(int(sop.entry_id))
+                            continue
+                        _, snap_base = acquired
                     mid_snaps[sop.req_id] = (int(sop.entry_id), int(sop.snap_lpos), int(snap_base))
             if mid_snaps:
                 self._target_lm._direct_mid_snaps = mid_snaps
@@ -2815,6 +2815,9 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
             self._target_lm._direct_mid_snaps = None
             self._target_lm._direct_mid_snaps_done = None
 
+        skipped_mid_snaps = set(self._worker_skipped_mid_snap_entries)
+        self._worker_skipped_mid_snap_entries.clear()
+
         saves = meta.saves if isinstance(meta, Qwen4PrefixConnectorMetadata) else []
         if not saves:
             p_ids, p_ms, f_ids = self._poll_bg_l2_saves()
@@ -2844,6 +2847,11 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
         aborted_saves: list[int] = []
         t0 = time.perf_counter()
         for op in saves:
+            if int(op.entry_id) in skipped_mid_snaps:
+                # Mid-chunk stage slots were saturated by in-flight async D2H; skip
+                # cleanly without blocking EngineCore and release pending L2 slots.
+                self._worker_failed_l2_saves.append(int(op.entry_id))
+                continue
             used_mid_snap = (op.snap_lpos > 0) and (op.entry_id in mid_done)
             if op.snap_lpos > 0 and not used_mid_snap:
                 # Direct prefill engine was bypassed on a non-128-aligned tail; abort save
@@ -2929,22 +2937,31 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
                         dst_l2_slots,
                     )
                 else:
-                    # L1 ckpt disabled/unavailable (chunk-end): copy compact 61.6 MiB recurrent
-                    # state before the request's active GDN slot mutates next step, then stream
-                    # multi-GB KV blocks asynchronously in the background.
-                    if op.l2_ckpt_slot >= 0:
-                        self._xfer.l2_save_recurrent(rec_src_for_l2, rec_sizes, op.l2_ckpt_slot)
-                    if src_kblks_new:
-                        self._xfer.enqueue_l2_save_async(
-                            int(op.entry_id),
-                            [],
-                            [],
-                            -1,
-                            src_kblks_new,
-                            dst_l2_slots,
-                        )
+                    # L1 ckpt unavailable (chunk-end). If async background D2H saves are
+                    # already in flight (e.g. backlog pinning all L1 ckpt slots), never
+                    # block EngineCore with a synchronous l2_save_recurrent() — skip this
+                    # best-effort L2 save and let the scheduler free pending_l2_* slots.
+                    bg_inflight_fn = getattr(self._xfer, "num_inflight_async_saves", None)
+                    bg_inflight = int(bg_inflight_fn()) if callable(bg_inflight_fn) else 0
+                    if bg_inflight > 0:
+                        self._worker_failed_l2_saves.append(int(op.entry_id))
                     else:
-                        self._worker_completed_saves.append(op.entry_id)
+                        # Explicit 0-L1 or idle background queue: copy compact 61.6 MiB
+                        # recurrent state before the request's active GDN slot mutates
+                        # next step, then stream KV blocks asynchronously in background.
+                        if op.l2_ckpt_slot >= 0:
+                            self._xfer.l2_save_recurrent(rec_src_for_l2, rec_sizes, op.l2_ckpt_slot)
+                        if src_kblks_new:
+                            self._xfer.enqueue_l2_save_async(
+                                int(op.entry_id),
+                                [],
+                                [],
+                                -1,
+                                src_kblks_new,
+                                dst_l2_slots,
+                            )
+                        else:
+                            self._worker_completed_saves.append(op.entry_id)
             else:
                 if op.l2_ckpt_slot >= 0:
                     self._xfer.l2_save_recurrent(rec_src_for_l2, rec_sizes, op.l2_ckpt_slot)

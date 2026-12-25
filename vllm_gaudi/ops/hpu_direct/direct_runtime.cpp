@@ -624,6 +624,26 @@ std::pair<DirectHostBlock, DirectHostBlock> DirectRuntime::acquire_prefix_plan_h
   return {prefix_plan_host_slots_[0], prefix_plan_host_slots_[1]};
 }
 
+DirectHostBlock DirectRuntime::acquire_moe_host_stage(uint64_t min_bytes) {
+  std::lock_guard<std::mutex> lk(mu_);
+  min_bytes = align_up(std::max<uint64_t>(min_bytes, 65536ull), 4096ull);
+  if (moe_host_stage_.host_ptr != nullptr && moe_host_stage_.size >= min_bytes) {
+    return moe_host_stage_;
+  }
+  scal_buffer_handle_t buf = nullptr;
+  int rc = scal_allocate_aligned_buffer(host_pool_, min_bytes, 4096u, &buf);
+  if (rc != SCAL_SUCCESS || buf == nullptr) {
+    throw std::runtime_error(
+        "DirectRuntime::acquire_moe_host_stage: host_shared alloc failed (" +
+        std::to_string(min_bytes) + " B, rc=" + std::to_string(rc) + ")");
+  }
+  scal_buffer_info_t bi{};
+  scal_buffer_get_info(buf, &bi);
+  extra_host_bufs_.push_back(buf);
+  moe_host_stage_ = {bi.host_address, bi.device_address, min_bytes};
+  return moe_host_stage_;
+}
+
 DirectHostBlock DirectRuntime::alloc_host_thp(uint64_t size) {
   std::lock_guard<std::mutex> lk(mu_);
   constexpr uint64_t k2MiB = 2ull * 1024ull * 1024ull;
@@ -944,7 +964,8 @@ void DirectRuntime::wait_all_async(uint64_t timeout_us) {
 }
 
 void DirectRuntime::emit_pdma_batch_to_sob(const std::vector<PdmaAsyncCopy>& items,
-                                           bool is_d2h, uint16_t sob_id) {
+                                           bool is_d2h, uint16_t sob_id,
+                                           bool signal_each_batch) {
   if (items.empty()) return;
   __sync_synchronize();
   constexpr size_t kMaxBatch = SCHED_PDMA_MAX_BATCH_TRANSFER_COUNT;  // 4 on Gaudi2 ARC FW
@@ -953,6 +974,7 @@ void DirectRuntime::emit_pdma_batch_to_sob(const std::vector<PdmaAsyncCopy>& ite
   for (size_t off = 0; off < items.size(); off += kMaxBatch) {
     const size_t cnt = std::min(kMaxBatch, items.size() - off);
     const bool is_last = (off + cnt == items.size());
+    const bool sig = signal_each_batch || is_last;
     const size_t cmd_bytes = sizeof(sched_arc_cmd_pdma_batch_transfer_t) +
                              cnt * sizeof(sched_arc_pdma_commands_params_t);
     emit_ccb_align(cmd_bytes);
@@ -964,10 +986,10 @@ void DirectRuntime::emit_pdma_batch_to_sob(const std::vector<PdmaAsyncCopy>& ite
     hdr.signal_to_cg = 0;
     hdr.workload_type = ENG_PDMA_ARC_CMD_BATCH_NO_FRAGMENTATION;
     hdr.stream_ctxt_id = is_d2h ? PDMA_DIR_DEV2HOST : PDMA_DIR_HOST2DEV;
-    hdr.has_payload = is_last ? 1u : 0u;
+    hdr.has_payload = sig ? 1u : 0u;
     hdr.batch_count = static_cast<uint32_t>(cnt);
-    hdr.pay_data = is_last ? 0x80000001u : 0u;
-    hdr.pay_addr = is_last
+    hdr.pay_data = sig ? 0x80000001u : 0u;
+    hdr.pay_addr = sig
                        ? static_cast<uint32_t>(kGaudi2Sm2Base + uint64_t(sob_id) * 4ull)
                        : 0u;
     std::memcpy(buf, &hdr, sizeof(hdr));
@@ -1154,6 +1176,7 @@ void DirectRuntime::wait_all_bg_pdma(uint64_t timeout_us) {
 }
 
 void DirectRuntime::pdma_h2d_from_stage_unlocked(uint64_t dst_dev, uint64_t bytes) {
+  wait_all_async_unlocked();
   __sync_synchronize();
   constexpr size_t cmd_bytes = sizeof(sched_arc_cmd_pdma_batch_transfer_t) +
                                sizeof(sched_arc_pdma_commands_params_t);
@@ -1498,6 +1521,28 @@ uint64_t DirectRuntime::submit_chain_async(
     }
     all_mask |= p->active_eng_mask_;
   }
+  if (const char* dbg = std::getenv("VLLM_DIRECT_DEBUG_CHAIN"); dbg && dbg[0] == '2') {
+    std::fprintf(stderr,
+                 "[submit_chain_async hfc=%llu] arena=0x%llx pre=%zu plans=%zu post=%zu\n",
+                 (unsigned long long)(hfc_submitted_ + 1ull),
+                 (unsigned long long)hbm_arena_info_.device_address,
+                 pre_h2d.size(), plans.size(), post_d2h.size());
+    for (size_t i = 0; i < pre_h2d.size(); ++i) {
+      std::fprintf(stderr, "  pre[%zu]: 0x%llx -> 0x%llx (%u B)\n",
+                   i, (unsigned long long)pre_h2d[i].src_dev,
+                   (unsigned long long)pre_h2d[i].dst_dev, pre_h2d[i].bytes);
+    }
+    for (size_t i = 0; i < plans.size(); ++i) {
+      const auto* p = plans[i];
+      std::fprintf(stderr, "  plan[%zu] '%s': dev=0x%llx..0x%llx (off=0x%llx sz=%llu)\n",
+                   i, p->name().c_str(),
+                   (unsigned long long)p->hbm_block_.dev_addr,
+                   (unsigned long long)(p->hbm_block_.dev_addr + p->hbm_block_.size),
+                   (unsigned long long)p->hbm_block_.offset_from_base,
+                   (unsigned long long)p->hbm_block_.size);
+    }
+    std::fflush(stderr);
+  }
 
   constexpr uint8_t kChainFenceId = 63;
   // Reserve 4-aligned 2-write monitor + dedicated 1-write monitor in top 8 slots of mon_pool_
@@ -1519,7 +1564,8 @@ uint64_t DirectRuntime::submit_chain_async(
   };
 
   const uint32_t max_sub_ccb =
-      std::min<uint32_t>(52u * 1024u, (ccb_size_ > 8192u) ? (ccb_size_ - 8192u) : ccb_size_);
+      std::min<uint32_t>(52u * 1024u,
+                         (ccb_size_ > 8192u) ? (ccb_size_ - 8192u) : ccb_size_);
   static const bool nowait_slice = []() {
     const char* e = std::getenv("VLLM_QWEN4_DIRECT_ASYNC_NOWAIT_SLICE");
     return !e || (e[0] != '0');
@@ -1562,7 +1608,10 @@ uint64_t DirectRuntime::submit_chain_async(
   size_t sub_start = 0;
   bool emitted_pre = false;
   while (sub_start < plans.size()) {
-    uint32_t sub_est = emitted_pre ? 512u : 2048u;
+    uint32_t sub_est =
+        emitted_pre
+            ? 512u
+            : (2048u + static_cast<uint32_t>(pre_h2d.size()) * 64u);
     size_t sub_end = sub_start;
     while (sub_end < plans.size()) {
       uint32_t pb = est_plan_ccb_live(*plans[sub_end], /*commit=*/false);
@@ -1576,15 +1625,21 @@ uint64_t DirectRuntime::submit_chain_async(
 
     if (!emitted_pre) {
       if (!pre_h2d.empty()) {
+        constexpr size_t kMaxBatch = SCHED_PDMA_MAX_BATCH_TRANSFER_COUNT;
+        const uint16_t n_pre_batches =
+            static_cast<uint16_t>((pre_h2d.size() + kMaxBatch - 1u) / kMaxBatch);
         lbw_scratch_.clear();
         lbw_scratch_.push_back({gaudi2_to_lbu(kGaudi2Sm2Base + uint64_t(pdma_sob) * 4ull), 0u});
-        append_monitor_cached(lbw_scratch_, term_mon_1w, pdma_sob, 1u, &tw_fence, 1);
+        append_monitor_cached(lbw_scratch_, term_mon_1w, pdma_sob, n_pre_batches, &tw_fence, 1);
         emit_lbw_writes(lbw_scratch_);
-        emit_pdma_batch_to_sob(pre_h2d, /*is_d2h=*/false, pdma_sob);
+        emit_pdma_batch_to_sob(pre_h2d, /*is_d2h=*/false, pdma_sob,
+                               /*signal_each_batch=*/true);
         emit_sched_fence_wait(kChainFenceId, 1);
       }
       emit_update_recipe_base(hbm_arena_info_.device_address, all_mask);
       emitted_pre = true;
+    } else if (!nowait_slice) {
+      emit_update_recipe_base(hbm_arena_info_.device_address, all_mask);
     }
 
     for (size_t idx = sub_start; idx < sub_end; ++idx) {
@@ -1626,11 +1681,15 @@ uint64_t DirectRuntime::submit_chain_async(
     }
 
     if (is_final_slice && !post_d2h.empty()) {
+      constexpr size_t kMaxBatch = SCHED_PDMA_MAX_BATCH_TRANSFER_COUNT;
+      const uint16_t n_post_batches =
+          static_cast<uint16_t>((post_d2h.size() + kMaxBatch - 1u) / kMaxBatch);
       lbw_scratch_.clear();
       lbw_scratch_.push_back({gaudi2_to_lbu(kGaudi2Sm2Base + uint64_t(pdma_sob) * 4ull), 0u});
-      append_monitor_cached(lbw_scratch_, term_mon_2w, pdma_sob, 1u, tw_both, 2);
+      append_monitor_cached(lbw_scratch_, term_mon_2w, pdma_sob, n_post_batches, tw_both, 2);
       emit_lbw_writes(lbw_scratch_);
-      emit_pdma_batch_to_sob(post_d2h, /*is_d2h=*/true, pdma_sob);
+      emit_pdma_batch_to_sob(post_d2h, /*is_d2h=*/true, pdma_sob,
+                             /*signal_each_batch=*/true);
       emit_sched_fence_wait(kChainFenceId, 1);
     }
 
@@ -2071,8 +2130,59 @@ SyncToken DirectPlan::add_edma_batch(const std::vector<EdmaCopyItem>& items,
       emit_lin_dma(q, it->src_addr, it->dst_addr, it->bytes, it->is_memset,
                    /*wrcomp=*/false, /*eb=*/false, /*swtc=*/false, /*mb=*/false);
     }
-    // Engine barrier + message barrier ensures all LIN_DMA writes have landed
+  //Engine barrier + message barrier ensures all LIN_DMA writes have landed
     // in SRAM/HBM before signaling SM2 SOB!
+    emit_msg_long(q, sob_addr, 0x80000001u, /*eb=*/true, /*swtc=*/false,
+                  /*mb=*/true);
+  }
+
+  SyncToken tok{sob, static_cast<uint16_t>(n_active), ProducerGroup::EDMA};
+  all_tokens_.push_back(tok);
+  return tok;
+}
+
+SyncToken DirectPlan::add_edma_per_engine(
+    const std::array<std::vector<EdmaCopyItem>, kNumEdmaEngines>& per_eng,
+    const std::vector<SyncToken>& waits) {
+  if (finalized_) throw std::runtime_error("DirectPlan already finalized");
+
+  uint32_t active_engs[kNumEdmaEngines];
+  size_t n_active = 0;
+  for (uint32_t e = 0; e < kNumEdmaEngines; ++e) {
+    bool has_bytes = false;
+    for (const auto& it : per_eng[e]) {
+      if (it.bytes > 0) {
+        has_bytes = true;
+        break;
+      }
+    }
+    if (has_bytes) active_engs[n_active++] = e;
+  }
+  if (n_active == 0) return {};
+
+  static const uint64_t kEdmaF2[kNumEdmaEngines] = {
+      gaudi2_edma_fence2_addr(0), gaudi2_edma_fence2_addr(1),
+      gaudi2_edma_fence2_addr(2), gaudi2_edma_fence2_addr(3),
+      gaudi2_edma_fence2_addr(4)};
+  static const uint64_t kEdmaF3[kNumEdmaEngines] = {
+      gaudi2_edma_fence3_addr(0), gaudi2_edma_fence3_addr(1),
+      gaudi2_edma_fence3_addr(2), gaudi2_edma_fence3_addr(3),
+      gaudi2_edma_fence3_addr(4)};
+  if (!waits.empty()) {
+    wire_waits_to_engines(waits, ProducerGroup::EDMA, kEdmaF2, kEdmaF3,
+                          edma_qman_, active_engs, n_active);
+  }
+
+  uint16_t sob = alloc_sob();
+  uint64_t sob_addr = kGaudi2Sm2Base + uint64_t(sob) * 4ull;
+  for (size_t i = 0; i < n_active; ++i) {
+    uint32_t e = active_engs[i];
+    auto& q = edma_qman_[e];
+    for (const auto& it : per_eng[e]) {
+      if (it.bytes == 0) continue;
+      emit_lin_dma(q, it.src_addr, it.dst_addr, it.bytes, it.is_memset,
+                   /*wrcomp=*/false, /*eb=*/false, /*swtc=*/false, /*mb=*/false);
+    }
     emit_msg_long(q, sob_addr, 0x80000001u, /*eb=*/true, /*swtc=*/false,
                   /*mb=*/true);
   }
@@ -3310,7 +3420,7 @@ void DirectPlan::finalize_batch_mode(DirectRuntime& rt,
                     imgs[i].hbm_img.end());
     cur += sz;
   }
-  if (std::getenv("VLLM_DIRECT_DEBUG_CHAIN")) {
+  if (const char* dbg = std::getenv("VLLM_DIRECT_DEBUG_CHAIN"); dbg && dbg[0] == '2') {
     std::fprintf(stderr,
                  "[finalize_batch] n=%zu total_bytes=%zu big_off=%llu big_core=0x%x arena_size=%llu arena_core=0x%x\n",
                  pending.size(), total_bytes, (unsigned long long)big_blk.offset_from_base,
@@ -3328,36 +3438,351 @@ DirectRuntime::PdmaAsyncCopy DirectPlan::finalize_batch_to_slot(
     void* host_stage, uint64_t host_stage_dev, size_t max_bytes) {
   std::vector<DirectPlan*> pending;
   pending.reserve(plans.size());
+  size_t est_total = 0;
   for (auto* p : plans) {
-    if (p && !p->finalized_) pending.push_back(p);
+    if (p && !p->finalized_) {
+      pending.push_back(p);
+      size_t raw_q = 512u + p->tpc_qman_blob_.size();
+      for (const auto& q : p->mme_qman_) raw_q += q.size() + 16u;
+      for (const auto& q : p->edma_qman_) raw_q += q.size() + 16u;
+      est_total += raw_q + p->tpc_cmd_refs_.size() * 16u + (raw_q / 2000u) * 16u + 8192u;
+    }
   }
   if (pending.empty()) return {0ull, 0ull, 0u};
 
-  std::vector<BuiltPlanImage> imgs;
-  imgs.reserve(pending.size());
-  size_t total_bytes = 0;
-  for (auto* p : pending) {
-    imgs.push_back(p->build_image_locked());
-    total_bytes += imgs.back().hbm_img.size();
+  const size_t cap = std::min<size_t>(static_cast<size_t>(dst_hbm.size), max_bytes);
+  if (est_total > cap) {
+    throw std::runtime_error("DirectPlan::finalize_batch_to_slot: QMAN blob est overflow (" +
+                             std::to_string(est_total) + " B > " + std::to_string(cap) + " B)");
   }
-  if (total_bytes > dst_hbm.size || total_bytes > max_bytes) {
-    throw std::runtime_error("DirectPlan::finalize_batch_to_slot: QMAN blob overflow (" +
-                             std::to_string(total_bytes) + " B)");
-  }
-  auto* dst_host = static_cast<uint8_t*>(host_stage);
-  size_t cur = 0;
-  for (size_t i = 0; i < pending.size(); ++i) {
-    size_t sz = imgs[i].hbm_img.size();
+
+  auto qman_pkt_size = [](const uint8_t* ptr, size_t rem) -> size_t {
+    if (rem < 8u) return rem;
+    uint32_t w0 = 0, w1 = 0;
+    std::memcpy(&w0, ptr, 4);
+    std::memcpy(&w1, ptr + 4, 4);
+    uint32_t op = (w1 >> 24) & 0x1Fu;
+    switch (op) {
+      case 0x1u: return 8u;
+      case 0x2u: return 8u + size_t(w0 & 0xFFFFu) * 8u;
+      case 0x3u: return 16u;
+      case 0x8u: return 8u;
+      case 0x9u: return 24u;
+      case 0xAu: return 8u;
+      default:   return 8u;
+    }
+  };
+  auto group_non_empty = [](const std::vector<std::vector<uint8_t>>& v) {
+    for (const auto& b : v) {
+      if (!b.empty()) return true;
+    }
+    return false;
+  };
+
+  auto* dst_base = static_cast<uint8_t*>(host_stage);
+  size_t total_cur = 0;
+
+  for (DirectPlan* p : pending) {
+    const auto& terms = p->terminals_.empty() ? p->all_tokens_ : p->terminals_;
+    if (terms.empty()) {
+      throw std::runtime_error("DirectPlan '" + p->name_ + "': empty plan");
+    }
+    if (terms.size() == 1) {
+      p->done_sob_ = terms[0].sob_id;
+      p->done_count_ = terms[0].count;
+    } else {
+      p->done_sob_ = p->alloc_sob();
+      p->done_count_ = static_cast<uint16_t>(terms.size());
+      uint64_t done_addr = kGaudi2Sm2Base + uint64_t(p->done_sob_) * 4ull;
+      for (const auto& t : terms) {
+        uint16_t mon_id = p->alloc_special_monitor();
+        MonitorSetup ms{};
+        ms.mon_id = mon_id;
+        ms.sob_id = t.sob_id;
+        ms.target_val = t.count;
+        ms.num_writes = 1;
+        ms.writes[0] = {done_addr, 0x80000001u};
+        p->special_monitors_.push_back(ms);
+      }
+    }
+
+    const bool mme_act = group_non_empty(p->mme_qman_);
+    const bool tpc_act = !p->tpc_cmd_refs_.empty();
+    const bool edma_act = group_non_empty(p->edma_qman_);
+    p->active_eng_mask_ = (mme_act ? 1u : 0u) | (tpc_act ? 2u : 0u) | (edma_act ? 4u : 0u);
+
+    uint8_t* stage = dst_base + total_cur;
+    const size_t plan_cap = cap - total_cur;
+    size_t img_sz = 0;
+    auto pad_stage = [&](size_t align) {
+      size_t nxt = align_up(img_sz, align);
+      if (nxt > plan_cap) {
+        throw std::runtime_error("DirectPlan::finalize_batch_to_slot: QMAN blob overflow");
+      }
+      if (nxt > img_sz) {
+        std::memset(stage + img_sz, 0, nxt - img_sz);
+        img_sz = nxt;
+      }
+    };
+    auto append_stage = [&](const void* src, size_t n) {
+      if (img_sz + n > plan_cap) {
+        throw std::runtime_error("DirectPlan::finalize_batch_to_slot: QMAN blob overflow");
+      }
+      std::memcpy(stage + img_sz, src, n);
+      img_sz += n;
+    };
+
+    const size_t shared_nop_rel_off = 0;
+    {
+      uint32_t nop_pkt[2] = {0u, (0xAu << 24) | (1u << 29) | (1u << 30) | (1u << 31)};
+      append_stage(nop_pkt, 8u);
+      pad_stage(256u);
+    }
+
+    for (int s = 0; s < 3; ++s) p->fin_chunks_[s].clear();
+    const uint64_t plan_base_off = dst_hbm.offset_from_base + total_cur;
+
+    auto place_buf = [&](uint8_t cpu_idx, const std::vector<uint8_t>& buf,
+                         std::vector<StaticChunkEntry>& dst) {
+      pad_stage(8u);
+      size_t base_off = img_sz;
+      append_stage(buf.data(), buf.size());
+      if (buf.size() <= 8000u) {
+        dst.push_back({cpu_idx, base_off, buf.size()});
+        return;
+      }
+      const uint8_t* bp = buf.data();
+      const size_t bsz = buf.size();
+      size_t pos = 0;
+      while (pos < bsz) {
+        size_t chunk_start = pos;
+        size_t chunk_len = 0;
+        while (pos < bsz) {
+          size_t psz = qman_pkt_size(bp + pos, bsz - pos);
+          if (psz == 0 || pos + psz > bsz) {
+            throw std::runtime_error("DirectPlan: corrupt QMAN packet stream");
+          }
+          if (chunk_len > 0 && chunk_len + psz > 8000u) break;
+          chunk_len += psz;
+          pos += psz;
+        }
+        dst.push_back({cpu_idx, base_off + chunk_start, chunk_len});
+      }
+    };
+
+    auto place_per_eng = [&](int slot, std::vector<std::vector<uint8_t>>& qv) {
+      for (size_t e = 0; e < qv.size(); ++e) {
+        if (qv[e].empty()) {
+          p->fin_chunks_[slot].push_back({static_cast<uint8_t>(e), shared_nop_rel_off, 8u});
+        } else {
+          emit_nop(qv[e], /*eb=*/true, /*swtc=*/true, /*mb=*/true);
+          place_buf(static_cast<uint8_t>(e), qv[e], p->fin_chunks_[slot]);
+        }
+      }
+    };
+    if (mme_act) place_per_eng(0, p->mme_qman_);
+    if (edma_act) place_per_eng(2, p->edma_qman_);
+
+    if (tpc_act) {
+      pad_stage(8u);
+      size_t blob_base = img_sz;
+      append_stage(p->tpc_qman_blob_.data(), p->tpc_qman_blob_.size());
+      for (const auto& ref : p->tpc_cmd_refs_) {
+        if (ref.len == 0) continue;
+        if (ref.len <= 8000u) {
+          p->fin_chunks_[1].push_back({ref.cpu_index, blob_base + ref.off, ref.len});
+        } else {
+          const uint8_t* ptr = p->tpc_qman_blob_.data() + ref.off;
+          size_t pos = 0;
+          while (pos < ref.len) {
+            size_t chunk_start = pos;
+            size_t chunk_len = 0;
+            while (pos < ref.len) {
+              size_t psz = qman_pkt_size(ptr + pos, ref.len - pos);
+              if (psz == 0 || pos + psz > ref.len) {
+                throw std::runtime_error("DirectPlan: corrupt TPC QMAN packet");
+              }
+              if (chunk_len > 0 && chunk_len + psz > 8000u) break;
+              chunk_len += psz;
+              pos += psz;
+            }
+            p->fin_chunks_[1].push_back(
+                {ref.cpu_index, blob_base + ref.off + chunk_start, chunk_len});
+          }
+        }
+      }
+      p->fin_chunks_[1].push_back({static_cast<uint8_t>(CPU_INDEX_ALL), shared_nop_rel_off, 8u});
+    }
+    pad_stage(256u);
+
+    const uint8_t eng_groups[3] = {
+        SCAL_MME_COMPUTE_GROUP, SCAL_TPC_COMPUTE_GROUP, SCAL_EDMA_COMPUTE_GROUP};
+    const bool eng_active[3] = {mme_act, tpc_act, edma_act};
+    std::array<BuiltPlanImage::GroupRel, 3> rel_ecbs{};
+
+    for (int slot = 0; slot < 3; ++slot) {
+      rel_ecbs[slot].active = eng_active[slot];
+      rel_ecbs[slot].engine_group = eng_groups[slot];
+      if (!eng_active[slot]) continue;
+
+      pad_stage(256u);
+      if (img_sz + 256u > plan_cap) {
+        throw std::runtime_error("DirectPlan::finalize_batch_to_slot: ECB overflow");
+      }
+      rel_ecbs[slot].dyn_rel_off = img_sz;
+      std::memset(stage + img_sz, 0, 256u);
+      eng_arc_cmd_list_size_t d_ls{};
+      d_ls.cmd_type = ECB_CMD_LIST_SIZE;
+      d_ls.yield = 0;
+      d_ls.topology_start = 1;
+      d_ls.list_size = 256;
+      std::memcpy(stage + img_sz, &d_ls, 4);
+      eng_arc_cmd_nop_t d_nop{};
+      d_nop.cmd_type = ECB_CMD_NOP;
+      d_nop.yield = 1;
+      d_nop.switch_cq = 1;
+      d_nop.padding = 62;
+      std::memcpy(stage + img_sz + 4, &d_nop, 4);
+      img_sz += 256u;
+
+      rel_ecbs[slot].static_rel_off = img_sz;
+      p->fin_st_ecb_.clear();
+      p->fin_st_ecb_.resize(4, 0);
+
+      auto pad_st_chunk = [&](size_t need_bytes) {
+        size_t rem = 256u - (p->fin_st_ecb_.size() % 256u);
+        if (need_bytes > rem) {
+          eng_arc_cmd_nop_t nop{};
+          nop.cmd_type = ECB_CMD_NOP;
+          nop.yield = 0;
+          nop.switch_cq = 0;
+          nop.padding = static_cast<uint32_t>((rem / 4u) - 1u);
+          size_t pos = p->fin_st_ecb_.size();
+          p->fin_st_ecb_.resize(pos + rem, 0);
+          std::memcpy(p->fin_st_ecb_.data() + pos, &nop, 4);
+        }
+      };
+
+      for (const auto& entry : p->fin_chunks_[slot]) {
+        pad_st_chunk(sizeof(eng_arc_cmd_static_desc_v2_t));
+        eng_arc_cmd_static_desc_v2_t cmd{};
+        cmd.cmd_type = ECB_CMD_STATIC_DESC_V2;
+        cmd.yield = 0;
+        cmd.cpu_index = entry.cpu_index;
+        cmd.size = static_cast<uint32_t>(entry.chunk_bytes);
+        cmd.addr_index = 0;
+        cmd.addr_offset = static_cast<uint32_t>(plan_base_off + entry.rel_off);
+        size_t pos = p->fin_st_ecb_.size();
+        p->fin_st_ecb_.resize(pos + sizeof(cmd), 0);
+        std::memcpy(p->fin_st_ecb_.data() + pos, &cmd, sizeof(cmd));
+      }
+
+      pad_st_chunk(4);
+      size_t rem_end = 256u - (p->fin_st_ecb_.size() % 256u);
+      eng_arc_cmd_nop_t end_nop{};
+      end_nop.cmd_type = ECB_CMD_NOP;
+      end_nop.yield = 1;
+      end_nop.switch_cq = 0;
+      end_nop.padding = static_cast<uint32_t>((rem_end / 4u) - 1u);
+      size_t pos = p->fin_st_ecb_.size();
+      p->fin_st_ecb_.resize(pos + rem_end, 0);
+      std::memcpy(p->fin_st_ecb_.data() + pos, &end_nop, 4);
+
+      eng_arc_cmd_list_size_t s_ls{};
+      s_ls.cmd_type = ECB_CMD_LIST_SIZE;
+      s_ls.yield = 0;
+      s_ls.topology_start = 1;
+      s_ls.list_size = static_cast<uint32_t>(p->fin_st_ecb_.size());
+      std::memcpy(p->fin_st_ecb_.data(), &s_ls, 4);
+
+      rel_ecbs[slot].static_size = p->fin_st_ecb_.size();
+      append_stage(p->fin_st_ecb_.data(), p->fin_st_ecb_.size());
+    }
+    pad_stage(256u);
+
     DirectHbmBlock sub{};
-    sub.dev_addr = dst_hbm.dev_addr + cur;
-    sub.core_addr = dst_hbm.core_addr + static_cast<uint32_t>(cur);
-    sub.offset_from_base = dst_hbm.offset_from_base + cur;
-    sub.size = sz;
-    pending[i]->commit_image_locked(imgs[i], sub, imgs[i].hbm_img);
-    std::memcpy(dst_host + cur, imgs[i].hbm_img.data(), sz);
-    cur += sz;
+    sub.dev_addr = dst_hbm.dev_addr + total_cur;
+    sub.core_addr = dst_hbm.core_addr + static_cast<uint32_t>(total_cur);
+    sub.offset_from_base = plan_base_off;
+    sub.size = img_sz;
+    p->hbm_block_ = sub;
+
+    for (int slot = 0; slot < 3; ++slot) {
+      const auto& r = rel_ecbs[slot];
+      auto& gl = p->groups_[slot];
+      gl.active = r.active;
+      gl.engine_group = r.engine_group;
+      if (!r.active) continue;
+      gl.dyn_core_addr = sub.core_addr + static_cast<uint32_t>(r.dyn_rel_off);
+      gl.static_off_chunks = static_cast<uint32_t>((r.static_rel_off - r.dyn_rel_off) / 256u);
+      gl.static_eng_stride_chunks = 0;
+      gl.single_static_chunk = (r.static_size == 256u);
+    }
+    p->staged_bytes_ = 0;
+    p->finalized_ = true;
+    total_cur += img_sz;
   }
-  return {host_stage_dev, dst_hbm.dev_addr, static_cast<uint32_t>(total_bytes)};
+  return {host_stage_dev, dst_hbm.dev_addr, static_cast<uint32_t>(total_cur)};
+}
+
+void DirectChainSink::finalize_and_push_transient_batch(
+    std::vector<std::unique_ptr<DirectPlan>>& batch) {
+  if (!rt || batch.empty()) return;
+  std::vector<DirectPlan*> mut_ptrs;
+  mut_ptrs.reserve(batch.size());
+  size_t est_total = 0;
+  for (auto& up : batch) {
+    if (!up) continue;
+    mut_ptrs.push_back(up.get());
+    size_t raw_q = 512u + up->tpc_qman_blob_.size();
+    for (const auto& q : up->mme_qman_) raw_q += q.size() + 16u;
+    for (const auto& q : up->edma_qman_) raw_q += q.size() + 16u;
+    est_total += raw_q + up->tpc_cmd_refs_.size() * 16u + (raw_q / 2000u) * 16u + 8192u;
+  }
+  if (mut_ptrs.empty()) return;
+  const size_t need_aligned = (est_total + 255u) & ~size_t(255u);
+
+  constexpr size_t kChainStageBaseOff = 4096u + 262144u + 4ull * 1024ull * 1024ull;
+  DirectHostBlock host_blk = rt->acquire_moe_host_stage();
+  const size_t stage_total_cap =
+      (host_blk.size > kChainStageBaseOff)
+          ? static_cast<size_t>(host_blk.size - kChainStageBaseOff)
+          : 0u;
+
+  if (need_aligned <= stage_total_cap) {
+    if (host_stage_cur + need_aligned > stage_total_cap ||
+        rt->hbm_scratch_free() < need_aligned + 65536ull) {
+      flush_and_wait();
+    }
+    if (host_stage_cur + need_aligned <= stage_total_cap &&
+        rt->hbm_scratch_free() >= need_aligned) {
+      const uint64_t mark = rt->save_hbm_scratch();
+      DirectHbmBlock dst_hbm = rt->alloc_hbm_scratch(need_aligned, 256);
+      try {
+        auto h2d = DirectPlan::finalize_batch_to_slot(
+            mut_ptrs, dst_hbm,
+            static_cast<uint8_t*>(host_blk.host_ptr) + kChainStageBaseOff + host_stage_cur,
+            host_blk.dev_addr + kChainStageBaseOff + host_stage_cur,
+            stage_total_cap - host_stage_cur);
+        const size_t act_aligned = (size_t(h2d.bytes) + 255u) & ~size_t(255u);
+        rt->restore_hbm_scratch(mark + act_aligned);
+        host_stage_cur += act_aligned;
+        if (h2d.bytes > 0) pre_h2d.push_back(h2d);
+        for (auto& up : batch) {
+          if (up) push_transient(std::move(up));
+        }
+        return;
+      } catch (const std::runtime_error&) {
+        rt->restore_hbm_scratch(mark);
+      }
+    }
+  }
+
+  ensure_transient_headroom(need_aligned + 65536ull);
+  DirectPlan::finalize_batch(*rt, mut_ptrs, /*transient=*/true);
+  for (auto& up : batch) {
+    if (up) push_transient(std::move(up));
+  }
 }
 
 }  // namespace vllm_direct

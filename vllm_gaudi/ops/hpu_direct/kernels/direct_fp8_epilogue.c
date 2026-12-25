@@ -12,7 +12,7 @@
 //   mode == 6: SharedExpert down * sigmoid(se_gate) -> out_bf16 (no aux residual read; overlapped in MoE gather_x!)
 #include "direct_common.h"
 
-__local__ bfloat128 epi_wsc_vlm[32];  // 8 KiB VLM: cached BF16 w_scale (up to N_tile=4096!)
+__local__ bfloat128 epi_wsc_vlm[40];  // 10 KiB VLM: cached BF16 w_scale (up to N_tile=5120!)
 __local__ bfloat128 epi_act_vlm[16];  // 4 KiB VLM: SharedExpert SwiGLU act (up to I=2048!)
 
 void main(tensor y_raw, tensor x_scale, tensor w_scale, tensor aux_t, tensor se_gate_t,
@@ -107,8 +107,8 @@ void main(tensor y_raw, tensor x_scale, tensor w_scale, tensor aux_t, tensor se_
     const int lim = (end[0] < M_tile) ? end[0] : M_tile;
     if (begin[0] >= lim) return;
 
-    // Cache w_scale[col_base .. col_base + N_tile - 1] * extra_scale in VLM ONCE per core (when N_tile <= 4096)!
-    if (n128 <= 32) {
+    // Cache w_scale[col_base .. col_base + N_tile - 1] * extra_scale in VLM ONCE per core (when N_tile <= 5120)!
+    if (n128 <= 40) {
         for (int j = 0; j < n128; ++j) {
             int c = col_base + (j << 7);
             float64 w0 = v_f32_ld_tnsr_b((int5){c,      0, 0, 0, 0}, w_scale) * v_extra;

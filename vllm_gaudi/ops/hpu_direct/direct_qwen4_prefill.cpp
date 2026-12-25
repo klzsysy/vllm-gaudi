@@ -52,7 +52,7 @@ uint64_t DirectQwen4PrefillEngine::required_scratch_bytes(uint32_t max_tokens) {
   add_p(32ull * 128ull * 128ull * 4ull);  // h_gdn_st_io (2 MiB)
   add_p(32ull * 128ull * 128ull * 4ull);  // h_gdn_st_snap (2 MiB)
   const uint64_t max_tiles = std::max<uint64_t>(128ull, (T + 127ull) / 128ull + 64ull);
-  add_p(4096ull);             // small meta (amax, ple_aux)
+  add_p(8192ull);             // small meta (amax, 64-seq ple_aux)
   add_p(max_tiles * 4ull * 2ull);            // h_qsa_tile_loc0 + h_qsa_tile_endg
   add_p((T + 64ull * 128ull) * 4ull);        // h_qsa_q_pos (multi-seq padded)
   add_p(max_tiles * 768ull * 4ull);          // h_qsa_out_gids
@@ -60,30 +60,40 @@ uint64_t DirectQwen4PrefillEngine::required_scratch_bytes(uint32_t max_tokens) {
   add_p(8192ull);             // h_dummy (8 KiB, also covers 1-tok PLE emb scratch)
 
   // Union block sizes
+  // GDN: h_attn_out is allocated disjointly from h_gdn_v (* 3ull instead of * 2ull) so multi-seq
+  // conv1d on seq >= 1 never clobbers prior sequences' normalized FP8 attn_out!
   uint64_t gdn_b = align256_u64(T * 12416ull * 2ull) +
                    align256_u64(T * 2048ull * 2ull) * 2ull +
-                   align256_u64(T * 4096ull * 2ull) * 2ull +
+                   align256_u64(T * 4096ull * 2ull) * 3ull +
                    align256_u64(T * 32ull * 4ull) * 2ull;
-  uint64_t qsa_b = align256_u64(T * 9856ull * 2ull) +
-                   align256_u64(T_pad * 4096ull * 2ull) * 3ull +
-                   align256_u64(T * 512ull * 2ull) +
-                   align256_u64(T * 4096ull * 2ull) * 2ull +
-                   align256_u64(T_pad * 512ull * 2ull) * 2ull +
-                   align256_u64(T * 128ull * 2ull);
+  // QSA: Phase-A pre-SDPA scratch (h_qkv_idx, h_k_rope, h_idx_k) is dead once q4_pf_qsa_pre
+  // drains at kChainFenceId, so Phase-B SDPA/gate scratch aliases that region cleanly.
+  const uint64_t qsa_live = align256_u64(T_pad * 4096ull * 2ull) +
+                            align256_u64(T * 4096ull * 2ull) +
+                            align256_u64(T_pad * 512ull * 2ull);
+  const uint64_t qsa_phase_a = align256_u64(T * 9856ull * 2ull) +
+                               align256_u64(T * 512ull * 2ull) +
+                               align256_u64(T * 128ull * 2ull);
+  const uint64_t qsa_phase_b = align256_u64(T_pad * 4096ull * 2ull) * 2ull +
+                               align256_u64(T * 4096ull * 2ull) +
+                               align256_u64(T_pad * 512ull * 2ull);
+  uint64_t qsa_b = qsa_live + std::max(qsa_phase_a, qsa_phase_b);
   uint64_t ple_b = align256_u64(T * 2048ull * 2ull) +
                    align256_u64(T * 10240ull * 2ull) +
                    align256_u64(T * 8192ull * 2ull) * 2ull;
+  // P2.3: When VLLM_QWEN4_MOE_SINGLE_STAGE=1, gu_bf16/act_fp8/y2_bf16 stay 100% inside 48 MiB SRAM,
+  // saving ~329 MiB at T=8K and ~1.19 GiB at T=32K!
+  const bool single_stage_moe = moe_single_stage_enabled();
   uint64_t moe_b = align256_u64(T * 1408ull * 2ull) +
                    align256_u64(T * 8ull * 4ull) +
                    align256_u64(T * 8ull * 2ull) +
                    align256_u64(T * 512ull * 2ull) +
                    align256_u64(T * 2ull) +
                    align256_u64(T * 2048ull * 2ull) +
-                   align256_u64(T * 2048ull) +
-                   align256_u64(T * 4ull) +
                    align256_u64(tk_pad * 2048ull) +
-                   align256_u64(tk_pad * 512ull) +
-                   align256_u64(tk_pad * 2048ull * 2ull) +
+                   (single_stage_moe ? 0ull
+                                     : (align256_u64(tk_pad * 512ull) +
+                                        align256_u64(tk_pad * 2048ull * 2ull))) +
                    align256_u64(T * 8ull * 2048ull * 2ull) +
                    align256_u64(tk_pad * 4ull) * 3ull;
 
@@ -220,7 +230,7 @@ void DirectQwen4PrefillEngine::setup_hbm_layout(uint64_t base, uint64_t bytes) {
   hm_.h_qsa_q_pos     = alloc((T + 64ull * 128ull) * 4ull);
   hm_.h_qsa_out_gids  = alloc(max_tiles * 768ull * 4ull);
   hm_.h_qsa_out_slots = alloc(max_tiles * 768ull * 4ull);
-  hm_.h_ple_aux       = alloc(128ull * 4ull);
+  hm_.h_ple_aux       = alloc(64ull * 64ull);  // 64 B per sequence (up to 64 packed sequences!)
   hm_.h_dummy         = alloc(8192ull);
 
   const uint64_t blk_base = cur;
@@ -234,20 +244,24 @@ void DirectQwen4PrefillEngine::setup_hbm_layout(uint64_t base, uint64_t bytes) {
   hm_.h_gdn_g    = alloc(T * 32ull * 4ull);
   hm_.h_gdn_beta = alloc(T * 32ull * 4ull);
   hm_.h_gdn_out  = alloc(T * 4096ull * 2ull);
-  hm_.h_attn_out = hm_.h_gdn_v;  // h_gdn_v is dead once DirectSramGdnPrefill finishes!
+  hm_.h_attn_out = alloc(T * 4096ull * 2ull);  // Disjoint from h_gdn_v for multi-seq safety!
 
   // --- QSA Union ---
   cur = blk_base;
-  hm_.h_qkv_idx      = alloc(T * 9856ull * 2ull);
   hm_.h_q_rope       = alloc(T_pad * 16ull * 256ull * 2ull);
-  hm_.h_k_rope       = alloc(T * 2ull * 256ull * 2ull);
   hm_.h_gate         = alloc(T * 16ull * 256ull * 2ull);
   hm_.h_idx_q        = alloc(T_pad * 4ull * 128ull * 2ull);
+  const uint64_t qsa_phase_base = cur;
+  hm_.h_qkv_idx      = alloc(T * 9856ull * 2ull);
+  hm_.h_k_rope       = alloc(T * 2ull * 256ull * 2ull);
   hm_.h_idx_k        = alloc(T * 128ull * 2ull);
+  const uint64_t qsa_phase_a_end = cur;
+  cur = qsa_phase_base;
   hm_.h_qsa_sdpa_out = alloc(T_pad * 16ull * 256ull * 2ull);
   hm_.h_qsa_attn_out = alloc(T * 16ull * 256ull * 2ull);
   hm_.h_q_rope_tmp   = alloc(T_pad * 16ull * 256ull * 2ull);
   hm_.h_idx_q_tmp    = alloc(T_pad * 4ull * 128ull * 2ull);
+  cur = std::max(qsa_phase_a_end, cur);
 
   // --- PLE Union ---
   cur = blk_base;
@@ -268,8 +282,13 @@ void DirectQwen4PrefillEngine::setup_hbm_layout(uint64_t base, uint64_t bytes) {
   hm_.moe_sc.x_fp8         = hm_.h_x_fp8;
   hm_.moe_sc.x_scale       = hm_.h_x_sc;
   hm_.moe_sc.x_perm_fp8    = alloc(tk_pad * 2048ull);
-  hm_.moe_sc.act_fp8       = alloc(tk_pad * 512ull);
-  hm_.moe_sc.y2_bf16       = alloc(tk_pad * 2048ull * 2ull);
+  if (moe_single_stage_enabled()) {
+    hm_.moe_sc.act_fp8     = 0;
+    hm_.moe_sc.y2_bf16     = 0;
+  } else {
+    hm_.moe_sc.act_fp8     = alloc(tk_pad * 512ull);
+    hm_.moe_sc.y2_bf16     = alloc(tk_pad * 2048ull * 2ull);
+  }
   hm_.moe_sc.y_partials    = alloc(T * 8ull * 2048ull * 2ull);
   hm_.moe_sc.x_perm_scale  = alloc(tk_pad * 4ull);
   hm_.moe_sc.wt_perm       = alloc(tk_pad * 4ull);
@@ -285,13 +304,22 @@ void DirectQwen4PrefillEngine::prewarm_prefill_mme_shapes() {
 }
 
 void DirectQwen4PrefillEngine::run_prologue(
-    const DirectPrefillStepArgs& args, std::vector<QsaSeqMeta>& qsa_meta) {
+    const DirectPrefillStepArgs& args, std::vector<QsaSeqMeta>& qsa_meta,
+    DirectChainSink* sink) {
   const uint32_t T = args.T;
-  // Hoist QSA per-tile loc0/endg & per-token q_pos H2D ONCE per step (instead of 10x per step!).
+  // Hoist QSA per-tile loc0/endg, per-token q_pos & PLE per-seq aux H2D ONCE per step!
   qsa_meta.resize(args.seqs.size());
   std::vector<int32_t> loc0_all, endg_all, qpos_all;
+  const size_t n_ple_seqs = cfg_.ple.enabled ? std::min<size_t>(args.seqs.size(), 64u) : 0u;
+  std::vector<int32_t> ple_aux_all(n_ple_seqs * 16u, 0);
   for (size_t si = 0; si < args.seqs.size(); ++si) {
     const auto& seq = args.seqs[si];
+    if (si < n_ple_seqs && seq.tok_len > 0) {
+      ple_aux_all[si * 16u + 0u] = static_cast<int32_t>(seq.ple_load_slot);
+      ple_aux_all[si * 16u + 1u] = seq.ple_has_init ? 1 : 0;
+      ple_aux_all[si * 16u + 2u] = static_cast<int32_t>(seq.tok_len);
+      ple_aux_all[si * 16u + 3u] = static_cast<int32_t>(seq.ple_store_slot);
+    }
     if (seq.tok_len == 0) continue;
     const uint32_t n_tiles = (seq.tok_len + 127u) / 128u;
     const uint32_t T_pad = n_tiles * 128u;
@@ -312,14 +340,46 @@ void DirectQwen4PrefillEngine::run_prologue(
       }
     }
   }
-  if (!loc0_all.empty()) {
-    rt_.h2d_sync(hm_.h_qsa_tile_loc0, loc0_all.data(), loc0_all.size() * sizeof(int32_t));
-    rt_.h2d_sync(hm_.h_qsa_tile_endg, endg_all.data(), endg_all.size() * sizeof(int32_t));
-    rt_.h2d_sync(hm_.h_qsa_q_pos, qpos_all.data(), qpos_all.size() * sizeof(int32_t));
+  const size_t loc0_b = loc0_all.size() * sizeof(int32_t);
+  const size_t endg_b = endg_all.size() * sizeof(int32_t);
+  const size_t qpos_b = qpos_all.size() * sizeof(int32_t);
+  const size_t plea_b = ple_aux_all.size() * sizeof(int32_t);
+  auto align64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
+  const size_t tot_meta_b = align64(loc0_b) + align64(endg_b) + align64(qpos_b) + align64(plea_b);
+
+  if (sink && tot_meta_b > 0u && tot_meta_b <= 262144u) {
+    DirectHostBlock host_blk = rt_.acquire_moe_host_stage();
+    auto* base_h = static_cast<uint8_t*>(host_blk.host_ptr) + 4096u;
+    const uint64_t base_d = host_blk.dev_addr + 4096ull;
+    size_t cur_off = 0u;
+    auto stage_slice = [&](const void* src, size_t nbytes, uint64_t dst_dev) {
+      if (nbytes == 0u) return;
+      std::memcpy(base_h + cur_off, src, nbytes);
+      sink->pre_h2d.push_back({base_d + cur_off, dst_dev, static_cast<uint32_t>(nbytes)});
+      cur_off += align64(nbytes);
+    };
+    stage_slice(loc0_all.data(), loc0_b, hm_.h_qsa_tile_loc0);
+    stage_slice(endg_all.data(), endg_b, hm_.h_qsa_tile_endg);
+    stage_slice(qpos_all.data(), qpos_b, hm_.h_qsa_q_pos);
+    stage_slice(ple_aux_all.data(), plea_b, hm_.h_ple_aux);
+  } else {
+    if (!loc0_all.empty()) {
+      rt_.h2d_sync(hm_.h_qsa_tile_loc0, loc0_all.data(), loc0_b);
+      rt_.h2d_sync(hm_.h_qsa_tile_endg, endg_all.data(), endg_b);
+      rt_.h2d_sync(hm_.h_qsa_q_pos, qpos_all.data(), qpos_b);
+    }
+    if (!ple_aux_all.empty()) {
+      rt_.h2d_sync(hm_.h_ple_aux, ple_aux_all.data(), plea_b);
+    }
   }
 
-  rt_.reset_hbm_scratch();
-  DirectPlan plan(rt_, "q4_pf_prologue");
+  if (sink) {
+    sink->ensure_transient_headroom(65536ull);
+  } else {
+    rt_.reset_hbm_scratch();
+  }
+  auto plan_up = std::make_unique<DirectPlan>(rt_, "q4_pf_prologue");
+  DirectPlan& plan = *plan_up;
 
   TpcKernelLaunch lem;
   lem.kernel_addr = k_embed_init_;
@@ -369,19 +429,29 @@ void DirectQwen4PrefillEngine::run_prologue(
   SyncToken tk_cs = plan.add_tpc_grid(lcs, {});
 
   plan.set_terminals({tk_em, tk_cs});
-  plan.finalize(/*transient=*/true);
-  plan.run();
+  if (sink) {
+    sink->finalize_and_push_transient(std::move(plan_up));
+  } else {
+    plan.finalize(/*transient=*/true);
+    plan.run();
+  }
 }
 
-void DirectQwen4PrefillEngine::run_ple_layer(const DirectPrefillStepArgs& args) {
+void DirectQwen4PrefillEngine::run_ple_layer(const DirectPrefillStepArgs& args,
+                                             DirectChainSink* sink) {
   const uint32_t T = args.T;
   const DirectPleWeights& pw = cfg_.ple;
   const uint32_t ple_dim = pw.ngram_heads * 128u;
 
   // 1. Standalone combine of Layer 0 MoE output (plain BF16 hm_.h_prev_out) into hm_.h_hyper (mode 5)!
   {
-    rt_.reset_hbm_scratch();
-    DirectPlan p(rt_, "q4_pf_ple_comb");
+    if (sink) {
+      sink->ensure_transient_headroom(65536ull);
+    } else {
+      rt_.reset_hbm_scratch();
+    }
+    auto p_up = std::make_unique<DirectPlan>(rt_, "q4_pf_ple_comb");
+    DirectPlan& p = *p_up;
     TpcKernelLaunch lc;
     lc.kernel_addr = k_hc_fuse_;
     lc.tensors = {
@@ -404,30 +474,45 @@ void DirectQwen4PrefillEngine::run_ple_layer(const DirectPrefillStepArgs& args) 
     lc.tpc_cmd_flags = kTpcFlagsFirst;
     SyncToken tk = p.add_tpc_grid(lc, {});
     p.set_terminals({tk});
-    p.finalize(/*transient=*/true);
-    p.run();
+    if (sink) {
+      sink->finalize_and_push_transient(std::move(p_up));
+    } else {
+      p.finalize(/*transient=*/true);
+      p.run();
+    }
   }
 
   // 2. Per-sequence 24-TPC PLE N-gram lookup (reads 2 MiB THP Host PMMU VA or HBM VA!) + history update!
-  for (const auto& seq : args.seqs) {
+  for (size_t si = 0; si < args.seqs.size(); ++si) {
+    const auto& seq = args.seqs[si];
     if (seq.tok_len == 0) continue;
     const bool has_snap = (seq.snap_ckpt_base != 0ull && seq.snap_tok_len >= 128u &&
                            seq.snap_tok_len < seq.tok_len && (seq.snap_tok_len & 127u) == 0u);
-    int32_t aux[8] = {
-        static_cast<int32_t>(seq.ple_load_slot),
-        seq.ple_has_init ? 1 : 0,
-        static_cast<int32_t>(seq.tok_len),
-        static_cast<int32_t>(seq.ple_store_slot),
-        0, 0, 0, 0};
-    rt_.h2d_sync(hm_.h_ple_aux, aux, sizeof(aux));
-    const uint64_t ld_a  = hm_.h_ple_aux + 0ull;
-    const uint64_t hi_a  = hm_.h_ple_aux + 4ull;
-    const uint64_t al_a  = hm_.h_ple_aux + 8ull;
-    const uint64_t st_a  = hm_.h_ple_aux + 12ull;
-    const uint64_t oh_a  = hm_.h_ple_aux + 32ull;
+    uint64_t aux_base = hm_.h_ple_aux + uint64_t(si) * 64ull;
+    if (si >= 64u) {
+      if (sink) sink->flush_and_wait();
+      int32_t aux[8] = {
+          static_cast<int32_t>(seq.ple_load_slot),
+          seq.ple_has_init ? 1 : 0,
+          static_cast<int32_t>(seq.tok_len),
+          static_cast<int32_t>(seq.ple_store_slot),
+          0, 0, 0, 0};
+      rt_.h2d_sync(hm_.h_ple_aux, aux, sizeof(aux));
+      aux_base = hm_.h_ple_aux;
+    }
+    const uint64_t ld_a  = aux_base + 0ull;
+    const uint64_t hi_a  = aux_base + 4ull;
+    const uint64_t al_a  = aux_base + 8ull;
+    const uint64_t st_a  = aux_base + 12ull;
+    const uint64_t oh_a  = aux_base + 32ull;
 
-    rt_.reset_hbm_scratch();
-    DirectPlan p(rt_, "q4_pf_ple_lookup");
+    if (sink) {
+      sink->ensure_transient_headroom(65536ull);
+    } else {
+      rt_.reset_hbm_scratch();
+    }
+    auto p_up = std::make_unique<DirectPlan>(rt_, "q4_pf_ple_lookup");
+    DirectPlan& p = *p_up;
     TpcKernelLaunch lp;
     lp.kernel_addr = k_ple_lookup_;
     lp.tensors = {
@@ -482,19 +567,28 @@ void DirectQwen4PrefillEngine::run_ple_layer(const DirectPrefillStepArgs& args) 
       ple_terms.push_back(p.add_edma_copy(hist_src, hist_dst, 8ull, {}, 1u));
     }
     p.set_terminals(ple_terms);
-    p.finalize(/*transient=*/true);
-    p.run();
+    if (sink) {
+      sink->finalize_and_push_transient(std::move(p_up));
+    } else {
+      p.finalize(/*transient=*/true);
+      p.run();
+    }
   }
 
   // 3. Fused FP8 W_kv [10240, ple_dim] -> hm_.h_ple_kv
-  (void)fp8_dense_.run_linear_fp8(hm_.h_ple_emb, pw.w_kv_fp8, pw.w_kv_sc,
-                                  hm_.h_ple_kv, T, ple_dim, 10240u, 1.0f,
-                                  cfg_.fp8_max);
+  (void)fp8_dense_.run_linear_fp8_chained(hm_.h_ple_emb, pw.w_kv_fp8, pw.w_kv_sc,
+                                          hm_.h_ple_kv, T, ple_dim, 10240u, 1.0f,
+                                          cfg_.fp8_max, false, sink);
 
   // 4. PLE gate (mode 0) -> streaming dilated conv (mode 3 per seq) -> residual add (mode 1)!
   {
-    rt_.reset_hbm_scratch();
-    DirectPlan p(rt_, "q4_pf_ple_gate_conv");
+    if (sink) {
+      sink->ensure_transient_headroom(131072ull);
+    } else {
+      rt_.reset_hbm_scratch();
+    }
+    auto p_up = std::make_unique<DirectPlan>(rt_, "q4_pf_ple_gate_conv");
+    DirectPlan& p = *p_up;
     TpcKernelLaunch lg;
     lg.kernel_addr = k_ple_gate_;
     lg.tensors = {
@@ -581,8 +675,12 @@ void DirectQwen4PrefillEngine::run_ple_layer(const DirectPrefillStepArgs& args) 
     la.tpc_cmd_flags = kTpcFlagsFast;
     SyncToken tk_a = p.add_tpc_grid(la, {tk_prev});
     p.set_terminals({tk_a});
-    p.finalize(/*transient=*/true);
-    p.run();
+    if (sink) {
+      sink->finalize_and_push_transient(std::move(p_up));
+    } else {
+      p.finalize(/*transient=*/true);
+      p.run();
+    }
   }
 }
 
@@ -598,7 +696,8 @@ void DirectQwen4PrefillEngine::sync_glue_cache_gen() {
 void DirectQwen4PrefillEngine::run_gdn_layer(uint32_t li,
                                              const DirectLayerWeights& lw,
                                              const DirectPrefillStepArgs& args,
-                                             SubTimings* sub) {
+                                             SubTimings* sub,
+                                             DirectChainSink* sink) {
   using Clock = std::chrono::steady_clock;
   const uint32_t T = args.T;
   const uint32_t gid = lw.gdn_gid & 3u;
@@ -606,9 +705,9 @@ void DirectQwen4PrefillEngine::run_gdn_layer(uint32_t li,
 
   // 1. ONE fused FP8 W_qkvz_ba [12416, 2048] -> hm_.h_qkvz_ba (3-engine prequant from HC!)
   auto t0 = Clock::now();
-  (void)fp8_dense_.run_linear_fp8_prequant(hm_.h_x_fp8, hm_.h_x_sc,
-                                           lw.gdn_w_qkvz_ba_fp8, lw.gdn_w_qkvz_ba_sc,
-                                           hm_.h_qkvz_ba, T, 2048u, 12416u, 1.0f, cfg_.fp8_max);
+  (void)fp8_dense_.run_linear_fp8_prequant_chained(
+      hm_.h_x_fp8, hm_.h_x_sc, lw.gdn_w_qkvz_ba_fp8, lw.gdn_w_qkvz_ba_sc,
+      hm_.h_qkvz_ba, T, 2048u, 12416u, 1.0f, cfg_.fp8_max, sink);
   if (sub) sub->gdn_qkvz += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
   // 2. Per-sequence: 2D-tiled conv1d+SiLU+split + ba->g/beta + 4x16 unpack -> DirectSramGdnPrefill -> 4x16 pack + gated RMSNorm!
@@ -628,16 +727,22 @@ void DirectQwen4PrefillEngine::run_gdn_layer(uint32_t li,
                               (defer_st ? 4u : 0u) | (lw.gdn_has_bias ? 8u : 0u) |
                               (lw.gdn_ssm_is_bf16 ? 16u : 0u);
       GlueCacheKey gk_pre{
-          1ull | (uint64_t(T) << 8) | (uint64_t(seq.tok_offset) << 24) | (uint64_t(seq.tok_len) << 40),
+          1ull | (uint64_t(T) << 4) | (uint64_t(seq.tok_offset) << 24) | (uint64_t(seq.tok_len) << 44),
           lw.gdn_conv_w_t,
           lw.gdn_ssm_state,
           uint64_t(ld_slot) | (uint64_t(st_slot) << 16) | (uint64_t(fl_pre) << 32),
       };
       auto git = glue_cache_.find(gk_pre);
       if (git != glue_cache_.end()) {
-        git->second->run();
+        if (sink) {
+          sink->push_cached(git->second.get());
+        } else {
+          git->second->run();
+        }
       } else {
-        if (rt_.ensure_hbm_cache_headroom(512ull * 1024ull)) {
+        const bool evicted = sink ? sink->ensure_cache_headroom_safe(512ull * 1024ull)
+                                  : rt_.ensure_hbm_cache_headroom(512ull * 1024ull);
+        if (evicted) {
           sync_glue_cache_gen();
         }
         auto p_up = std::make_unique<DirectPlan>(rt_, "q4_pf_gdn_pre");
@@ -734,7 +839,11 @@ void DirectQwen4PrefillEngine::run_gdn_layer(uint32_t li,
         p.set_terminals(pre_terms);
         p.finalize_mode(DirectPlan::AllocMode::CACHE);
         auto [ins, _] = glue_cache_.emplace(gk_pre, std::move(p_up));
-        ins->second->run();
+        if (sink) {
+          sink->push_cached(ins->second.get());
+        } else {
+          ins->second->run();
+        }
       }
     }
     if (sub) sub->gdn_pre += std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
@@ -743,13 +852,12 @@ void DirectQwen4PrefillEngine::run_gdn_layer(uint32_t li,
     const bool has_snap = (seq.snap_ckpt_base != 0ull && seq.snap_tok_len >= 128u &&
                            seq.snap_tok_len < seq.tok_len && (seq.snap_tok_len & 127u) == 0u);
     auto tc0 = Clock::now();
-    (void)gdn_prefill_.run(hm_.h_gdn_q, hm_.h_gdn_k, hm_.h_gdn_v,
-                           hm_.h_gdn_g, hm_.h_gdn_beta,
-                           hm_.h_gdn_st_io, hm_.h_gdn_st_io, hm_.h_gdn_out,
-                           seq.tok_len, valid_init, 0.08838834764831845f,
-                           16u, 32u, lw.gdn_ssm_is_bf16,
-                           has_snap ? (seq.snap_tok_len >> 7) : 0u,
-                           has_snap ? hm_.h_gdn_st_snap : 0ull);
+    (void)gdn_prefill_.run_chained(
+        hm_.h_gdn_q, hm_.h_gdn_k, hm_.h_gdn_v, hm_.h_gdn_g, hm_.h_gdn_beta,
+        hm_.h_gdn_st_io, hm_.h_gdn_st_io, hm_.h_gdn_out, seq.tok_len,
+        valid_init, 0.08838834764831845f, 16u, 32u, lw.gdn_ssm_is_bf16,
+        has_snap ? (seq.snap_tok_len >> 7) : 0u,
+        has_snap ? hm_.h_gdn_st_snap : 0ull, sink);
     if (sub) sub->gdn_core += std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
 
     // Post-GDN plan: 4-Head Interleaved Gated RMSNorm + Fused Per-Row FP8 Quant -> attn_fp8/attn_sc + 4x16 pack -> lw.gdn_ssm_state[st_slot]! (CACHED!)
@@ -762,16 +870,22 @@ void DirectQwen4PrefillEngine::run_gdn_layer(uint32_t li,
                                (lw.gdn_gate_is_sigmoid ? 2u : 0u) |
                                (lw.gdn_ssm_is_bf16 ? 4u : 0u) | 8u;
       GlueCacheKey gk_post{
-          2ull | (uint64_t(T) << 8) | (uint64_t(seq.tok_offset) << 24) | (uint64_t(seq.tok_len) << 40),
+          2ull | (uint64_t(T) << 4) | (uint64_t(seq.tok_offset) << 24) | (uint64_t(seq.tok_len) << 44),
           lw.gdn_norm_w,
           lw.gdn_ssm_state,
           uint64_t(st_slot) | (uint64_t(fl_post) << 32),
       };
       auto git = glue_cache_.find(gk_post);
       if (git != glue_cache_.end()) {
-        git->second->run();
+        if (sink) {
+          sink->push_cached(git->second.get());
+        } else {
+          git->second->run();
+        }
       } else {
-        if (rt_.ensure_hbm_cache_headroom(512ull * 1024ull)) {
+        const bool evicted_po = sink ? sink->ensure_cache_headroom_safe(512ull * 1024ull)
+                                     : rt_.ensure_hbm_cache_headroom(512ull * 1024ull);
+        if (evicted_po) {
           sync_glue_cache_gen();
         }
         auto p_up = std::make_unique<DirectPlan>(rt_, "q4_pf_gdn_post");
@@ -825,11 +939,20 @@ void DirectQwen4PrefillEngine::run_gdn_layer(uint32_t li,
         p.set_terminals(post_terms);
         p.finalize_mode(DirectPlan::AllocMode::CACHE);
         auto [ins, _] = glue_cache_.emplace(gk_post, std::move(p_up));
-        ins->second->run();
+        if (sink) {
+          sink->push_cached(ins->second.get());
+        } else {
+          ins->second->run();
+        }
       }
       if (has_snap) {
-        rt_.reset_hbm_scratch();
-        DirectPlan ps(rt_, "q4_pf_gdn_snap");
+        if (sink) {
+          sink->ensure_transient_headroom(65536ull);
+        } else {
+          rt_.reset_hbm_scratch();
+        }
+        auto ps_up = std::make_unique<DirectPlan>(rt_, "q4_pf_gdn_snap");
+        DirectPlan& ps = *ps_up;
         TpcKernelLaunch lcs;
         lcs.kernel_addr = k_gdn_glue_;
         lcs.tensors = {
@@ -879,8 +1002,12 @@ void DirectQwen4PrefillEngine::run_gdn_layer(uint32_t li,
         SyncToken tk_pk = ps.add_tpc_grid(lpk, {});
 
         ps.set_terminals({tk_cs, tk_pk});
-        ps.finalize(/*transient=*/true);
-        ps.run();
+        if (sink) {
+          sink->finalize_and_push_transient(std::move(ps_up));
+        } else {
+          ps.finalize(/*transient=*/true);
+          ps.run();
+        }
       }
     }
     if (sub) sub->gdn_post += std::chrono::duration<double, std::milli>(Clock::now() - tpo0).count();
@@ -890,14 +1017,16 @@ void DirectQwen4PrefillEngine::run_gdn_layer(uint32_t li,
   const uint64_t attn_fp8 = hm_.h_attn_out;
   const uint64_t attn_sc = align256_u64(hm_.h_attn_out + uint64_t(T) * 4096ull);
   auto to0 = Clock::now();
-  (void)fp8_dense_.run_linear_fp8_prequant(attn_fp8, attn_sc, lw.gdn_w_out_fp8, lw.gdn_w_out_sc,
-                                           hm_.h_prev_out, T, 4096u, 2048u, 1.0f, cfg_.fp8_max);
+  (void)fp8_dense_.run_linear_fp8_prequant_chained(
+      attn_fp8, attn_sc, lw.gdn_w_out_fp8, lw.gdn_w_out_sc, hm_.h_prev_out, T,
+      4096u, 2048u, 1.0f, cfg_.fp8_max, sink);
   if (sub) sub->gdn_out += std::chrono::duration<double, std::milli>(Clock::now() - to0).count();
 }
 
 void DirectQwen4PrefillEngine::run_qsa_layer(
     uint32_t li, const DirectLayerWeights& lw, const DirectPrefillStepArgs& args,
-    const std::vector<QsaSeqMeta>& qsa_meta, SubTimings* sub) {
+    const std::vector<QsaSeqMeta>& qsa_meta, SubTimings* sub,
+    DirectChainSink* sink) {
   using Clock = std::chrono::steady_clock;
   const uint32_t T = args.T;
   const bool unified_fp8 = lw.qsa_kv_is_fp8;
@@ -921,9 +1050,9 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
 
   // 1. ONE fused FP8 W_qkv_idx [9856, 2048] -> hm_.h_qkv_idx (3-engine prequant from HC!)
   auto t0 = Clock::now();
-  (void)fp8_dense_.run_linear_fp8_prequant(hm_.h_x_fp8, hm_.h_x_sc,
-                                           lw.qsa_w_qkv_idx_fp8, lw.qsa_w_qkv_idx_sc,
-                                           hm_.h_qkv_idx, T, 2048u, 9856u, 1.0f, cfg_.fp8_max);
+  (void)fp8_dense_.run_linear_fp8_prequant_chained(
+      hm_.h_x_fp8, hm_.h_x_sc, lw.qsa_w_qkv_idx_fp8, lw.qsa_w_qkv_idx_sc,
+      hm_.h_qkv_idx, T, 2048u, 9856u, 1.0f, cfg_.fp8_max, sink);
   if (sub) sub->qsa_qkv += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
   // 2. Combined pre-SDPA plan: 24-core qk_norm_rope -> idx_q/idx_k + KV scatter (Unified FP8 or Legacy BF16+Shadow) + comp_cache!
@@ -933,8 +1062,13 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
   auto tp0 = Clock::now();
   {
     {
-      rt_.reset_hbm_scratch();
-      DirectPlan p(rt_, "q4_pf_qsa_pre");
+      if (sink) {
+        sink->ensure_transient_headroom(524288ull);
+      } else {
+        rt_.reset_hbm_scratch();
+      }
+      auto p_up = std::make_unique<DirectPlan>(rt_, "q4_pf_qsa_pre");
+      DirectPlan& p = *p_up;
 
       const uint32_t n_rb = (T + 63u) / 64u;
       TpcKernelLaunch lr;
@@ -1121,8 +1255,12 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
       }
 
       p.set_terminals({tk_prev});
-      p.finalize(/*transient=*/true);
-      p.run();
+      if (sink) {
+        sink->finalize_and_push_transient(std::move(p_up));
+      } else {
+        p.finalize(/*transient=*/true);
+        p.run();
+      }
     }
   }
   if (sub) sub->qsa_pre += std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
@@ -1149,8 +1287,13 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
     uint64_t idx_q_seq = hm_.h_idx_q + uint64_t(seq.tok_offset) * 512ull * 2ull;
     if (seq.tok_len < T_pad) {
       const uint32_t pad_rows = T_pad - seq.tok_len;
-      rt_.reset_hbm_scratch();
-      DirectPlan pz(rt_, "q4_pf_qsa_zpad");
+      if (sink) {
+        sink->ensure_transient_headroom(65536ull);
+      } else {
+        rt_.reset_hbm_scratch();
+      }
+      auto pz_up = std::make_unique<DirectPlan>(rt_, "q4_pf_qsa_zpad");
+      DirectPlan& pz = *pz_up;
       if (si + 1 == args.seqs.size()) {
         SyncToken t1 = pz.add_edma_memset(q_rope_seq + uint64_t(seq.tok_len) * 4096ull * 2ull,
                                           0ull, uint64_t(pad_rows) * 4096ull * 2ull, {}, 5);
@@ -1170,22 +1313,31 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
         q_rope_seq = hm_.h_q_rope_tmp;
         idx_q_seq = hm_.h_idx_q_tmp;
       }
-      pz.finalize(/*transient=*/true);
-      pz.run();
+      if (sink) {
+        sink->finalize_and_push_transient(std::move(pz_up));
+      } else {
+        pz.finalize(/*transient=*/true);
+        pz.run();
+      }
     }
 
     // Direct 44 MiB SRAM TileMax Indexer
     auto ti0 = Clock::now();
-    (void)qsa_prefill_.run_indexer_tilemax(
+    (void)qsa_prefill_.run_indexer_tilemax_chained(
         idx_q_seq, lw.qsa_comp_cache, seq.qsa_bt_row,
         loc0_seq, endg_seq,
         hm_.h_qsa_out_gids, hm_.h_qsa_out_slots,
         1u, n_tiles, 128u, m_sel, act_blks, seq.max_blks,
-        lw.qsa_num_blks_p1, 32u, kv_grps, /*is_packed=*/true);
+        lw.qsa_num_blks_p1, 32u, kv_grps, /*is_packed=*/true, sink);
 
     if (!unified_fp8 && seq.shadow_bt_row != 0 && seq.shadow_bt_row != seq.qsa_bt_row) {
-      rt_.reset_hbm_scratch();
-      DirectPlan ps(rt_, "q4_pf_qsa_shmap");
+      if (sink) {
+        sink->ensure_transient_headroom(65536ull);
+      } else {
+        rt_.reset_hbm_scratch();
+      }
+      auto ps_up = std::make_unique<DirectPlan>(rt_, "q4_pf_qsa_shmap");
+      DirectPlan& ps = *ps_up;
       TpcKernelLaunch lm;
       lm.kernel_addr = k_qsa_glue_;
       lm.tensors = {
@@ -1208,24 +1360,29 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
       lm.tpc_cmd_flags = kTpcFlagsFirst;
       SyncToken tk = ps.add_tpc_grid(lm, {});
       ps.set_terminals({tk});
-      ps.finalize(/*transient=*/true);
-      ps.run();
+      if (sink) {
+        sink->finalize_and_push_transient(std::move(ps_up));
+      } else {
+        ps.finalize(/*transient=*/true);
+        ps.run();
+      }
     }
     if (sub) sub->qsa_idx += std::chrono::duration<double, std::milli>(Clock::now() - ti0).count();
 
     // Direct 46.2 MiB Dual-Slot Ping-Pong SRAM FP8 Sparse FlashAttention (Cached!)
     auto ts0 = Clock::now();
     if (unified_fp8) {
-      (void)qsa_prefill_.run_sparse_sdpa_fp8(
+      (void)qsa_prefill_.run_sparse_sdpa_fp8_chained(
           q_rope_seq, hm_.h_qsa_out_slots, hm_.h_qsa_out_gids, qpos_seq,
           lw.qsa_key_cache, lw.qsa_value_cache, 0ull, 0ull,
           hm_.h_qsa_sdpa_out, n_tiles, 128u, m_sel, kv_grps, 0.0625f,
-          lw.qsa_kv_blk_sc, lw.qsa_num_blks_p1);
+          lw.qsa_kv_blk_sc, lw.qsa_num_blks_p1, sink);
     } else {
-      (void)qsa_prefill_.run_sparse_sdpa_fp8(
+      (void)qsa_prefill_.run_sparse_sdpa_fp8_chained(
           q_rope_seq, hm_.h_qsa_out_slots, hm_.h_qsa_out_gids, qpos_seq,
           lw.qsa_fp8_k, lw.qsa_fp8_v, lw.qsa_fp8_k_sc, lw.qsa_fp8_v_sc,
-          hm_.h_qsa_sdpa_out, n_tiles, 128u, m_sel, kv_grps, 0.0625f);
+          hm_.h_qsa_sdpa_out, n_tiles, 128u, m_sel, kv_grps, 0.0625f,
+          0ull, 0u, sink);
     }
     if (sub) sub->qsa_sdpa += std::chrono::duration<double, std::milli>(Clock::now() - ts0).count();
 
@@ -1234,15 +1391,21 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
     {
       sync_glue_cache_gen();
       GlueCacheKey gk_gate{
-          3ull | (uint64_t(T) << 8) | (uint64_t(T_pad) << 24) | (uint64_t(seq.tok_offset) << 40),
+          3ull | (uint64_t(T) << 4) | (uint64_t(T_pad) << 24) | (uint64_t(seq.tok_offset) << 44),
           seq.tok_len,
           1ull, 0ull,
       };
       auto git = glue_cache_.find(gk_gate);
       if (git != glue_cache_.end()) {
-        git->second->run();
+        if (sink) {
+          sink->push_cached(git->second.get());
+        } else {
+          git->second->run();
+        }
       } else {
-        if (rt_.ensure_hbm_cache_headroom(256ull * 1024ull)) {
+        const bool evicted_g = sink ? sink->ensure_cache_headroom_safe(256ull * 1024ull)
+                                    : rt_.ensure_hbm_cache_headroom(256ull * 1024ull);
+        if (evicted_g) {
           sync_glue_cache_gen();
         }
         auto pg = std::make_unique<DirectPlan>(rt_, "q4_pf_qsa_gate");
@@ -1270,7 +1433,11 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
         pg->set_terminals({tk});
         pg->finalize_mode(DirectPlan::AllocMode::CACHE);
         auto [ins, _] = glue_cache_.emplace(gk_gate, std::move(pg));
-        ins->second->run();
+        if (sink) {
+          sink->push_cached(ins->second.get());
+        } else {
+          ins->second->run();
+        }
       }
     }
     if (sub) sub->qsa_gate += std::chrono::duration<double, std::milli>(Clock::now() - tg0).count();
@@ -1278,19 +1445,21 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
 
   // 4. QSA o_proj [2048, 4096] -> hm_.h_prev_out (3-engine prequant from fused qsa_gate!)
   auto to0 = Clock::now();
-  (void)fp8_dense_.run_linear_fp8_prequant(qsa_fp8, qsa_sc, lw.qsa_w_o_fp8, lw.qsa_w_o_sc,
-                                           hm_.h_prev_out, T, 4096u, 2048u, 1.0f, cfg_.fp8_max);
+  (void)fp8_dense_.run_linear_fp8_prequant_chained(
+      qsa_fp8, qsa_sc, lw.qsa_w_o_fp8, lw.qsa_w_o_sc, hm_.h_prev_out, T,
+      4096u, 2048u, 1.0f, cfg_.fp8_max, sink);
   if (sub) sub->qsa_o += std::chrono::duration<double, std::milli>(Clock::now() - to0).count();
 }
 
 void DirectQwen4PrefillEngine::run_moe_layer(const DirectLayerWeights& lw,
-                                             uint32_t T, SubTimings* sub) {
+                                             uint32_t T, SubTimings* sub,
+                                             DirectChainSink* sink) {
   using Clock = std::chrono::steady_clock;
   // 1. Fused FP8 W_rt_se [1408, 2048] -> hm_.h_rt_se (3-engine prequant from HC!)
   auto t0 = Clock::now();
-  (void)fp8_dense_.run_linear_fp8_prequant(hm_.h_x_fp8, hm_.h_x_sc,
-                                           lw.moe_w_rt_se_fp8, lw.moe_w_rt_se_sc,
-                                           hm_.h_rt_se, T, 2048u, 1408u, 1.0f, cfg_.fp8_max);
+  (void)fp8_dense_.run_linear_fp8_prequant_chained(
+      hm_.h_x_fp8, hm_.h_x_sc, lw.moe_w_rt_se_fp8, lw.moe_w_rt_se_sc,
+      hm_.h_rt_se, T, 2048u, 1408u, 1.0f, cfg_.fp8_max, sink);
   if (sub) sub->moe_rt += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
   // 2. 24-TPC 4-Token Packed-Uint32 Router Top-8 + 8-Way SiLU + Native-FP8 SharedExpert Quant!
@@ -1301,9 +1470,15 @@ void DirectQwen4PrefillEngine::run_moe_layer(const DirectLayerWeights& lw,
     sync_glue_cache_gen();
     auto rit = router_se_cache_.find(T);
     if (rit != router_se_cache_.end()) {
-      rit->second->run();
+      if (sink) {
+        sink->push_cached(rit->second.get());
+      } else {
+        rit->second->run();
+      }
     } else {
-      if (rt_.ensure_hbm_cache_headroom(512ull * 1024ull)) {
+      const bool evicted = sink ? sink->ensure_cache_headroom_safe(512ull * 1024ull)
+                                : rt_.ensure_hbm_cache_headroom(512ull * 1024ull);
+      if (evicted) {
         sync_glue_cache_gen();
       }
       auto p = std::make_unique<DirectPlan>(rt_, "q4_pf_router_se");
@@ -1326,26 +1501,54 @@ void DirectQwen4PrefillEngine::run_moe_layer(const DirectLayerWeights& lw,
       p->set_terminals({tk});
       p->finalize_mode(DirectPlan::AllocMode::CACHE);
       auto [ins_it, _] = router_se_cache_.emplace(T, std::move(p));
-      ins_it->second->run();
+      if (sink) {
+        sink->push_cached(ins_it->second.get());
+      } else {
+        ins_it->second->run();
+      }
     }
   }
   if (sub) sub->moe_rse += std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
 
-  // 3+4. 44 MiB Rolling-SRAM 256-Expert FP8 MoE + Overlapped SharedExpert down_proj!
-  //      SharedExpert down_proj (18 MiB in idle sram_half[1]) executes inside async gather_x
-  //      concurrently with CPU moe_plan_ build (~150 us) and writes hm_.h_prev_out, then
-  //      direct_moe_sum_k accumulates the 8 routed experts onto hm_.h_prev_out in-place!
+  // 3+4. P2.3 Single-Stage 48 MiB SRAM Fused MoE (or 2-Stage fallback) + Overlapped SharedExpert down_proj!
   auto tm0 = Clock::now();
   const DirectSeOverlay se_ov{
       se_act_fp8, se_act_sc, lw.moe_w_se_dn_fp8, lw.moe_w_se_dn_sc, hm_.h_se_gate};
-  DirectMoeRunStats mst = moe_prefill_.run_with_se(
-      hm_.h_x, hm_.h_topk_ids, hm_.h_topk_wt,
-      lw.moe_w13_fp8_t, lw.moe_w13_sc,
-      lw.moe_w2_fp8_t, lw.moe_w2_sc,
-      hm_.h_prev_out, hm_.moe_sc, T, se_ov,
-      2048u, 512u, 256u, 8u, cfg_.fp8_max, 32u, 512u,
-      /*x_is_prequant=*/true,
-      lw.moe_w13_sc_bf, lw.moe_w2_sc_bf);
+  DirectMoeRunStats mst{};
+  if (sink) {
+    auto tp0 = Clock::now();
+    DirectMoeStepContext mctx = moe_prefill_.enqueue_prep_hist(
+        hm_.h_x, hm_.h_topk_ids, hm_.h_topk_wt,
+        lw.moe_w13_fp8_t, lw.moe_w13_sc,
+        lw.moe_w2_fp8_t, lw.moe_w2_sc,
+        hm_.h_prev_out, hm_.moe_sc, T, se_ov,
+        2048u, 512u, 256u, 8u, cfg_.fp8_max, 32u, 512u,
+        /*x_is_prequant=*/true,
+        lw.moe_w13_sc_bf, lw.moe_w2_sc_bf, sink);
+    mst.prep_us = std::chrono::duration<double, std::micro>(Clock::now() - tp0).count();
+
+    auto td0 = Clock::now();
+    DirectHostBlock moe_host = rt_.acquire_moe_host_stage();
+    DirectRuntime::PdmaAsyncCopy cnt_d2h{
+        mctx.s_cnt, moe_host.dev_addr, 256u * static_cast<uint32_t>(sizeof(int32_t))};
+    uint64_t tk = rt_.submit_chain_async(sink->pre_h2d, sink->plans, {cnt_d2h});
+    rt_.wait_fence_target(tk);
+    __sync_synchronize();
+    sink->reset_after_drain();
+    mst.exec_us = std::chrono::duration<double, std::micro>(Clock::now() - td0).count();
+
+    moe_prefill_.finish_after_cnt_d2h(
+        mctx, static_cast<const int32_t*>(moe_host.host_ptr), sink, &mst);
+  } else {
+    mst = moe_prefill_.run_with_se(
+        hm_.h_x, hm_.h_topk_ids, hm_.h_topk_wt,
+        lw.moe_w13_fp8_t, lw.moe_w13_sc,
+        lw.moe_w2_fp8_t, lw.moe_w2_sc,
+        hm_.h_prev_out, hm_.moe_sc, T, se_ov,
+        2048u, 512u, 256u, 8u, cfg_.fp8_max, 32u, 512u,
+        /*x_is_prequant=*/true,
+        lw.moe_w13_sc_bf, lw.moe_w2_sc_bf);
+  }
   if (sub) {
     sub->moe_core += std::chrono::duration<double, std::milli>(Clock::now() - tm0).count();
     sub->moe_prep += mst.prep_us * 1e-3;
@@ -1368,9 +1571,28 @@ DirectPrefillStats DirectQwen4PrefillEngine::run_prefill_step(
                              std::to_string(max_tokens_));
   }
 
+  const bool use_chain = prefill_chain_enabled();
+  const uint64_t step_hbm_mark = rt_.save_hbm_scratch();
+  struct StepGuard {
+    DirectRuntime& r;
+    uint64_t mark;
+    ~StepGuard() {
+      try {
+        r.wait_all_async();
+      } catch (...) {
+      }
+      r.restore_hbm_scratch(mark);
+    }
+  } step_guard{rt_, step_hbm_mark};
+
+  DirectChainSink chain_sink;
+  chain_sink.rt = &rt_;
+  chain_sink.hbm_scratch_mark = step_hbm_mark;
+  DirectChainSink* sink = use_chain ? &chain_sink : nullptr;
+
   std::vector<QsaSeqMeta> qsa_meta;
   auto t0 = Clock::now();
-  run_prologue(args, qsa_meta);
+  run_prologue(args, qsa_meta, sink);
   st.other_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
   bool has_prev = false;
@@ -1381,7 +1603,7 @@ DirectPrefillStats DirectQwen4PrefillEngine::run_prefill_step(
     // Layer 1 PLE (combines L0 MoE output first!)
     if (cfg_.ple.enabled && li == cfg_.ple.layer_idx) {
       auto tp0 = Clock::now();
-      run_ple_layer(args);
+      run_ple_layer(args, sink);
       st.ple_ms += std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
       has_prev = false;
     }
@@ -1390,25 +1612,25 @@ DirectPrefillStats DirectQwen4PrefillEngine::run_prefill_step(
     {
       auto th0 = Clock::now();
       const bool use_bf_sc = (lw.attn_hc.w_up_sc_negk_bf != 0);
-      (void)fp8_dense_.run_hc_combine_and_mix(
+      (void)fp8_dense_.run_hc_combine_and_mix_chained(
           hm_.h_hyper, hm_.h_prev_out, hm_.h_prev_inj,
           lw.attn_hc.norm_w_p1, lw.attn_hc.w_di_fp8, lw.attn_hc.w_di_sc,
           lw.attn_hc.w_up_fp8, use_bf_sc ? lw.attn_hc.w_up_sc_negk_bf : lw.attn_hc.w_up_sc,
           hm_.h_x, hm_.h_prev_inj, T, has_prev, /*use_combine=*/true,
           cfg_.rms_norm_eps, cfg_.fp8_max,
           hm_.h_x_fp8, hm_.h_x_sc, /*write_bf16=*/false,
-          /*native_f8=*/true, /*w_up_sc_is_bf16=*/use_bf_sc);
+          /*native_f8=*/true, /*w_up_sc_is_bf16=*/use_bf_sc, sink);
       st.hc_ms += std::chrono::duration<double, std::milli>(Clock::now() - th0).count();
     }
 
     // Attention (GDN or QSA)
     if (!lw.is_qsa) {
       auto tg0 = Clock::now();
-      run_gdn_layer(li, lw, args, sub_p);
+      run_gdn_layer(li, lw, args, sub_p, sink);
       st.gdn_ms += std::chrono::duration<double, std::milli>(Clock::now() - tg0).count();
     } else {
       auto tq0 = Clock::now();
-      run_qsa_layer(li, lw, args, qsa_meta, sub_p);
+      run_qsa_layer(li, lw, args, qsa_meta, sub_p, sink);
       st.qsa_ms += std::chrono::duration<double, std::milli>(Clock::now() - tq0).count();
     }
 
@@ -1416,21 +1638,21 @@ DirectPrefillStats DirectQwen4PrefillEngine::run_prefill_step(
     {
       auto th0 = Clock::now();
       const bool use_bf_sc = (lw.mlp_hc.w_up_sc_negk_bf != 0);
-      (void)fp8_dense_.run_hc_combine_and_mix(
+      (void)fp8_dense_.run_hc_combine_and_mix_chained(
           hm_.h_hyper, hm_.h_prev_out, hm_.h_prev_inj,
           lw.mlp_hc.norm_w_p1, lw.mlp_hc.w_di_fp8, lw.mlp_hc.w_di_sc,
           lw.mlp_hc.w_up_fp8, use_bf_sc ? lw.mlp_hc.w_up_sc_negk_bf : lw.mlp_hc.w_up_sc,
           hm_.h_x, hm_.h_prev_inj, T, /*has_prev=*/true, /*use_combine=*/true,
           cfg_.rms_norm_eps, cfg_.fp8_max,
           hm_.h_x_fp8, hm_.h_x_sc, /*write_bf16=*/false,
-          /*native_f8=*/false, /*w_up_sc_is_bf16=*/use_bf_sc);
+          /*native_f8=*/false, /*w_up_sc_is_bf16=*/use_bf_sc, sink);
       st.hc_ms += std::chrono::duration<double, std::milli>(Clock::now() - th0).count();
     }
 
     // MoE + SharedExpert
     {
       auto tm0 = Clock::now();
-      run_moe_layer(lw, T, sub_p);
+      run_moe_layer(lw, T, sub_p, sink);
       st.moe_ms += std::chrono::duration<double, std::milli>(Clock::now() - tm0).count();
     }
     has_prev = true;
@@ -1440,13 +1662,13 @@ DirectPrefillStats DirectQwen4PrefillEngine::run_prefill_step(
   {
     auto th0 = Clock::now();
     const bool use_bf_sc = (cfg_.final_hc.w_up_sc_negk_bf != 0);
-    (void)fp8_dense_.run_hc_combine_and_mix(
+    (void)fp8_dense_.run_hc_combine_and_mix_chained(
         hm_.h_hyper, hm_.h_prev_out, hm_.h_prev_inj,
         cfg_.final_hc.norm_w_p1, cfg_.final_hc.w_di_fp8, cfg_.final_hc.w_di_sc,
         cfg_.final_hc.w_up_fp8, use_bf_sc ? cfg_.final_hc.w_up_sc_negk_bf : cfg_.final_hc.w_up_sc,
         args.sample_hidden_out, hm_.h_prev_inj, T, /*has_prev=*/true,
         /*use_combine=*/false, cfg_.rms_norm_eps, cfg_.fp8_max,
-        0ull, 0ull, true, true, use_bf_sc);
+        0ull, 0ull, true, true, use_bf_sc, sink);
     st.hc_ms += std::chrono::duration<double, std::milli>(Clock::now() - th0).count();
   }
 
@@ -1465,8 +1687,13 @@ DirectPrefillStats DirectQwen4PrefillEngine::run_prefill_step(
   }
   if (need_multi || need_mtp_snap_zero) {
     auto te0 = Clock::now();
-    rt_.reset_hbm_scratch();
-    DirectPlan pe(rt_, "q4_pf_multi_copy");
+    if (sink) {
+      sink->ensure_transient_headroom(65536ull);
+    } else {
+      rt_.reset_hbm_scratch();
+    }
+    auto pe_up = std::make_unique<DirectPlan>(rt_, "q4_pf_multi_copy");
+    DirectPlan& pe = *pe_up;
     std::vector<SyncToken> terms;
     if (need_multi) {
       terms.push_back(pe.add_edma_copy(hm_.h_hyper, args.multi_hidden_out,
@@ -1482,9 +1709,25 @@ DirectPrefillStats DirectQwen4PrefillEngine::run_prefill_step(
       }
     }
     pe.set_terminals(terms);
-    pe.finalize(/*transient=*/true);
-    pe.run();
+    if (sink) {
+      sink->finalize_and_push_transient(std::move(pe_up));
+    } else {
+      pe.finalize(/*transient=*/true);
+      pe.run();
+    }
     st.other_ms += std::chrono::duration<double, std::milli>(Clock::now() - te0).count();
+  }
+
+  // Final step drain (#41): executes [L39.moe_wave_plans_, Final_HC, multi_copy]!
+  if (sink) {
+    auto tf0 = Clock::now();
+    sink->flush_and_wait();
+    const double tail_ms = std::chrono::duration<double, std::milli>(Clock::now() - tf0).count();
+    st.moe_ms += tail_ms;
+    if (sub_p) {
+      sub_p->moe_core += tail_ms;
+      sub_p->moe_exec += tail_ms;
+    }
   }
 
   st.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_all0).count();

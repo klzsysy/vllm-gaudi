@@ -2,7 +2,7 @@
 
 基于上游 [vllm-project/vllm-gaudi](https://github.com/vllm-project/vllm-gaudi)（`v0.33.0.dev0`，基线 `90f4499`）维护的 **vLLM Hardware Plugin**。
 
-> 上游 `vllm-gaudi` 自 `v0.33.0` 起仅官方支持 Gaudi 3（要求 Habana `1.24.3` + PyTorch `2.14.1`）。本分支面向 **Intel Gaudi 2（Habana `1.24.2` + PyTorch `2.13.0`）** 持续维护，**无需 fork 上游 `vllm`**，重点面向 **`Qwen/Qwen4-35B-A3B`** 做了全栈推理优化，实现单卡 **1M 上下文**、**4 × 512K 并发全驻留**与 **HBM + 内存两级前缀缓存**。
+> 上游 `vllm-gaudi` 自 `v0.33.0` 起仅官方支持 Gaudi 3（要求 Habana `1.24.3` + PyTorch `2.14.1`）。本分支面向 **Intel Gaudi 2（Habana `1.24.2` + PyTorch `2.13.0`）** 持续维护，**无需 fork 上游 `vllm`**，重点面向 **`Qwen/Qwen4-35B-A3B`** 做了全栈推理优化，实现单卡 **1M 上下文**、**4 × 512K 并发全驻留**、**Decode 感知动态空闲 `16K / 4-Prefill` Lockstep 合批 + 跨层硬件链式零排空** 与 **HBM + 内存两级前缀缓存（`MADV_NOHUGEPAGE` 防紧缩 + 非阻塞异步保存背压保护）**。
 
 - **预构建 Docker 镜像**：`docker.io/klzsysy/vllm-gaudi:gaudi2-1.24.2`（同步打标 `:gaudi2-1.24.2-qwen4`、`:latest`）
 - **许可证**：Apache-2.0
@@ -40,11 +40,11 @@
 
 | 默认设置 | 带来的收益 |
 |---|---|
-| **HBM + 内存两级前缀缓存默认开启**（`VLLM_QWEN4_PREFIX_CACHE=1`，L2 默认占用 `50%` 可用内存并自动保留 `2 GiB` 余量；关闭上游 APC `ENABLE_PREFIX_CACHING=0`） | 多轮长对话、Agent 与共享文档 RAG 的首字延迟最高提速 **60×+**，且不侵占单卡 KV 容量；L3 NVMe 缓存预留为 TODO（默认关闭） |
-| **统一 FP8 主 KV + 权重去重默认开启**（`VLLM_QWEN4_UNIFIED_FP8_KV=1`、`VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS=1`，显存利用率自动取 `0.94`，回退模式取 `0.88`） | 保留完整多模态视觉能力的前提下，单卡 KV 容量提升至 **4.26M tokens（4× 1M）**，支持 **4 × 512K 并发全驻留、零抢占** |
-| **高性能推理引擎与大页内存 PLE 默认开启**（`VLLM_QWEN4_DIRECT_ENGINE=1`、`VLLM_QWEN4_PLE_MODE=auto`） | 大幅提升长文 Prefill 与高并发 Decode 吞吐，并将 ~19 GiB PLE 权重放至宿主机内存以释放 HBM |
-| **内置 1L MTP 投机解码默认开启**（`MTP_TOKENS=2`） | 无需额外草稿模型即可显著提升单路与并发解码速度 |
-| **长短混跑交错调度与启动轻预热默认开启**（`VLLM_HPU_PREFILL_SCHEDULE_INTERVAL=4`、`VLLM_QWEN4_LIGHT_WARMUP=1`） | 长文 Prefill 与并发 Decode 混跑时兼顾吞吐与响应流畅度；服务冷启后首条前缀命中请求即可达到 **~0.12 s** 响应 |
+| **HBM + 内存两级前缀缓存默认开启**（`VLLM_QWEN4_PREFIX_CACHE=1`，L2 默认占用 `50%` 可用内存并自动保留 `2 GiB` 余量；**`VLLM_QWEN4_PREFIX_L2_THP=0` 默认 `MADV_NOHUGEPAGE`** 防止宿主机 `THP defrag=[madvise]` 同步内存紧缩，并内置非阻塞异步保存背压保护；关闭上游 APC `ENABLE_PREFIX_CACHING=0`） | 多轮长对话、Agent 与共享文档 RAG 的首字延迟最高提速 **60×+**（`512K` 多轮 `0.333 s / 67.8×`），且不侵占单卡 KV 容量、无后台保存卡顿；L3 NVMe 缓存预留为 TODO（默认关闭） |
+| **统一 FP8 主 KV + 权重去重默认开启**（`VLLM_QWEN4_UNIFIED_FP8_KV=1`、`VLLM_QWEN4_DIRECT_NATIVE_WEIGHTS=1`，显存利用率自动取 `0.94`，回退模式取 `0.88`） | 保留完整多模态视觉能力的前提下，单卡 KV 容量在 `16K` 生产配置下达 **4.165M tokens（`7.94× 512K`）**（`8K` 回退模式 `4.26M`），支持 **4 × 512K 并发全驻留、零抢占** |
+| **高性能 Direct 引擎 + 跨层链式零排空 + 大页内存 PLE 默认开启**（`VLLM_QWEN4_DIRECT_ENGINE=1`、`VLLM_QWEN4_PREFILL_CHAIN=1`、`VLLM_QWEN4_MULTI_PREFILL=1`、`VLLM_QWEN4_PLE_MODE=auto`） | `DirectChainSink` 跨层硬件链式提交 + HC `T_slot=720`（24 核对齐）大幅压低长文 Prefill 延迟，并将 ~19 GiB PLE 权重放至宿主机内存以释放 HBM |
+| **Decode 感知动态空闲 `16K / 4-Prefill` Lockstep 合批默认开启**（`VLLM_HPU_IDLE_PREFILL_BATCHING=1`、`VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET=16384`、`VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP=4`、`VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP=16384`、`MAX_NUM_BATCHED_TOKENS=16384`） | 无活跃 Decode 时按最小已计算量 Lockstep 合批推进（`1×16K` / `2×8K` / `4×4K`），长文并发冷启动 Prefill 提速 **`+4.2% ~ +27.5%`**（`C=4 522K` **`24.5K tok/s` / `TTFT 87.15 s`**）；一旦存在活跃 Decode **即时回落 `8K / 1-Prefill / INTERVAL=4`**（混合态 `p95 = 377.8 ms`），兼顾吞吐与低抖动 |
+| **内置 1L MTP 投机解码与启动轻预热默认开启**（`MTP_TOKENS=2`、`VLLM_QWEN4_LIGHT_WARMUP=1`） | 无需额外草稿模型即可显著提升单路与并发解码速度；服务冷启后首条前缀命中请求即可达到 **`~0.11–0.12 s`** 响应 |
 
 ---
 
@@ -52,10 +52,10 @@
 
 - **延续 Gaudi 2 支持且零 `vllm` fork**：完整适配 Habana `1.24.2` + PyTorch `2.13.0`，以标准插件形式接入纯净上游 `vllm`，便于跟随上游升级。
 - **开箱即用的 `Qwen4-35B-A3B` 全能力支持**：原生支持多模态视觉（VLM）、纯文本、Tool Calling、Reasoning、内置 MTP 投机解码、`/v1/chat/completions` & `/v1/responses` 及单卡 **1M 上下文**。
-- **显著领先的单卡推理性能**：提供面向 Gaudi 2 深度优化的底层执行引擎与自定义算子，单卡解码峰值达 **750–838 tok/s**，长文冷启动 Prefill 稳定 **20K–23K tok/s**，高并发多路扩展性大幅提升。
-- **3×+ 显存容量释放与真 `4 × 512K` 并发**：结合安全 FP8 量化、权重去重与统一 FP8 KV 管理，单卡 96 GiB 即可提供 **4.26M tokens** KV 容量，彻底消除高并发超长上下文排队与抢占。
-- **面向多轮与 RAG 的两级前缀缓存**：自动利用 HBM 空闲空间与可配置宿主机内存缓存长前缀，512K 共享前缀 TTFT 从 ~23 s 降至 **0.34 s**（内存缓存恢复仅 **0.24 s**），且对纯冷启动几乎零开销。
-- **完整部署工具链与平滑回退**：内置离线 FP8 转换脚本、守护管理脚本、预编译 Docker 镜像与 `docker-compose.yml`；同时兼容 Ubuntu 24.04 容器（Python 3.12）与 Ubuntu 22.04 裸机（Python 3.10），核心优化均支持通过环境变量一键回退。
+- **显著领先的单卡推理性能（Phase 13 P2）**：提供面向 Gaudi 2 深度优化的 Direct 三引擎、**`106` 枚 0-LUT TPC-C 算子**、`DirectChainSink` 跨层硬件链式零排空、HC `T_slot=720` 与 **Decode 感知动态空闲 `16K / 4-Prefill` Lockstep 合批**；单卡解码峰值达 **750–838 tok/s**，长文冷启动 Prefill 全面跃升至 **22.5K–25.4K tok/s**（`C=4 522K` **`24,507 tok/s (+27.5%)`**、`TTFT 87.15 s (-24 s)`、`DEC_agg 395.9 tok/s (+381%)`），混合态有活跃 Decode 时即时回落 `8K / 1-Prefill / INTERVAL=4`（`p95 = 377.8 ms`）。
+- **3×+ 显存容量释放与真 `4 × 512K` 并发**：结合安全 FP8 量化、权重去重与统一 FP8 KV 管理，单卡 96 GiB 在 `16K` 默认配置下提供 **`4.165M tokens`（`7.94× 512K`）** KV 容量（`8K` 回退 `4.26M`），彻底消除高并发超长上下文排队与抢占。
+- **面向多轮与 RAG 的两级前缀缓存与宿主机紧缩防护**：自动利用 HBM 空闲空间与可配置宿主机内存缓存长前缀，`512K` 多轮共享前缀 TTFT 降至 **`0.333 s`（`67.8×`）**（内存缓存恢复仅 `0.24 s`）；默认 **`VLLM_QWEN4_PREFIX_L2_THP=0`**（`MADV_NOHUGEPAGE`）防止宿主机 `THP defrag=[madvise]` 同步内存紧缩，并配合非阻塞 L2 异步保存背压保护，高并发冷填充零卡顿。
+- **完整部署工具链、裸机单卡自动锁卡与平滑回退**：内置离线 FP8 转换脚本、守护管理脚本、预编译 Docker 镜像与 `docker-compose.yml`；启动脚本自动将单卡数字 `HABANA_VISIBLE_MODULES` 同步至 `HLS_MODULE_ID`；同时兼容 Ubuntu 24.04 容器（Python 3.12）与 Ubuntu 22.04 裸机（Python 3.10），全部核心优化均支持通过环境变量一键回退。
 
 ---
 
@@ -67,7 +67,7 @@
 
 | HBM 模型权重（含 MTP 与多模态） | 单卡主 KV 容量 | 前缀缓存配置 | 宿主机大页 PLE & 满载 HBM 稳态 |
 |---:|---:|---|---|
-| **`~35.5 GiB`** | **`4,255,189 tokens`**（`4.06× 1M`，关前缀池 `4.34M–4.57M`） | L1 HBM 状态池 `1.02 GiB`（KV 复用空闲池）+ L2 默认 `50%` 可用内存 | PLE `19.07 GiB`（0 HBM）；满载 HBM `93.5 / 96 GiB`（余 `4.7 GiB`） |
+| **`~35.5 GiB`** | **`4,164,988 tokens`**（`3.97× 1M` / **`7.94× 512K`**；`8K` 回退 `4.26M`，关前缀池 `4.34M–4.57M`） | L1 HBM 状态池 `1.02 GiB`（KV 复用空闲池）+ L2 默认 `50%` 可用内存（`VLLM_QWEN4_PREFIX_L2_THP=0` 防 THP 紧缩 + 非阻塞异步背压保护） | PLE `19.07 GiB`（0 HBM）；满载 HBM `93.5 / 96 GiB`（余 **`4.69 GiB`**，`+0 MiB` 漂移） |
 
 ### 3.2 纯 Decode 吞吐（512 output tokens）
 
@@ -79,32 +79,32 @@
 | **`8`** | **`719.8 tok/s`** | `731.0 tok/s` | `675.1 tok/s` |
 | **`12`** | **`787.8 tok/s`** *(纯 Decode `838`)* | `756.8–818.3 tok/s` | `699.1–757.8 tok/s` |
 
-### 3.3 长上下文独立冷启动并发（`4K–522K × C=1..4`）
+### 3.3 长上下文独立冷启动并发（Phase 13 P2：`4K–522K × C=1..4`）
 
-| 长度档位 | `C=1`（PF / TTFT / Decode） | `C=2`（PF / Decode） | `C=3`（PF / Decode） | `C=4`（PF / Decode / 同驻 KV） |
+| 长度档位 | `C=1`（PF / TTFT / `DEC_C`） | `C=2`（PF / `DEC_C`） | `C=3`（PF / `DEC_C`） | `C=4`（PF / `TTFT` / `DEC_C` / `DEC_agg` / 同驻 KV） |
 |---|---|---|---|---|
-| **4K** | `14.9K` / `0.27 s` / **`216.3`** | — | `14.9K` / **`416.2`** | `14.3K` / **`530.8`**（`4/4, 17K`） |
-| **32K** | `22.1K` / `1.47 s` / **`202.6`** | `21.3K` / **`351.0`** | `20.6K` / **`420.8`** | — |
-| **64K** | `22.9K` / `2.83 s` / **`224.8`** | `22.0K` / **`339.4`** | `21.3K` / **`423.1`** | `20.7K` / **`479.0`**（`4/4, 255K`） |
-| **128K** | `23.1K` / `5.65 s` / **`196.6`** | `21.9K` / **`345.6`** | `21.2K` / **`388.6`** | `20.7K` / **`448.8`**（`4/4, 512K`） |
-| **256K** | `23.1K` / `11.35 s` / **`197.5`** | `21.6K` / **`309.7`** | `20.8K` / **`358.8`** | `20.3K` / **`445.3`**（`4/4, 1025K`） |
-| **522K** | **`22.2K`** / `23.99 s` / **`202.9`** | **`20.7K`** / **`269.7`** | **`19.9K`** / **`325.5`** | **`19.2K`** / **`408.7`**（**`4/4, 2093K` 零抢占**） |
+| **4K** | `15.2K` / `0.27 s` / **`220.4`** | — | `15.0K` / **`429.8`** | `14.5K` / `0.27..1.08 s` / **`519.0`** / `430.1`（`4/4, 17K`） |
+| **32K** | `22.6K` / `1.43 s` / **`221.7`** | `22.4K` / **`331.2`** | `23.4K` / **`435.8`** | — |
+| **64K** | `23.9K` / `2.73 s` / **`212.0`** | `23.8K` / **`326.7`** | `24.8K` / **`405.5`** | **`25.0K` (`+21.1%`)** / `9.53..10.37 s` / **`497.6`** / `412.3`（`4/4, 255K`） |
+| **128K** | `25.0K` / `5.24 s` / **`220.0`** | `24.9K` / **`326.0`** | `23.4K` / **`405.7`** | **`25.4K` (`+22.4%`)** / `19.71..20.59 s` / **`476.9`** / `412.5`（`4/4, 513K`） |
+| **256K** | `25.0K` / `10.47 s` / **`216.6`** | `25.0K` / **`322.9`** | `25.2K` / **`363.2`** | **`25.3K` (`+24.7%`)** / `40.43..41.35 s` / **`442.1`** / `401.8`（`4/4, 1026K`） |
+| **522K** | **`23.3K`** / `22.95 s` / **`199.3`** | **`23.5K`** / **`280.6`** | **`24.5K` (`+23.5%`)** / **`340.7`** | **`24,507` (`+27.5%`)** / **`87.15 s` (`-24 s`)** / **`404.1`** / **`395.9` (`+381%`)**（**`4/4, 2094K` 零抢占**） |
 
-> 单位：`PF` 为聚合 Prefill 吞吐（`tok/s`），`Decode` 为真 `C` 路并发稳态 Decode 吞吐（`tok/s`）。
+> 单位：`PF` 为聚合 Prefill 吞吐（`tok/s`），`DEC_C` 为真 `C` 路并发稳态 Decode 吞吐（`tok/s`），`DEC_agg` 为全请求聚合 Decode 吞吐（`tok/s`）。`C=1..4 × 64K..522K` 冷启 Prefill 全面反超 P1 **`+4.2% ~ +27.5%`**；括号内变化相对 Phase 13 P1 实测基线。
 
-### 3.4 两级前缀缓存加速（多轮长对话 & 非对齐 RAG）
+### 3.4 两级前缀缓存加速（多轮长对话、非对齐 RAG 与混合态保护）
 
-| 场景 | 冷启动 TTFT | 命中后 `C=1` TTFT（加速比） | `C=4` 并发命中（TTFT / 整批耗时） |
+| 场景 | 冷启动 TTFT | 命中后 `C=1` TTFT（加速比） | `C=4` 并发命中（TTFT / `DEC_C` / 整批耗时） |
 |---|---:|---|---|
-| **多轮共享前缀 · 32K**（L1 HBM） | `1.44 s` | **`0.21 s`（`6.8×`）** | `0.16..0.57 s` / `4.80 s` |
-| **多轮共享前缀 · 64K**（L1 HBM） | `2.82 s` | **`0.24 s`（`11.8×`）** | `0.20..0.61 s` / `4.89 s` |
-| **多轮共享前缀 · 128K**（L1 HBM） | `5.62 s` | **`0.21 s`（`27.3×`）** | `0.20..0.62 s` / `5.17 s` |
-| **多轮共享前缀 · 256K**（L1 HBM） | `11.30 s` | **`0.24 s`（`47.7×`）** | `0.28..0.70 s` / `5.61 s` |
-| **多轮共享前缀 · 512K**（L1 HBM） | `23.35 s` | **`0.34 s`（`69.5×`）** | **`0.46..0.93 s` / `6.50 s`** |
+| **多轮共享前缀 · 4K**（L1 HBM） | `0.21 s` | `0.18 s`（`1.2×`） / `DEC_C 243.9` | `0.18..0.63 s` / **`534.0`** / `2.58 s` |
+| **多轮共享前缀 · 64K**（L1 HBM） | `2.67 s` | **`0.17 s`（`15.8×`）** / `DEC_C 240.1` | `0.17..0.58 s` / **`499.5`** / `2.69 s` |
+| **多轮共享前缀 · 256K**（L1 HBM） | `10.31 s` | **`0.26 s`（`39.7×`）** / `DEC_C 213.1` | `0.29..0.74 s` / **`424.2`** / `3.24 s` |
+| **多轮共享前缀 · 512K**（L1 HBM） | `22.60 s` | **`0.333 s`（`67.8×`）** / **`DEC_C 196.0`** | 稳态 **`0.474..0.914 s`** / **`383.7`** / `4.22 s` |
 | **强制 L2 内存恢复 · 488K–500K** | `23.92 s` *(E2E)* | **`1.11 s` E2E（`21.6×`）** *(恢复 `236.5 ms`, `23.3 GiB/s`)* | **`3.23 s` 整批（`34.6×`）** *(与 L1 逐比特一致)* |
-| **非对齐 RAG（28K–512K，8 场景）** | `1.29–23.39 s` | Warm1 **`3.7×–23.1×`** · Warm2 **`8.8×–66.5×`** | `0.14..0.90 s` / `0.82–1.72 s` |
+| **非对齐 RAG（零拆分，`32K 污染 last_128` / `128K System+长Q`）** | `1.43 s` / `5.26 s` | Warm1 `3.5×–21.8×` · **Warm2 `10.3×–24.2×`** *(P1 8 场景 `8.8×–66.5×`)* | `0.16..0.56 s` (`0.83 s`) / `0.25..0.71 s` (`1.64 s`) |
+| **混合态活跃 Decode 保护（`C=2 4K` 生成中注入 `2×128K` 冷 Prefill）** | `6.51 s` / `13.06 s` | 即时回落 `8K / 1-Prefill / INTERVAL=4` | 两条 Decode 流全程 **`p95 = 377.8 ms`**（稳态峰 `393–412 ms`，零 `16K` 毛刺） |
 
-- **质量与回归验证**：Thinking ON/OFF、Tool Calling、多模态 Vision、`/v1/responses`、长文多轮与全矩阵埋针全部 100% 通过（`0` 抢占 / `0` 运行错误）；单元测试 **`328/328 PASS`**，Docker 与宿主机裸机双运行时均验收通过。
+- **质量与回归验证**：Thinking ON/OFF、Tool Calling、多模态 Vision、`/v1/responses`、长文多轮、RAG 与混合态全部通过（`0` 抢占 / `0` 运行错误 / `0` `not warmed-up`）；全量 Qwen4 单元测试 **`347+ PASS`**，全部 **`106`** 枚自定义 TPC-C 内核经反汇编核验 **`0-LUT`**，Docker 与宿主机裸机双运行时均验收通过。
 
 ---
 
@@ -457,18 +457,29 @@ curl --noproxy '*' -fsS http://127.0.0.1:8000/v1/responses \
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `MAX_MODEL_LEN` / `MAX_NUM_SEQS` | `1048576` / `12` | 最大上下文长度与最大并发序列数 |
+| `MAX_NUM_BATCHED_TOKENS` | 自动（`16384` / `8320`） | 开启空闲 Prefill 合批时默认跟随 `VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET`（`16384`）；关闭时回退 `8320` |
 | `MTP_TOKENS` | `2` | 内置投机解码步数：`0`（关闭）/ `1` / `2`（推荐） |
 | `LANGUAGE_MODEL_ONLY` | `0` | 设为 `1` 关闭多模态视觉分支（纯文本模式） |
-| `HABANA_VISIBLE_MODULES` | 未设置 | 多卡宿主机按 `hl-smi` 的 `module_id` 绑定单卡 |
+| `HABANA_VISIBLE_MODULES` | 未设置 | 多卡宿主机按 `hl-smi` 的 `module_id` 绑定单卡（裸机单卡数字 ID 会自动同步至 `HLS_MODULE_ID`） |
 | `GPU_MEMORY_UTILIZATION` | 自动（`0.94` / `0.88`） | 默认模式下自动取 `0.94`，任一回退模式自动降为 `0.88` |
+| `VLLM_HPU_IDLE_PREFILL_BATCHING` | `1` | **Phase 13 P2**：Decode 感知动态空闲 Prefill 合批总开关；设为 `0` 一键回退纯 P1（`8320 / 1-Prefill / 8192`） |
+| `VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET` | `16384` | 空闲态（无活跃 Decode）单步 Prefill token 预算；有活跃 Decode 时自动回落 `8320` |
+| `VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP` | `4` | 空闲态单步最多合批 Prefill 请求数（Lockstep 轮转推进）；活跃 Decode 时自动回落 `1` |
+| `VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP` | `16384` | 空闲态仅 1 条待 Prefill 时的单请求分块上限（`1×16K`）；多条并发时保持 `8192`（`2×8K` / `4×4K`） |
+| `VLLM_QWEN4_MULTI_PREFILL` | `1` | 启用 Direct 多序列 1D 紧致合批 Prefill；设为 `0` 回退单序列执行 |
+| `VLLM_QWEN4_PREFILL_CHAIN` | `1` | 启用跨层 `DirectChainSink` 硬件链式零排空提交；设为 `0` 回退逐子模块同步执行 |
+| `VLLM_QWEN4_MOE_SINGLE_STAGE` | `0` | 可选单阶段 48 MiB SRAM 融合 MoE（`32K` 可省 `1.16 GiB` HBM scratch，略慢 `~8.7 ms/40L`；默认 `0` 用更快的 2-Stage Rolling-SRAM） |
+| `VLLM_QWEN4_GDN_SRAM4` | `0` | 可选 GDN `nw=4` SRAM 驻留（单长序列 `1×16K/32K` 略快；默认 `0` 兼顾 `8K` 与多序列合批） |
+| `VLLM_QWEN4_GDN_SCAN4` | `0` | 可选 0-LUT GDN 4-chunk 结合律并行前缀扫描（硅上与 `v10` 三槽流水持平，默认 `0` 保留开关） |
 | `VLLM_QWEN4_PREFIX_CACHE` | `1` | 启用 HBM + 内存两级前缀缓存；设为 `0` 关闭 |
 | `VLLM_QWEN4_PREFIX_RAM_LIMIT` | `50%` | L2 内存前缀缓存上限：支持比例（`50%` / `0.5`）、绝对值（`48G` / `32768M`）或 `0` 关闭 L2 |
 | `VLLM_QWEN4_PREFIX_CKPT_STRIDE` / `_L1_CKPTS` | `32768` / `16` | 前缀状态检查点步长与 HBM 保留槽位数 |
 | `VLLM_QWEN4_PREFIX_L2_PMMU` | `1` | 启用 L2 零拷贝内存传输；设为 `0` 回退兼容拷贝 |
+| `VLLM_QWEN4_PREFIX_L2_THP` | `0` | L2 Slab 默认使用 `MADV_NOHUGEPAGE`（`0`）防止宿主机 `THP defrag=[madvise]` 同步内存紧缩；设为 `1` 切回旧版 2 MiB THP |
 | `ENABLE_PREFIX_CACHING` | `0` | 默认关闭上游 APC；设为 `1` 可强制切回上游原生前缀缓存 |
 | `VLLM_QWEN4_PLE_MODE` | `auto` | PLE 存放位置：`auto`（优先大页内存释放 HBM）/ `thp` / `hbm` / `cpu` / `disk` |
 | `VLLM_QWEN4_LIGHT_WARMUP` | `1` | 启动时自动轻预热，消除冷启首单延迟毛刺 |
-| `VLLM_HPU_PREFILL_SCHEDULE_INTERVAL` | `4` | 长文 Prefill 与并发 Decode 交错周期（更重单流平滑度可调高至 `8–16`） |
+| `VLLM_HPU_PREFILL_SCHEDULE_INTERVAL` | `4` | 活跃 Decode 存在时，长文 Prefill 与并发 Decode 交错周期（更重单流平滑度可调高至 `8–16`） |
 | `VLLM_QWEN4_UNIFIED_FP8_KV` / `_DIRECT_NATIVE_WEIGHTS` | `1` / `1` | 统一 FP8 主 KV 与权重去重；设为 `0` 可一键回退旧版 BF16 主 KV |
 | `VLLM_QWEN4_DIRECT_ENGINE` / `_PREFILL` | `1` / `1` | 高性能 Direct 引擎开关；设为 `0` 一键回退 Stage 0 |
 | `VLLM_QWEN4_DISABLE_TPC` | `0` | 设为 `1` 关闭全部自定义 TPC-C 算子，回退纯 PyTorch |
@@ -478,7 +489,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8000/v1/responses \
 ## 8. 同步上游 `vllm` 与单元测试
 
 - **同步上游 `vllm`**：常规升级同步上游 `vllm-project/vllm-gaudi` 及其对应的 `VLLM_STABLE_COMMIT`；小步 bugfix 可直接更新 `VLLM_COMMIT` 回归验证；紧急热修优先写在 [`vllm_gaudi/patches.py`](vllm_gaudi/patches.py)，不维护 `vllm` fork。
-- **运行单元测试**（需 Gaudi 2 环境，现行 `328/328 PASS`）：
+- **运行单元测试**（需 Gaudi 2 环境，现行 **`347+ PASS`**，全部 `106` 枚 TPC-C 内核 `0-LUT`）：
 
 ```bash
 make test

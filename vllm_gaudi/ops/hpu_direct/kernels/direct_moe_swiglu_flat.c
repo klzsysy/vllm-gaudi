@@ -79,7 +79,7 @@ __local__ int swf_end[256];
 void main(tensor gu_bf16, tensor x_perm_scale, tensor w13_scale_bf,
           tensor row_off, tensor cnt, tensor act_fp8, tensor act_scale,
           int row_begin, int row_end, int e_begin, int e_end,
-          float fp8_max, int tile_step, int max_tile) {
+          float fp8_max, int tile_step, int max_tile, int sub_base) {
     const int5 begin = get_index_space_offset();
     const int5 end = begin + get_index_space_size();
     const int r_start = row_begin + begin[0];
@@ -139,30 +139,32 @@ void main(tensor gu_bf16, tensor x_perm_scale, tensor w13_scale_bf,
             #pragma loop_unroll(1)
             for (; r < real_e2; r += 2) {
                 const int r1 = r + 1;
+                const int ar = r - sub_base;
+                const int ar1 = ar + 1;
                 const bfloat b_xsA = (bfloat)s_f32_ld_g((__global__ float*)gen_addr((int5){r,  0, 0, 0, 0}, x_perm_scale));
                 const bfloat b_xsB = (bfloat)s_f32_ld_g((__global__ float*)gen_addr((int5){r1, 0, 0, 0, 0}, x_perm_scale));
 
-                    bfloat128 gA0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){0,   r,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[0], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 gA1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){128, r,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[1], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 gA2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){256, r,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[2], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 gA3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){384, r,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[3], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 gB0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){0,   r1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[0], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 gB1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){128, r1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[1], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 gB2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){256, r1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[2], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 gB3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){384, r1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[3], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 gA0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){0,   ar,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[0], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 gA1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){128, ar,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[1], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 gA2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){256, ar,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[2], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 gA3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){384, ar,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[3], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 gB0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){0,   ar1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[0], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 gB1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){128, ar1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[1], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 gB2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){256, ar1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[2], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 gB3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){384, ar1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[3], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
 
                     bfloat128 sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3;
                     SWF_SILU_X8(gA0, gA1, gA2, gA3, gB0, gB1, gB2, gB3,
                                 sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3);
 
-                    bfloat128 uA0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){512, r,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[0], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 uA1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){640, r,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[1], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 uA2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){768, r,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[2], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 uA3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){896, r,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[3], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 uB0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){512, r1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[0], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 uB1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){640, r1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[1], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 uB2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){768, r1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[2], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 uB3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){896, r1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[3], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 uA0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){512, ar,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[0], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 uA1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){640, ar,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[1], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 uA2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){768, ar,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[2], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 uA3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){896, ar,  0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[3], b_xsA, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 uB0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){512, ar1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[0], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 uB1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){640, ar1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[1], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 uB2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){768, ar1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[2], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 uB3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){896, ar1, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[3], b_xsB, 0, zbf, 1, 0), 0, zbf, 1, 0);
 
                     bfloat128 yA0 = v_bf16_mul_b(sA0, uA0, 0, zbf, 1, 0);
                     bfloat128 yA1 = v_bf16_mul_b(sA1, uA1, 0, zbf, 1, 0);
@@ -198,8 +200,8 @@ void main(tensor gu_bf16, tensor x_perm_scale, tensor w13_scale_bf,
 
                     float64 scA = (amA + (float64)1e-8f) * (float64)inv_fp8_max;
                     float64 scB = (amB + (float64)1e-8f) * (float64)inv_fp8_max;
-                    v_f32_st_tnsr_partial((int5){r,  0, 0, 0, 0}, act_scale, scA, 0, 0);
-                    v_f32_st_tnsr_partial((int5){r1, 0, 0, 0, 0}, act_scale, scB, 0, 0);
+                    v_f32_st_tnsr_partial((int5){ar,  0, 0, 0, 0}, act_scale, scA, 0, 0);
+                    v_f32_st_tnsr_partial((int5){ar1, 0, 0, 0, 0}, act_scale, scB, 0, 0);
                     float64 isA = d_recip_fast(scA), isB = d_recip_fast(scB);
                     bfloat128 ibA = v_convert_f32_to_bf16_all_b((float128){isA, isA}, SW_RHNE, zbf, 1, 0);
                     bfloat128 ibB = v_convert_f32_to_bf16_all_b((float128){isB, isB}, SW_RHNE, zbf, 1, 0);
@@ -212,23 +214,24 @@ void main(tensor gu_bf16, tensor x_perm_scale, tensor w13_scale_bf,
                     bfloat128 qB1 = v_bf16_mul_b(yB1, ibB, 0, zbf, 1, 0);
                     bfloat128 qB2 = v_bf16_mul_b(yB2, ibB, 0, zbf, 1, 0);
                     bfloat128 qB3 = v_bf16_mul_b(yB3, ibB, 0, zbf, 1, 0);
-                    v_f8_st_tnsr((int5){0,   r,  0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){qA0, qA1}, SW_RHNE | SW_LINEAR, z8, 1, 0));
-                    v_f8_st_tnsr((int5){256, r,  0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){qA2, qA3}, SW_RHNE | SW_LINEAR, z8, 1, 0));
-                    v_f8_st_tnsr((int5){0,   r1, 0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){qB0, qB1}, SW_RHNE | SW_LINEAR, z8, 1, 0));
-                    v_f8_st_tnsr((int5){256, r1, 0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){qB2, qB3}, SW_RHNE | SW_LINEAR, z8, 1, 0));
+                    v_f8_st_tnsr((int5){0,   ar,  0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){qA0, qA1}, SW_RHNE | SW_LINEAR, z8, 1, 0));
+                    v_f8_st_tnsr((int5){256, ar,  0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){qA2, qA3}, SW_RHNE | SW_LINEAR, z8, 1, 0));
+                    v_f8_st_tnsr((int5){0,   ar1, 0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){qB0, qB1}, SW_RHNE | SW_LINEAR, z8, 1, 0));
+                    v_f8_st_tnsr((int5){256, ar1, 0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){qB2, qB3}, SW_RHNE | SW_LINEAR, z8, 1, 0));
                 }
             if (r < real_e) {
+                const int ar = r - sub_base;
                 const bfloat b_xs = (bfloat)s_f32_ld_g((__global__ float*)gen_addr((int5){r, 0, 0, 0, 0}, x_perm_scale));
-                    bfloat128 g0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){0,   r, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[0], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 g1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){128, r, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[1], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 g2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){256, r, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[2], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 g3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){384, r, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[3], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 g0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){0,   ar, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[0], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 g1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){128, ar, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[1], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 g2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){256, ar, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[2], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 g3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){384, ar, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_gsc_bf[3], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
                     bfloat128 s0, s1, s2, s3;
                     D_SILU_BF128_X4(g0, g1, g2, g3, s0, s1, s2, s3);
-                    bfloat128 u0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){512, r, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[0], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 u1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){640, r, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[1], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 u2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){768, r, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[2], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
-                    bfloat128 u3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){896, r, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[3], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 u0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){512, ar, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[0], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 u1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){640, ar, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[1], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 u2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){768, ar, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[2], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
+                    bfloat128 u3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){896, ar, 0, 0, 0}, gu_bf16), v_bf16_mul_b(swf_usc_bf[3], b_xs, 0, zbf, 1, 0), 0, zbf, 1, 0);
                     bfloat128 y0 = v_bf16_mul_b(s0, u0, 0, zbf, 1, 0);
                     bfloat128 y1 = v_bf16_mul_b(s1, u1, 0, zbf, 1, 0);
                     bfloat128 y2 = v_bf16_mul_b(s2, u2, 0, zbf, 1, 0);
@@ -245,24 +248,25 @@ void main(tensor gu_bf16, tensor x_perm_scale, tensor w13_scale_bf,
                     amax = v_f32_max_b(amax, v_f32_shuffle_b(amax, swf_ms_vlm[2], 0, 0), 0, amax, 1, 0);
                     amax = v_f32_max_b(amax, v_f32_shuffle_b(amax, swf_ms_vlm[3], 0, 0), 0, amax, 1, 0);
                     float64 scale = (amax + 1e-8f) * inv_fp8_max;
-                    v_f32_st_tnsr_partial((int5){r, 0, 0, 0, 0}, act_scale, scale, 0, 0);
+                    v_f32_st_tnsr_partial((int5){ar, 0, 0, 0, 0}, act_scale, scale, 0, 0);
                     float64 inv_s_f = d_recip_fast(scale);
                     bfloat128 inv_s = v_convert_f32_to_bf16_all_b((float128){inv_s_f, inv_s_f}, SW_RHNE, zbf, 1, 0);
                     bfloat128 q0 = v_bf16_mul_b(y0, inv_s, 0, zbf, 1, 0);
                     bfloat128 q1 = v_bf16_mul_b(y1, inv_s, 0, zbf, 1, 0);
                     bfloat128 q2 = v_bf16_mul_b(y2, inv_s, 0, zbf, 1, 0);
                     bfloat128 q3 = v_bf16_mul_b(y3, inv_s, 0, zbf, 1, 0);
-                    v_f8_st_tnsr((int5){0,   r, 0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){q0, q1}, SW_RHNE | SW_LINEAR, z8, 1, 0));
-                    v_f8_st_tnsr((int5){256, r, 0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){q2, q3}, SW_RHNE | SW_LINEAR, z8, 1, 0));
+                    v_f8_st_tnsr((int5){0,   ar, 0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){q0, q1}, SW_RHNE | SW_LINEAR, z8, 1, 0));
+                    v_f8_st_tnsr((int5){256, ar, 0, 0, 0}, act_fp8, v_convert_bf16_to_f8_all_b((bfloat256){q2, q3}, SW_RHNE | SW_LINEAR, z8, 1, 0));
                 }
         }
 
         // Zero-branch HW loop for padded tail rows!
         #pragma loop_unroll(1)
         for (int r = pad_b; r < pad_e; ++r) {
-            v_f8_st_tnsr((int5){0,   r, 0, 0, 0}, act_fp8, z8);
-            v_f8_st_tnsr((int5){256, r, 0, 0, 0}, act_fp8, z8);
-            s_f32_st_tnsr_s((int5){r, 0, 0, 0, 0}, act_scale, 1e-8f);
+            const int ar = r - sub_base;
+            v_f8_st_tnsr((int5){0,   ar, 0, 0, 0}, act_fp8, z8);
+            v_f8_st_tnsr((int5){256, ar, 0, 0, 0}, act_fp8, z8);
+            s_f32_st_tnsr_s((int5){ar, 0, 0, 0, 0}, act_scale, 1e-8f);
         }
     }
 }

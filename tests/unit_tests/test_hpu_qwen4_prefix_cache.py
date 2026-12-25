@@ -2032,14 +2032,24 @@ def test_bug6_1_multi_slot_snap_stage_and_release(monkeypatch):
     conn._xfer = fake_xfer
 
     slots = [conn._acquire_snap_stage_slot(eid) for eid in (10, 11, 12, 13)]
-    assert [s for s, _ in slots] == [0, 1, 2, 3]
-    assert len({p for _, p in slots}) == 4  # Distinct non-overlapping buffers!
+    assert all(s is not None for s in slots)
+    assert [s[0] for s in slots if s is not None] == [0, 1, 2, 3]
+    assert len({s[1] for s in slots if s is not None}) == 4  # Distinct non-overlapping buffers!
 
-    # 5th acquire sees all 4 in flight -> polls, waits, frees slots 0 (done) & 1 (failed) -> reuses slot 0!
-    s4, p4 = conn._acquire_snap_stage_slot(14)
-    assert fake_xfer.wait_calls == 1
+    # 5th acquire sees all 4 in flight and non-blocking poll returns nothing -> returns None, NEVER waits!
+    assert conn._acquire_snap_stage_slot(14) is None
+    assert fake_xfer.wait_calls == 0
+    assert len(conn._snap_stage_tensors) == 4  # Did not grow past cap!
+
+    # Once background saves finish (10 done, 11 failed), non-blocking poll reclaims slots 0 & 1 and reuses slot 0!
+    fake_xfer.done.append(10)
+    fake_xfer.failed.append(11)
+    acquired = conn._acquire_snap_stage_slot(14)
+    assert acquired is not None
+    s4, p4 = acquired
+    assert fake_xfer.wait_calls == 0
     assert s4 == 0
-    assert p4 == slots[0][1]
+    assert slots[0] is not None and p4 == slots[0][1]
     assert 1 not in conn._stage_slot_inflight  # Released by failed_ids!
     assert conn._worker_polled_l2_saves == [10]
     assert conn._worker_failed_l2_saves == [11]
@@ -2735,4 +2745,228 @@ def test_habana_fx_stack_trace_python312_blank_resume_line_guard():
     patched_fn = FxToJitLowering._get_stack_trace
     vllm_gaudi.platform._patch_habana_fx_stack_trace()
     assert FxToJitLowering._get_stack_trace is patched_fn
+
+
+def test_p2_f2_mid_snap_stage_saturated_nonblocking_and_zero_l2_leak(monkeypatch):
+    """P2-F2: Saturated _snap_stage slots skip mid-chunk snap without blocking and free all pending L2 slots."""
+    import vllm_gaudi.envs as gaudi_envs
+    import vllm_gaudi.ops.hpu_direct as hpu_direct
+
+    monkeypatch.delenv("VLLM_QWEN4_PREFIX_L2_THP", raising=False)
+    assert gaudi_envs.VLLM_QWEN4_PREFIX_L2_THP is False
+    monkeypatch.setenv("VLLM_QWEN4_PREFIX_L2_THP", "1")
+    assert gaudi_envs.VLLM_QWEN4_PREFIX_L2_THP is True
+    monkeypatch.delenv("VLLM_QWEN4_PREFIX_L2_THP", raising=False)
+
+    monkeypatch.setattr(hpu_direct, "tensor_device_ptr", lambda t: int(t.data_ptr()))
+    monkeypatch.setattr(torch, "hpu", SimpleNamespace(synchronize=lambda: None), raising=False)
+
+    # Scheduler side: exhaust all L1 ckpt slots so a mid-chunk save gets l1_ckpt_slot == -1
+    kv_mgr = _FakeKVCacheManager(num_blocks=8, sched_block_size=512)
+    sched = _make_sched_connector(
+        kv_mgr, l1_ckpts=1, l2_kv_slots=32, l2_ckpts=4, sched_block_size=512, ckpt_stride=512
+    )
+    sched._l1_ckpt_free.clear()  # Simulate all L1 ckpt slots held by in-flight async D2H
+
+    toks = list(range(100, 100 + 650))  # 650 tokens (non-128-aligned end): 1 mid-chunk target at 512!
+    req = _make_fake_request("r_mid_sat", toks)
+    sched.on_new_request(req)  # type: ignore[arg-type]
+    blks = kv_mgr.alloc_req("r_mid_sat", 2)
+    sched.update_state_after_alloc(req, blks, 0)  # type: ignore[arg-type]
+    meta = sched.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(req_id="r_mid_sat", num_computed_tokens=0, prompt_token_ids=toks)
+            ],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+            num_scheduled_tokens={"r_mid_sat": 650},
+        )
+    )  # type: ignore[arg-type]
+    assert len(meta.saves) == 1
+    sop = meta.saves[0]
+    assert sop.snap_lpos == 640
+    assert sop.l1_ckpt_slot == -1
+    assert sop.l2_ckpt_slot >= 0
+    assert len(sop.new_l2_blocks) == 5
+    assert len(sched._l2_kv_free) == 27
+    assert len(sched._l2_ckpt_free) == 3
+
+    # Worker side: fill all 4 mid-chunk _snap_stage slots with in-flight entries
+    vllm_cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_connector=QWEN4_SPARSE_PREFIX_CONNECTOR_NAME)
+    )
+    worker = Qwen4SparsePrefixConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cache_config=None)  # type: ignore[arg-type]
+    worker._runner = SimpleNamespace(
+        device="cpu",
+        _gdn_req_to_base_slot={"r_mid_sat": 0},
+        _compact_gdn_spec_width=1,
+        _num_gdn_groups=1,
+        _compact_gdn_group_offset={0: 0},
+        _qwen4_direct_adapter=None,
+    )
+    worker._target_lm = SimpleNamespace(_direct_mid_snaps=None, _direct_mid_snaps_done=None)
+    worker._ckpt_total_bytes = 512
+    worker._rec_specs = [(0x10000, 256, 256, 0)]
+    worker._rec_offsets = [0]
+    worker._worker_kblks_per_sblk = 4
+
+    class _BusyXfer:
+        def __init__(self) -> None:
+            self.wait_calls = 0
+            self.sync_rec_calls = 0
+            self.async_calls = 0
+
+        def wait_all_async_saves(self) -> None:
+            self.wait_calls += 1
+
+        def poll_completed_l2_saves(self) -> tuple[list[int], float]:
+            return [], 0.0
+
+        def poll_failed_l2_saves(self) -> list[int]:
+            return []
+
+        def num_inflight_async_saves(self) -> int:
+            return 4
+
+        def l2_save_recurrent(self, addrs: list[int], sizes: list[int], slot: int) -> None:
+            self.sync_rec_calls += 1
+
+        def enqueue_l2_save_async(self, *args: Any, **kwargs: Any) -> None:
+            self.async_calls += 1
+
+    xfer = _BusyXfer()
+    worker._xfer = xfer
+    for fake_eid in (900, 901, 902, 903):
+        assert worker._acquire_snap_stage_slot(fake_eid) is not None
+
+    # Worker executes start_load_kv + wait_for_save: MUST NOT block or allocate 5th slot!
+    worker.bind_connector_metadata(meta)
+    worker.start_load_kv(None)  # type: ignore[arg-type]
+    assert worker._target_lm._direct_mid_snaps is None
+    assert xfer.wait_calls == 0
+    assert len(worker._snap_stage_tensors) == 4
+
+    worker.wait_for_save()
+    wmeta = worker.build_connector_worker_meta()
+    assert isinstance(wmeta, Qwen4PrefixWorkerMetadata)
+    assert xfer.wait_calls == 0
+    assert xfer.sync_rec_calls == 0
+    assert xfer.async_calls == 0
+    assert wmeta.failed_l2_entry_ids == [sop.entry_id]
+    assert wmeta.aborted_entry_ids == []
+
+    # Feed worker meta back to Scheduler: all pending L2 KV + ckpt slots MUST be reclaimed!
+    sched.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=wmeta))
+    assert not sched._pending_saves
+    assert not sched._async_l2_inflight_entries
+    assert not sched._save_inflight_l1_sblks
+    assert not sched._save_inflight_l2_kv
+    assert not sched._save_inflight_l2_ckpts
+    assert len(sched._l2_kv_free) == 32
+    assert len(sched._l2_ckpt_free) == 4
+    assert len(sched._l2_kv_hash_to_slot) == 0
+    assert sop.entry_id not in sched._entries_by_id
+    kv_mgr.free_req("r_mid_sat")
+
+
+def test_p2_f2_chunk_end_bg_inflight_skips_sync_l2_save_and_releases_slots(monkeypatch):
+    """P2-F2: Chunk-end l1_ckpt_slot==-1 with bg_inflight>0 skips sync l2_save_recurrent without L2 leak."""
+    monkeypatch.setattr(torch, "hpu", SimpleNamespace(synchronize=lambda: None), raising=False)
+
+    kv_mgr = _FakeKVCacheManager(num_blocks=8, sched_block_size=512)
+    sched = _make_sched_connector(
+        kv_mgr, l1_ckpts=1, l2_kv_slots=32, l2_ckpts=4, sched_block_size=512, ckpt_stride=512
+    )
+    sched._l1_ckpt_free.clear()  # Simulate all L1 ckpt slots pinned by async background D2H
+
+    toks = list(range(200, 200 + 512))
+    req = _make_fake_request("r_end_sat", toks)
+    sched.on_new_request(req)  # type: ignore[arg-type]
+    blks = kv_mgr.alloc_req("r_end_sat", 1)
+    sched.update_state_after_alloc(req, blks, 0)  # type: ignore[arg-type]
+    meta = sched.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(req_id="r_end_sat", num_computed_tokens=0, prompt_token_ids=toks)
+            ],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+            num_scheduled_tokens={"r_end_sat": 512},
+        )
+    )  # type: ignore[arg-type]
+    assert len(meta.saves) == 1
+    sop = meta.saves[0]
+    assert sop.snap_lpos == 0
+    assert sop.l1_ckpt_slot == -1
+    assert sop.l2_ckpt_slot >= 0
+    assert len(sop.new_l2_blocks) == 4
+
+    vllm_cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_connector=QWEN4_SPARSE_PREFIX_CONNECTOR_NAME)
+    )
+    worker = Qwen4SparsePrefixConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cache_config=None)  # type: ignore[arg-type]
+    worker._runner = SimpleNamespace(
+        device="cpu",
+        _gdn_req_to_base_slot={"r_end_sat": 0},
+        _compact_gdn_spec_width=1,
+        _num_gdn_groups=1,
+        _compact_gdn_group_offset={0: 0},
+        _qwen4_direct_adapter=None,
+    )
+    worker._rec_specs = [(0x10000, 256, 256, 0)]
+    worker._rec_offsets = [0]
+    worker._worker_kblks_per_sblk = 4
+
+    class _AsyncXfer:
+        def __init__(self, inflight: int) -> None:
+            self.inflight = inflight
+            self.sync_rec_calls = 0
+            self.async_calls = 0
+
+        def poll_completed_l2_saves(self) -> tuple[list[int], float]:
+            return [], 0.0
+
+        def poll_failed_l2_saves(self) -> list[int]:
+            return []
+
+        def num_inflight_async_saves(self) -> int:
+            return self.inflight
+
+        def l2_save_recurrent(self, addrs: list[int], sizes: list[int], slot: int) -> None:
+            self.sync_rec_calls += 1
+
+        def enqueue_l2_save_async(self, *args: Any, **kwargs: Any) -> None:
+            self.async_calls += 1
+
+    # Case A: bg_inflight > 0 -> skip sync l2_save_recurrent, report failed_l2_entry_ids, zero leaks!
+    xfer_busy = _AsyncXfer(inflight=3)
+    worker._xfer = xfer_busy
+    worker.bind_connector_metadata(meta)
+    worker.start_load_kv(None)  # type: ignore[arg-type]
+    worker.wait_for_save()
+    wmeta = worker.build_connector_worker_meta()
+    assert isinstance(wmeta, Qwen4PrefixWorkerMetadata)
+    assert xfer_busy.sync_rec_calls == 0
+    assert xfer_busy.async_calls == 0
+    assert wmeta.failed_l2_entry_ids == [sop.entry_id]
+
+    sched.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=wmeta))
+    assert not sched._pending_saves
+    assert not sched._async_l2_inflight_entries
+    assert len(sched._l2_kv_free) == 32
+    assert len(sched._l2_ckpt_free) == 4
+    assert len(sched._l2_kv_hash_to_slot) == 0
+    assert sop.entry_id not in sched._entries_by_id
+    kv_mgr.free_req("r_end_sat")
+
+    # Case B: bg_inflight == 0 (e.g. explicit 0-L1 config / idle background queue) -> keeps sync rec + async KV
+    xfer_idle = _AsyncXfer(inflight=0)
+    worker._xfer = xfer_idle
+    worker.bind_connector_metadata(meta)
+    worker.start_load_kv(None)  # type: ignore[arg-type]
+    worker.wait_for_save()
+    wmeta_idle = worker.build_connector_worker_meta()
+    assert isinstance(wmeta_idle, Qwen4PrefixWorkerMetadata)
+    assert xfer_idle.sync_rec_calls == 1
+    assert xfer_idle.async_calls == 1
+    assert wmeta_idle.failed_l2_entry_ids == []
 

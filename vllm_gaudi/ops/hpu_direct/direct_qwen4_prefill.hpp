@@ -20,6 +20,12 @@
 
 namespace vllm_direct {
 
+inline bool prefill_chain_enabled() {
+  const char* e = std::getenv("VLLM_QWEN4_PREFILL_CHAIN");
+  if (!e || e[0] == '\0') return true;
+  return !(e[0] == '0' || e[0] == 'f' || e[0] == 'F');
+}
+
 struct DirectPrefillSeq {
   uint32_t tok_offset = 0;         // start index in packed [T, ...] batch
   uint32_t tok_len = 0;            // number of tokens in this sequence's chunk
@@ -169,14 +175,20 @@ class DirectQwen4PrefillEngine {
 
   void setup_hbm_layout(uint64_t base, uint64_t bytes);
   void init_snap_ckpt_layout();
-  void run_prologue(const DirectPrefillStepArgs& args, std::vector<QsaSeqMeta>& qsa_meta);
-  void run_ple_layer(const DirectPrefillStepArgs& args);
+  void run_prologue(const DirectPrefillStepArgs& args,
+                    std::vector<QsaSeqMeta>& qsa_meta,
+                    DirectChainSink* sink = nullptr);
+  void run_ple_layer(const DirectPrefillStepArgs& args,
+                     DirectChainSink* sink = nullptr);
   void run_gdn_layer(uint32_t li, const DirectLayerWeights& lw,
-                     const DirectPrefillStepArgs& args, SubTimings* sub);
+                     const DirectPrefillStepArgs& args, SubTimings* sub,
+                     DirectChainSink* sink = nullptr);
   void run_qsa_layer(uint32_t li, const DirectLayerWeights& lw,
                      const DirectPrefillStepArgs& args,
-                     const std::vector<QsaSeqMeta>& qsa_meta, SubTimings* sub);
-  void run_moe_layer(const DirectLayerWeights& lw, uint32_t T, SubTimings* sub);
+                     const std::vector<QsaSeqMeta>& qsa_meta, SubTimings* sub,
+                     DirectChainSink* sink = nullptr);
+  void run_moe_layer(const DirectLayerWeights& lw, uint32_t T, SubTimings* sub,
+                     DirectChainSink* sink = nullptr);
 
   DirectRuntime& rt_;
   DirectQwen4ModelConfig cfg_;

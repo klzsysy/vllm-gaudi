@@ -2,13 +2,13 @@
 import time
 from functools import cached_property
 
-from vllm.logger import init_logger
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
+from vllm_gaudi.extension.logger import logger as init_logger
 
 import vllm_gaudi.envs as gaudi_envs
 
-logger = init_logger(__name__)
+logger = init_logger()
 
 
 class HPUScheduler(Scheduler):
@@ -38,10 +38,14 @@ class HPUScheduler(Scheduler):
             # across idle batch_queue boundaries and guarantees immediate 0.0%
             # idle L1 unpin demotion on kv_cache_manager.free().
             self.defer_block_free = False
+        self._hpu_last_prefill_step: dict[str, int] = {}
+        self._hpu_sched_step_seq: int = 0
         logger.info(
             "[HPU] Scheduler %s initialized (async=%s, max_prefills_per_step=%d, "
             "prefill_schedule_interval=%d, prefill_chunk_align=%d, "
-            "prefill_chunk_cap=%d, min_prefill_chunk=%d)",
+            "prefill_chunk_cap=%d, min_prefill_chunk=%d, "
+            "idle_prefill_batching=%s, idle_token_budget=%d, "
+            "idle_max_prefills=%d, idle_single_chunk_cap=%d)",
             type(self).__name__,
             bool(getattr(self.scheduler_config, "async_scheduling", False)),
             self._max_prefills_per_step,
@@ -49,6 +53,10 @@ class HPUScheduler(Scheduler):
             self._prefill_chunk_align,
             self._prefill_chunk_cap,
             self._min_prefill_chunk,
+            self._idle_prefill_batching_enabled,
+            self._idle_prefill_token_budget,
+            self._idle_max_prefills_per_step,
+            self._idle_single_prefill_chunk_cap,
         )
 
     @staticmethod
@@ -96,6 +104,61 @@ class HPUScheduler(Scheduler):
         carry decode headroom without truncating prefill chunks."""
         return self._parse_int_env(gaudi_envs.VLLM_HPU_PREFILL_CHUNK_CAP)
 
+    @cached_property
+    def _idle_prefill_batching_enabled(self) -> bool:
+        """``VLLM_HPU_IDLE_PREFILL_BATCHING``: dynamically expand per-step
+        prefill token budget and concurrency when no active decodes exist."""
+        return bool(gaudi_envs.VLLM_HPU_IDLE_PREFILL_BATCHING)
+
+    @cached_property
+    def _idle_prefill_token_budget(self) -> int:
+        """``VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET``: per-step token budget when
+        no active decodes exist (0 = do not override base max_num_scheduled_tokens)."""
+        return self._parse_int_env(str(gaudi_envs.VLLM_HPU_IDLE_PREFILL_TOKEN_BUDGET))
+
+    @cached_property
+    def _idle_max_prefills_per_step(self) -> int:
+        """``VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP``: max distinct prefill
+        requests per step when no active decodes exist (0 = inherit)."""
+        return self._parse_int_env(str(gaudi_envs.VLLM_HPU_IDLE_MAX_PREFILLS_PER_STEP))
+
+    @cached_property
+    def _idle_single_prefill_chunk_cap(self) -> int:
+        """``VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP``: single-request chunk cap
+        when exactly 1 pending prefill exists and no active decodes exist
+        (0 = inherit ``VLLM_HPU_PREFILL_CHUNK_CAP``)."""
+        return self._parse_int_env(str(gaudi_envs.VLLM_HPU_IDLE_SINGLE_PREFILL_CHUNK_CAP))
+
+    def _estimate_idle_waiting_reserve(
+        self, admit_slots: int, chunk_cap: int, idle_budget: int
+    ) -> int:
+        """Estimate first-chunk token demand for up to ``admit_slots`` eligible waiting requests."""
+        if admit_slots <= 0 or idle_budget <= 0:
+            return 0
+        eff_cap = chunk_cap if chunk_cap > 0 else idle_budget
+        reserve = 0
+        counted = 0
+        ec_pending_fn = getattr(self, "_ec_transfer_pending", None)
+        for req in self.waiting:
+            if counted >= admit_slots or reserve >= idle_budget:
+                break
+            if req.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                continue
+            if getattr(req, "num_stale_output_tokens", 0) and not getattr(
+                req, "drop_stale_output", False
+            ):
+                continue
+            if callable(ec_pending_fn) and ec_pending_fn(
+                req, int(req.num_computed_tokens)
+            ):
+                continue
+            rem = max(int(req.num_tokens - req.num_computed_tokens), 0)
+            if rem <= 0:
+                continue
+            reserve += min(rem, eff_cap)
+            counted += 1
+        return min(reserve, idle_budget)
+
     def _prefill_budget_unit(self) -> int:
         max_batched = max(int(getattr(self, "max_num_scheduled_tokens", 0) or 0), 1)
         cap = self._prefill_chunk_cap
@@ -131,37 +194,160 @@ class HPUScheduler(Scheduler):
 
     def schedule(self, throttle_prefills: bool = False):
         self._step_prefill_req_ids: set[str] = set()
+        self._step_running_prefill_toks_by_id: dict[str, int] = {}
+        self._hpu_sched_step_seq = getattr(self, "_hpu_sched_step_seq", 0) + 1
+        last_prefill_step = getattr(self, "_hpu_last_prefill_step", None)
+        if last_prefill_step is None:
+            last_prefill_step = {}
+            self._hpu_last_prefill_step = last_prefill_step
+
         interval = self._prefill_schedule_interval
         decode_steps = getattr(self, "_hpu_decode_only_steps", 0)
         force_release = getattr(self, "_hpu_force_release_prefill", False)
         self._hpu_force_release_prefill = False
         hpu_defer = False
         prev_cap_bound = None
+
+        has_active_decode = any(
+            (not r.is_prefill_chunk) and (not self._needs_no_more_steps(r))
+            for r in self.running
+        )
+        running_prefills = [r for r in self.running if r.is_prefill_chunk]
+        waiting_count = len(self.waiting)
+        pending_prefills = len(running_prefills) + waiting_count
+        idle_prefill_active = bool(
+            self._idle_prefill_batching_enabled
+            and (not has_active_decode)
+            and pending_prefills > 0
+        )
+
+        base_max_scheduled = self.max_num_scheduled_tokens
+        self._step_max_prefills = self._max_prefills_per_step
+        self._step_chunk_cap = self._prefill_chunk_cap
+        self._step_idle_budget = 0
+        self._step_idle_waiting_reserve = 0
+
         was_chunked_ids = (
-            {r.request_id for r in self.running if r.is_prefill_chunk}
+            {r.request_id for r in running_prefills}
             if interval != 0 and interval != 1
             else ()
         )
-        if interval != 0 and interval != 1 and not force_release:
-            has_active_decode = any(
-                (not r.is_prefill_chunk) and (not self._needs_no_more_steps(r))
-                for r in self.running
-            )
-            has_pending_prefill = bool(self.waiting) or bool(was_chunked_ids)
-            if has_active_decode and has_pending_prefill:
-                req_wait = self._required_decode_steps_for_pending_prefill(interval)
-                if interval < 0 or decode_steps < req_wait:
-                    hpu_defer = True
-                    throttle_prefills = True
-                    if hasattr(self, "prefill_capacity_bound"):
-                        prev_cap_bound = self.prefill_capacity_bound
-                        self.prefill_capacity_bound = False
 
         try:
+            if idle_prefill_active:
+                idle_budget = (
+                    min(base_max_scheduled, self._idle_prefill_token_budget)
+                    if self._idle_prefill_token_budget > 0
+                    else base_max_scheduled
+                )
+                self.max_num_scheduled_tokens = idle_budget
+                self._step_idle_budget = idle_budget
+                self._step_max_prefills = (
+                    self._idle_max_prefills_per_step
+                    if self._idle_max_prefills_per_step > 0
+                    else self._max_prefills_per_step
+                )
+                if pending_prefills == 1 and self._idle_single_prefill_chunk_cap > 0:
+                    self._step_chunk_cap = min(
+                        self._idle_single_prefill_chunk_cap, idle_budget
+                    )
+                else:
+                    self._step_chunk_cap = self._prefill_chunk_cap
+
+                # Lockstep least-computed-first ordering: keep co-running prefills
+                # marching in lockstep (breaking ties by least-recently-scheduled)
+                # so no pair races into decode early and triggers INTERVAL throttling.
+                if len(running_prefills) > 1:
+                    self.running = [
+                        r
+                        for _, r in sorted(
+                            enumerate(self.running),
+                            key=lambda item: (
+                                0 if not item[1].is_prefill_chunk else 1,
+                                int(item[1].num_computed_tokens),
+                                last_prefill_step.get(item[1].request_id, 0),
+                                item[0],
+                            ),
+                        )
+                    ]
+
+                max_active = min(
+                    self.max_num_running_reqs,
+                    getattr(self, "max_num_active_reqs", self.max_num_running_reqs),
+                )
+                cur_active = len(self.running) + getattr(
+                    self, "num_waiting_for_streaming_input", 0
+                )
+                if (
+                    waiting_count > 0
+                    and cur_active < max_active
+                    and len(running_prefills) > 0
+                ):
+                    req_slot_cap = (
+                        self._step_max_prefills
+                        if self._step_max_prefills > 0
+                        else waiting_count
+                    )
+                    admit_slots = min(
+                        waiting_count, max_active - cur_active, req_slot_cap
+                    )
+                    self._step_idle_waiting_reserve = (
+                        self._estimate_idle_waiting_reserve(
+                            admit_slots, self._step_chunk_cap, idle_budget
+                        )
+                    )
+            elif has_active_decode and self._idle_prefill_batching_enabled:
+                # Immediately revert to active-decode P1 limits to protect decode TPOT.
+                active_budget = (
+                    (self._prefill_chunk_cap + 128)
+                    if self._prefill_chunk_cap > 0
+                    else base_max_scheduled
+                )
+                self.max_num_scheduled_tokens = min(base_max_scheduled, active_budget)
+
+            if interval != 0 and interval != 1 and not force_release:
+                has_pending_prefill = bool(self.waiting) or bool(was_chunked_ids)
+                if has_active_decode and has_pending_prefill:
+                    req_wait = self._required_decode_steps_for_pending_prefill(interval)
+                    if interval < 0 or decode_steps < req_wait:
+                        hpu_defer = True
+                        throttle_prefills = True
+                        if hasattr(self, "prefill_capacity_bound"):
+                            prev_cap_bound = self.prefill_capacity_bound
+                            self.prefill_capacity_bound = False
+
+            prev_kv_xfer_count = len(getattr(self, "_kv_transfer_req_ids", ()))
             output = super().schedule(throttle_prefills)
+            if (
+                self._step_idle_waiting_reserve > 0
+                and output.total_num_scheduled_tokens == 0
+                and len(getattr(self, "_kv_transfer_req_ids", ())) == prev_kv_xfer_count
+            ):
+                # Zero-deadlock fallback: waiting requests could not be admitted
+                # (e.g. KV cache pressure), so clear the waiting reserve and let
+                # running prefills make forward progress immediately.
+                if output.finished_req_ids:
+                    self.finished_req_ids |= set(output.finished_req_ids)
+                if hasattr(self, "_idle_step"):
+                    self._idle_step = None
+                self._step_idle_waiting_reserve = 0
+                self._step_prefill_req_ids.clear()
+                self._step_running_prefill_toks_by_id.clear()
+                output = super().schedule(throttle_prefills)
         finally:
+            self.max_num_scheduled_tokens = base_max_scheduled
             if hpu_defer and prev_cap_bound is not None:
                 self.prefill_capacity_bound = prev_cap_bound
+
+        if self._step_prefill_req_ids:
+            for rid in self._step_prefill_req_ids:
+                if rid in output.num_scheduled_tokens:
+                    last_prefill_step[rid] = self._hpu_sched_step_seq
+        if last_prefill_step:
+            active_ids = {r.request_id for r in self.running}
+            for stale_id in list(last_prefill_step.keys()):
+                if stale_id not in active_ids:
+                    del last_prefill_step[stale_id]
 
         if interval != 0 and interval != 1:
             prefill_toks = 0
@@ -224,15 +410,17 @@ class HPUScheduler(Scheduler):
             1 for r in self.running if r.request_id in self._step_prefill_req_ids
         )
 
-        # 1. Cap distinct prefill requests per step (e.g. 1 for hybrid models).
-        max_prefills = self._max_prefills_per_step
+        # 1. Cap distinct prefill requests per step (e.g. 1 with active decode,
+        #    up to idle_max_prefills when idle prefill batching is active).
+        max_prefills = getattr(self, "_step_max_prefills", self._max_prefills_per_step)
         if max_prefills > 0 and scheduled_prefills >= max_prefills:
             return 0
 
         # 1b. Cap per-request prefill chunk size independently of decode headroom
         #     (e.g. max_num_batched_tokens=8320, prefill_chunk_cap=8192 -> mixed
-        #     decode+prefill steps still get full 8192-token chunks).
-        chunk_cap = self._prefill_chunk_cap
+        #     decode+prefill steps still get full 8192-token chunks; single idle
+        #     prefill can expand to idle_single_prefill_chunk_cap=16384).
+        chunk_cap = getattr(self, "_step_chunk_cap", self._prefill_chunk_cap)
         if chunk_cap > 0 and num_new_tokens > chunk_cap:
             num_new_tokens = chunk_cap
 
@@ -287,7 +475,29 @@ class HPUScheduler(Scheduler):
                     ):
                         num_new_tokens = next_stride - num_computed_tokens
 
+        # 5. Idle lockstep waiting-queue reservation: when running prefills have
+        #    already advanced past 0 tokens and waiting requests can be admitted
+        #    this step, defer running prefills that would consume budget reserved
+        #    for waiting head chunks so waiting requests catch up in lockstep.
+        waiting_reserve = getattr(self, "_step_idle_waiting_reserve", 0)
+        if (
+            waiting_reserve > 0
+            and request.status == RequestStatus.RUNNING
+            and num_computed_tokens > 0
+        ):
+            running_toks_map = getattr(self, "_step_running_prefill_toks_by_id", {})
+            committed_running_toks = sum(
+                running_toks_map.get(r.request_id, 0) for r in self.running
+            )
+            idle_budget = getattr(self, "_step_idle_budget", self.max_num_scheduled_tokens)
+            if idle_budget - committed_running_toks - num_new_tokens < waiting_reserve:
+                return 0
+
         self._step_prefill_req_ids.add(request.request_id)
+        if request.status == RequestStatus.RUNNING:
+            running_toks_map = getattr(self, "_step_running_prefill_toks_by_id", None)
+            if running_toks_map is not None:
+                running_toks_map[request.request_id] = num_new_tokens
         return num_new_tokens
 
     def _drain_deferred_frees(self) -> None:

@@ -15,7 +15,7 @@ void main(tensor y2_bf16, tensor act_scale, tensor w2_scale_bf,
           tensor wt_perm, tensor src_tk, tensor row_off, tensor cnt,
           tensor y_partials,
           int row_begin, int row_end, int e_begin, int e_end,
-          int H, int tile_step, int max_tile) {
+          int H, int tile_step, int max_tile, int sub_base) {
     const int5 begin = get_index_space_offset();
     const int5 end = begin + get_index_space_size();
     const int r_start = row_begin + begin[0];
@@ -60,7 +60,8 @@ void main(tensor y2_bf16, tensor act_scale, tensor w2_scale_bf,
         if (n128 == 16) {
             #pragma loop_unroll(1)
             for (int r = real_b; r < real_e; ++r) {
-                const float as = s_f32_ld_g((__global__ float*)gen_addr((int5){r, 0, 0, 0, 0}, act_scale));
+                const int ar = r - sub_base;
+                const float as = s_f32_ld_g((__global__ float*)gen_addr((int5){ar, 0, 0, 0, 0}, act_scale));
                 const float wt = s_f32_ld_g((__global__ float*)gen_addr((int5){r, 0, 0, 0, 0}, wt_perm));
                 const int dst_tk = s_i32_ld_g((__global__ int*)gen_addr((int5){r, 0, 0, 0, 0}, src_tk));
                 const bfloat b_sw = (bfloat)(as * wt);
@@ -75,14 +76,14 @@ void main(tensor y2_bf16, tensor act_scale, tensor w2_scale_bf,
                     bfloat128 s5 = v_bf16_mul_b(w2f_sc_bf[j + 5], b_sw, 0, zbf, 1, 0);
                     bfloat128 s6 = v_bf16_mul_b(w2f_sc_bf[j + 6], b_sw, 0, zbf, 1, 0);
                     bfloat128 s7 = v_bf16_mul_b(w2f_sc_bf[j + 7], b_sw, 0, zbf, 1, 0);
-                    bfloat128 o0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c +   0, r, 0, 0, 0}, y2_bf16), s0, 0, zbf, 1, 0);
-                    bfloat128 o1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 128, r, 0, 0, 0}, y2_bf16), s1, 0, zbf, 1, 0);
-                    bfloat128 o2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 256, r, 0, 0, 0}, y2_bf16), s2, 0, zbf, 1, 0);
-                    bfloat128 o3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 384, r, 0, 0, 0}, y2_bf16), s3, 0, zbf, 1, 0);
-                    bfloat128 o4 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 512, r, 0, 0, 0}, y2_bf16), s4, 0, zbf, 1, 0);
-                    bfloat128 o5 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 640, r, 0, 0, 0}, y2_bf16), s5, 0, zbf, 1, 0);
-                    bfloat128 o6 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 768, r, 0, 0, 0}, y2_bf16), s6, 0, zbf, 1, 0);
-                    bfloat128 o7 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 896, r, 0, 0, 0}, y2_bf16), s7, 0, zbf, 1, 0);
+                    bfloat128 o0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c +   0, ar, 0, 0, 0}, y2_bf16), s0, 0, zbf, 1, 0);
+                    bfloat128 o1 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 128, ar, 0, 0, 0}, y2_bf16), s1, 0, zbf, 1, 0);
+                    bfloat128 o2 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 256, ar, 0, 0, 0}, y2_bf16), s2, 0, zbf, 1, 0);
+                    bfloat128 o3 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 384, ar, 0, 0, 0}, y2_bf16), s3, 0, zbf, 1, 0);
+                    bfloat128 o4 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 512, ar, 0, 0, 0}, y2_bf16), s4, 0, zbf, 1, 0);
+                    bfloat128 o5 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 640, ar, 0, 0, 0}, y2_bf16), s5, 0, zbf, 1, 0);
+                    bfloat128 o6 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 768, ar, 0, 0, 0}, y2_bf16), s6, 0, zbf, 1, 0);
+                    bfloat128 o7 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c + 896, ar, 0, 0, 0}, y2_bf16), s7, 0, zbf, 1, 0);
                     v_bf16_st_tnsr((int5){c +   0, dst_tk, 0, 0, 0}, y_partials, o0);
                     v_bf16_st_tnsr((int5){c + 128, dst_tk, 0, 0, 0}, y_partials, o1);
                     v_bf16_st_tnsr((int5){c + 256, dst_tk, 0, 0, 0}, y_partials, o2);
@@ -96,14 +97,15 @@ void main(tensor y2_bf16, tensor act_scale, tensor w2_scale_bf,
         } else {
             #pragma loop_unroll(1)
             for (int r = real_b; r < real_e; ++r) {
-                const float as = s_f32_ld_g((__global__ float*)gen_addr((int5){r, 0, 0, 0, 0}, act_scale));
+                const int ar = r - sub_base;
+                const float as = s_f32_ld_g((__global__ float*)gen_addr((int5){ar, 0, 0, 0, 0}, act_scale));
                 const float wt = s_f32_ld_g((__global__ float*)gen_addr((int5){r, 0, 0, 0, 0}, wt_perm));
                 const int dst_tk = s_i32_ld_g((__global__ int*)gen_addr((int5){r, 0, 0, 0, 0}, src_tk));
                 const bfloat b_sw = (bfloat)(as * wt);
                 for (int j = 0; j < n128; ++j) {
                     const int c0 = j << 7;
                     bfloat128 s0 = v_bf16_mul_b(w2f_sc_bf[j], b_sw, 0, zbf, 1, 0);
-                    bfloat128 o0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c0, r, 0, 0, 0}, y2_bf16), s0, 0, zbf, 1, 0);
+                    bfloat128 o0 = v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c0, ar, 0, 0, 0}, y2_bf16), s0, 0, zbf, 1, 0);
                     v_bf16_st_tnsr((int5){c0, dst_tk, 0, 0, 0}, y_partials, o0);
                 }
             }

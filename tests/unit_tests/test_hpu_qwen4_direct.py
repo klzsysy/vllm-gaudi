@@ -16,18 +16,42 @@ def test_direct_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.delenv("VLLM_QWEN4_DIRECT_ENGINE", raising=False)
     monkeypatch.delenv("VLLM_QWEN4_DIRECT_PREFILL", raising=False)
+    monkeypatch.delenv("VLLM_QWEN4_MULTI_PREFILL", raising=False)
+    monkeypatch.delenv("VLLM_QWEN4_MOE_SINGLE_STAGE", raising=False)
+    monkeypatch.delenv("VLLM_QWEN4_PREFILL_CHAIN", raising=False)
+    monkeypatch.delenv("VLLM_QWEN4_GDN_SCAN4", raising=False)
     assert vg_envs.VLLM_QWEN4_DIRECT_ENGINE is True
     assert vg_envs.VLLM_QWEN4_DIRECT_PREFILL is True
+    assert vg_envs.VLLM_QWEN4_MULTI_PREFILL is True
+    assert vg_envs.VLLM_QWEN4_MOE_SINGLE_STAGE is False
+    assert vg_envs.VLLM_QWEN4_PREFILL_CHAIN is True
+    assert vg_envs.VLLM_QWEN4_GDN_SCAN4 is False
 
     monkeypatch.setenv("VLLM_QWEN4_DIRECT_ENGINE", "0")
     monkeypatch.setenv("VLLM_QWEN4_DIRECT_PREFILL", "false")
+    monkeypatch.setenv("VLLM_QWEN4_MULTI_PREFILL", "0")
+    monkeypatch.setenv("VLLM_QWEN4_MOE_SINGLE_STAGE", "0")
+    monkeypatch.setenv("VLLM_QWEN4_PREFILL_CHAIN", "false")
+    monkeypatch.setenv("VLLM_QWEN4_GDN_SCAN4", "0")
     assert vg_envs.VLLM_QWEN4_DIRECT_ENGINE is False
     assert vg_envs.VLLM_QWEN4_DIRECT_PREFILL is False
+    assert vg_envs.VLLM_QWEN4_MULTI_PREFILL is False
+    assert vg_envs.VLLM_QWEN4_MOE_SINGLE_STAGE is False
+    assert vg_envs.VLLM_QWEN4_PREFILL_CHAIN is False
+    assert vg_envs.VLLM_QWEN4_GDN_SCAN4 is False
 
     monkeypatch.setenv("VLLM_QWEN4_DIRECT_ENGINE", "1")
     monkeypatch.setenv("VLLM_QWEN4_DIRECT_PREFILL", "true")
+    monkeypatch.setenv("VLLM_QWEN4_MULTI_PREFILL", "true")
+    monkeypatch.setenv("VLLM_QWEN4_MOE_SINGLE_STAGE", "1")
+    monkeypatch.setenv("VLLM_QWEN4_PREFILL_CHAIN", "true")
+    monkeypatch.setenv("VLLM_QWEN4_GDN_SCAN4", "1")
     assert vg_envs.VLLM_QWEN4_DIRECT_ENGINE is True
     assert vg_envs.VLLM_QWEN4_DIRECT_PREFILL is True
+    assert vg_envs.VLLM_QWEN4_MULTI_PREFILL is True
+    assert vg_envs.VLLM_QWEN4_MOE_SINGLE_STAGE is True
+    assert vg_envs.VLLM_QWEN4_PREFILL_CHAIN is True
+    assert vg_envs.VLLM_QWEN4_GDN_SCAN4 is True
 
 
 def test_scal_vllm_direct_json_schema_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -403,8 +427,9 @@ def test_async_direct_model_runner_output_inference_mode_safe() -> None:
 def test_direct_gdn_prefill_wave_and_fence_invariants() -> None:
     repo = Path(__file__).resolve().parents[2]
     src = (repo / "vllm_gaudi" / "ops" / "hpu_direct" / "direct_gdn_prefill.cpp").read_text(encoding="utf-8")
-    # G==3 14-step streaming pipeline MUST only run on full 8+8+8 waves (never partial nw1<8 or nw2<8).
-    assert "grps[wi + 0].nw < 8u || grps[wi + 1].nw < 8u || grps[wi + 2].nw < 8u" in src
+    # G==3 streaming pipeline MUST only run on full kSlotMax+kSlotMax+kSlotMax waves with 4-op or 8-op Slot 1.
+    assert "grps[wi + 0].nw < kSlotMax || grps[wi + 1].nw < kSlotMax ||" in src
+    assert "grps[wi + 2].nw < kSlotMax || (n1_ops != 4u && n1_ops != 8u)" in src
     assert "wi += G;" in src
     # MME->MME FENCE2 waits MUST be unconditional (never gated by `if (G < 3u)`).
     assert "if (G < 3u)" not in src
@@ -899,6 +924,1463 @@ def test_hpu_worker_hybrid_fp8_apc_post_unify_memory_sizing():
         + (num_blocks + 1) * (10 * real_mamba)
     )
     assert actual_hpu_bytes < avail_after_fixed
+
+
+def test_p2_single_stage_moe_chain_and_multiseq_gdn_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Phase 13 P2.3 single-stage MoE, P2.2 async prefill chaining, HC 720, and multi-seq GDN safety."""
+    repo = Path(__file__).resolve().parents[2]
+    hdir = repo / "vllm_gaudi" / "ops" / "hpu_direct"
+    kdir = hdir / "kernels"
+
+    # 1. Multi-seq GDN output buffer MUST NOT alias h_gdn_v, and h_ple_aux MUST allocate per-seq 64B slots.
+    pf_cpp = (hdir / "direct_qwen4_prefill.cpp").read_text(encoding="utf-8")
+    assert "hm_.h_attn_out = hm_.h_gdn_v" not in pf_cpp
+    assert "hm_.h_attn_out = alloc(T * 4096ull * 2ull);" in pf_cpp
+    assert "align256_u64(T * 4096ull * 2ull) * 3ull" in pf_cpp
+    assert "hm_.h_ple_aux       = alloc(64ull * 64ull);" in pf_cpp
+
+    # 2. P2.3 Single-Stage 48 MiB SRAM Fused MoE kernel sub_base + HBM scratch savings.
+    sw_c = (kdir / "direct_moe_swiglu_flat.c").read_text(encoding="utf-8")
+    w2_c = (kdir / "direct_moe_w2_scatter_flat.c").read_text(encoding="utf-8")
+    assert "int sub_base)" in sw_c and "const int ar = r - sub_base;" in sw_c
+    assert "int sub_base)" in w2_c and "const int ar = r - sub_base;" in w2_c
+
+    moe_hpp = (hdir / "direct_moe_prefill.hpp").read_text(encoding="utf-8")
+    moe_cpp = (hdir / "direct_moe_prefill.cpp").read_text(encoding="utf-8")
+    assert 'std::getenv("VLLM_QWEN4_MOE_SINGLE_STAGE")' in moe_hpp
+    assert "build_single_stage_plans(" in moe_cpp
+    assert "build_two_stage_plan(" in moe_cpp
+
+    # 3. P2.2 submit_chain_async zero-drain chaining + pdma_h2d_from_stage_unlocked async drain + HC T_slot=720.
+    rt_hpp = (hdir / "direct_runtime.hpp").read_text(encoding="utf-8")
+    rt_cpp = (hdir / "direct_runtime.cpp").read_text(encoding="utf-8")
+    dense_cpp = (hdir / "direct_fp8_dense.cpp").read_text(encoding="utf-8")
+    assert "struct DirectChainSink" in rt_hpp
+    assert (
+        "void DirectRuntime::pdma_h2d_from_stage_unlocked(uint64_t dst_dev, uint64_t bytes) {\n"
+        "  wait_all_async_unlocked();"
+    ) in rt_cpp
+    assert "const bool use_dual = (T > 720u);" in dense_cpp
+    assert "slots[p].s_di_raw   = slots[p].s_up_raw + uint64_t(T_slot) * kHyperH;" in dense_cpp
+
+    serve_sh = (repo / "examples" / "serve_qwen4_35b_a3b_gaudi2.sh").read_text(encoding="utf-8")
+    assert 'VLLM_QWEN4_MOE_SINGLE_STAGE="${VLLM_QWEN4_MOE_SINGLE_STAGE:-0}"' in serve_sh
+    assert 'VLLM_QWEN4_PREFILL_CHAIN="${VLLM_QWEN4_PREFILL_CHAIN:-1}"' in serve_sh
+    assert 'VLLM_QWEN4_GDN_SCAN4="${VLLM_QWEN4_GDN_SCAN4:-0}"' in serve_sh
+
+    # 3b. P2-A3 0-LUT 4-chunk associative parallel prefix scan for DirectSramGdnPrefill.
+    gdn_hpp = (hdir / "direct_gdn_prefill.hpp").read_text(encoding="utf-8")
+    gdn_cpp = (hdir / "direct_gdn_prefill.cpp").read_text(encoding="utf-8")
+    tr_c = (kdir / "direct_gdn_tree_upd.c").read_text(encoding="utf-8")
+    s4_c = (kdir / "direct_gdn_state_upd_scan4.c").read_text(encoding="utf-8")
+    assert 'std::getenv("VLLM_QWEN4_GDN_SCAN4")' in gdn_hpp
+    assert "direct_gdn_tree_upd.o" in gdn_cpp and "direct_gdn_state_upd_scan4.o" in gdn_cpp
+    assert "SW_LINEAR" not in (tr_c.split("void main", 1)[1])
+    assert "SW_LINEAR" not in (s4_c.split("void main", 1)[1])
+
+    # 4. If _vllm_qwen4_direct C++ extension is built, verify dynamic required_scratch_bytes reduction (>1 GiB @ 32K!).
+    from vllm_gaudi.ops import hpu_direct
+
+    ext = hpu_direct.load_direct_ext() if hpu_direct.is_available() else None
+    if ext is not None:
+        monkeypatch.delenv("VLLM_QWEN4_MOE_SINGLE_STAGE", raising=False)
+        b8k_def = int(ext.DirectQwen4PrefillEngine.required_scratch_bytes(8192))
+        monkeypatch.setenv("VLLM_QWEN4_MOE_SINGLE_STAGE", "0")
+        b8k_2st = int(ext.DirectQwen4PrefillEngine.required_scratch_bytes(8192))
+        b32k_2st = int(ext.DirectQwen4PrefillEngine.required_scratch_bytes(32768))
+        assert b8k_def == b8k_2st
+        monkeypatch.setenv("VLLM_QWEN4_MOE_SINGLE_STAGE", "1")
+        b8k_1st = int(ext.DirectQwen4PrefillEngine.required_scratch_bytes(8192))
+        b32k_1st = int(ext.DirectQwen4PrefillEngine.required_scratch_bytes(32768))
+        assert (b8k_2st - b8k_1st) > 300 * 1024 * 1024
+        assert (b32k_2st - b32k_1st) > 1024 * 1024 * 1024
+
+
+def _hpu_silicon_available() -> bool:
+    try:
+        import habana_frameworks.torch.core as htcore  # noqa: F401
+        return bool(hasattr(torch, "hpu") and torch.hpu.is_available())
+    except Exception:
+        return False
+
+
+def test_direct_prefill_compaction_over_limit_warning_and_mock_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Direct Prefill 1D multi-seq compaction enters when sum(ql_i) <= cap and logs warning_once when sum(ql_i) > cap."""
+    import vllm_gaudi.models.qwen4_moe as q4_mod
+    from vllm_gaudi.models.qwen4_moe import HpuQwen4MoeModel
+    from vllm_gaudi.ops import hpu_direct
+
+    monkeypatch.setattr(q4_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    monkeypatch.setattr(hpu_direct, "tensor_device_ptr", lambda t: int(t.data_ptr()))
+    monkeypatch.setattr(torch, "hpu", SimpleNamespace(synchronize=lambda: None), raising=False)
+
+    class _FakeDev:
+        type = "hpu"
+
+    class _FakeDirectPrefillSeq:
+        def __init__(self) -> None:
+            self.tok_offset = 0
+            self.tok_len = 0
+            self.lpos_start = 0
+            self.has_init = False
+            self.max_blks = 0
+            self.active_blks = 0
+            self.qsa_bt_row = 0
+            self.shadow_bt_row = 0
+            self.gdn_load_slots = [0, 0, 0, 0]
+            self.gdn_store_slots = [0, 0, 0, 0]
+            self.qsa_load_slot = 0
+            self.qsa_store_slot = 0
+            self.ple_load_slot = 0
+            self.ple_store_slot = 0
+            self.ple_has_init = False
+            self.req_tail_id = -1
+            self.snap_tok_len = 0
+            self.snap_ckpt_base = 0
+
+    class _FakeDirectPrefillStepArgs:
+        def __init__(self) -> None:
+            self.T = 0
+            self.is_mrope3 = False
+            self.use_inputs_embeds = False
+            self.return_multi_hidden = True
+            self.input_ids = 0
+            self.inputs_embeds = 0
+            self.positions = 0
+            self.slot_mapping = 0
+            self.fp8_slot_mapping = 0
+            self.sample_hidden_out = 0
+            self.multi_hidden_out = 0
+            self.seqs = []
+
+    captured: list[_FakeDirectPrefillStepArgs] = []
+    warnings: list[tuple] = []
+    monkeypatch.setattr(q4_mod.logger, "warning_once", lambda msg, *args: warnings.append((msg, *args)))
+
+    H = 16
+    hc = 4
+    ptr_to_tensor: dict[int, torch.Tensor] = {}
+    orig_empty = torch.empty
+    orig_zeros = torch.zeros
+
+    def _track_empty(*args, **kwargs):
+        kwargs.pop("device", None)
+        t = orig_empty(*args, **kwargs)
+        ptr_to_tensor[int(t.data_ptr())] = t
+        return t
+
+    def _track_zeros(*args, **kwargs):
+        kwargs.pop("device", None)
+        t = orig_zeros(*args, **kwargs)
+        ptr_to_tensor[int(t.data_ptr())] = t
+        return t
+
+    monkeypatch.setattr(torch, "empty", _track_empty)
+    monkeypatch.setattr(torch, "zeros", _track_zeros)
+
+    def _fake_run_prefill_step(pargs: _FakeDirectPrefillStepArgs) -> None:
+        captured.append(pargs)
+        s_t = ptr_to_tensor[pargs.sample_hidden_out]
+        m_t = ptr_to_tensor[pargs.multi_hidden_out]
+        for si, s in enumerate(pargs.seqs):
+            val = float(si + 1)
+            s_t[s.tok_offset : s.tok_offset + s.tok_len].fill_(val)
+            m_t[s.tok_offset : s.tok_offset + s.tok_len].fill_(val * 10.0)
+
+    model = HpuQwen4MoeModel.__new__(HpuQwen4MoeModel)
+    model.config = SimpleNamespace(hidden_size=H, hc_count=hc)
+    model._return_mtp_multi_hidden = True
+    model._layer_gdn_gid = [0]
+    model._ple_refs = {}
+    model._direct_mid_snaps = None
+    model._direct_adapter = SimpleNamespace(
+        prefill_engine=object(),
+        max_prefill_tokens=16384,
+        unified_fp8_kv=True,
+        ext=SimpleNamespace(
+            DirectPrefillSeq=_FakeDirectPrefillSeq,
+            DirectPrefillStepArgs=_FakeDirectPrefillStepArgs,
+        ),
+        run_prefill_step=_fake_run_prefill_step,
+    )
+
+    # 1. Padded 2D batch [2, 8192] = 16384 tokens > cap=12288, but real_tokens = 8192 + 2048 = 10240 <= 12288:
+    #    MUST enter Direct Prefill with compacted T=10240 and scatter back to [0:8192] & [8192:10240]!
+    model._direct_adapter.max_prefill_tokens = 12288
+    bsz, target_seq = 2, 8192
+    num_tokens = bsz * target_seq
+    meta_ok = SimpleNamespace(
+        is_prompt=True,
+        qsa_block_table=orig_zeros((bsz, 64), dtype=torch.int32),
+        qsa_logical_positions=orig_zeros((bsz, target_seq), dtype=torch.int32),
+        slot_mapping=orig_zeros((num_tokens,), dtype=torch.int64),
+        ple_query_lens_cpu=torch.tensor([8192, 2048], dtype=torch.int32),
+        qsa_context_lens_cpu=torch.tensor([0, 0], dtype=torch.int32),
+        ple_load_slots_cpu=torch.tensor([[1, 2]], dtype=torch.int32),
+        ple_store_slots_cpu=torch.tensor([[1, 2]], dtype=torch.int32),
+    )
+    out = model._try_direct_forward(
+        input_ids=torch.arange(num_tokens, dtype=torch.int32),
+        positions=torch.arange(num_tokens * 3, dtype=torch.int32).view(3, num_tokens),
+        inputs_embeds=None,
+        deepstack_input_embeds=None,
+        attn_metadata=meta_ok,
+        num_tokens=num_tokens,
+        device=_FakeDev(),
+    )
+    assert out is not None and len(warnings) == 0
+    sample_out, (multi_out,) = out
+    assert len(captured) == 1
+    assert captured[0].T == 10240
+    assert [s.tok_offset for s in captured[0].seqs] == [0, 8192]
+    assert [s.tok_len for s in captured[0].seqs] == [8192, 2048]
+    assert sample_out.shape == (16384, H) and multi_out.shape == (16384, hc * H)
+    assert bool((sample_out[:8192] == 1.0).all().item())
+    assert bool((sample_out[8192 : 8192 + 2048] == 2.0).all().item())
+    assert bool((sample_out[8192 + 2048 :] == 0.0).all().item())
+    assert bool((multi_out[8192 : 8192 + 2048] == 20.0).all().item())
+
+    # 2. When real_tokens = 8192 + 6144 = 14336 > cap=12288: MUST log warning_once and return None!
+    meta_over = SimpleNamespace(
+        **{
+            **meta_ok.__dict__,
+            "ple_query_lens_cpu": torch.tensor([8192, 6144], dtype=torch.int32),
+        }
+    )
+    out_over = model._try_direct_forward(
+        input_ids=torch.arange(num_tokens, dtype=torch.int32),
+        positions=torch.arange(num_tokens * 3, dtype=torch.int32).view(3, num_tokens),
+        inputs_embeds=None,
+        deepstack_input_embeds=None,
+        attn_metadata=meta_over,
+        num_tokens=num_tokens,
+        device=_FakeDev(),
+    )
+    assert out_over is None
+    assert len(warnings) == 1
+    assert warnings[0][1:] == (14336, 16384, 12288)
+
+
+def test_silicon_direct_prefill_multiseq_8192_2048_compaction_parity() -> None:
+    """Silicon parity: Target Direct Prefill uneven [8192, 2048] (bsz=2, target_seq=8192) vs independent [1, 8192] + [1, 2048]."""
+    if not _hpu_silicon_available():
+        pytest.skip("HPU silicon not available")
+    from vllm_gaudi.ops import hpu_direct
+
+    if not hpu_direct.is_available():
+        pytest.skip("hpu_direct C++ extension not available")
+    ext = hpu_direct.load_direct_ext()
+    if ext is None:
+        pytest.skip("_vllm_qwen4_direct extension not built")
+
+    import vllm_gaudi.models.qwen4_moe as q4_mod
+    from vllm_gaudi.models.qwen4_moe import HpuQwen4MoeModel
+
+    device = torch.device("hpu")
+    torch.manual_seed(202612)
+    ptr = lambda t: int(hpu_direct.tensor_device_ptr(t))
+
+    vocab_size = 2048
+    max_pos = 32768
+    num_kv_blocks = 160  # block 0 null, blocks 1..158 usable (64 + 16 = 80 needed), block 159 pad
+    block_size = 128
+    num_slots = 16
+    num_tail_slots = 17
+    keep: list[torch.Tensor] = []
+
+    def _alloc_f8(shape: tuple[int, ...], scale: float = 0.05) -> tuple[torch.Tensor, torch.Tensor]:
+        bf = (torch.randn(shape, dtype=torch.float32) * scale).clamp(-1.0, 1.0).to(device=device, dtype=torch.bfloat16)
+        w_f8 = bf.to(torch.float8_e4m3fn).contiguous()
+        w_sc = torch.full((shape[0],), 1.0 / 64.0, dtype=torch.float32, device=device)
+        keep.extend([w_f8, w_sc])
+        return w_f8, w_sc
+
+    def _make_hc(has_inj: bool) -> object:
+        hc_w = ext.DirectHcWeights()
+        nw = torch.ones((8192,), dtype=torch.bfloat16, device=device)
+        w_di, s_di = _alloc_f8((320, 8192), 0.02)
+        if not has_inj:
+            s_di[256:].zero_()
+        else:
+            s_di[260:].zero_()
+        w_up, s_up = _alloc_f8((8192, 256), 0.02)
+        negk = (s_up * -184.6649652337873).to(torch.bfloat16).contiguous()
+        keep.extend([nw, negk])
+        hc_w.norm_w_p1 = ptr(nw)
+        hc_w.w_di_fp8 = ptr(w_di)
+        hc_w.w_di_sc = ptr(s_di)
+        hc_w.w_up_fp8 = ptr(w_up)
+        hc_w.w_up_sc = ptr(s_up)
+        hc_w.w_up_sc_negk_bf = ptr(negk)
+        return hc_w
+
+    def _fill_moe(lw: object) -> None:
+        w_rs, s_rs = _alloc_f8((1408, 2048), 0.03)
+        s_rs[1281:].zero_()
+        w_dn, s_dn = _alloc_f8((2048, 512), 0.03)
+        w13 = (torch.randn((256, 2048, 1024), dtype=torch.bfloat16, device=device) * 0.05).to(torch.float8_e4m3fn).contiguous()
+        s13 = torch.full((256, 1024), 1.0 / 64.0, dtype=torch.float32, device=device)
+        s13_bf = s13.to(torch.bfloat16).contiguous()
+        w2 = (torch.randn((256, 512, 2048), dtype=torch.bfloat16, device=device) * 0.05).to(torch.float8_e4m3fn).contiguous()
+        s2 = torch.full((256, 2048), 1.0 / 64.0, dtype=torch.float32, device=device)
+        s2_bf = s2.to(torch.bfloat16).contiguous()
+        keep.extend([w13, s13, s13_bf, w2, s2, s2_bf])
+        lw.moe_w_rt_se_fp8 = ptr(w_rs)
+        lw.moe_w_rt_se_sc = ptr(s_rs)
+        lw.moe_w_se_dn_fp8 = ptr(w_dn)
+        lw.moe_w_se_dn_sc = ptr(s_dn)
+        lw.moe_w13_fp8_t = ptr(w13)
+        lw.moe_w13_sc = ptr(s13)
+        lw.moe_w13_sc_bf = ptr(s13_bf)
+        lw.moe_w2_fp8_t = ptr(w2)
+        lw.moe_w2_sc = ptr(s2)
+        lw.moe_w2_sc_bf = ptr(s2_bf)
+
+    # Mutable state caches (reset identically between batched run and independent reference runs)
+    gdn_conv_st = torch.zeros((num_slots, 3, 8192), dtype=torch.bfloat16, device=device)
+    gdn_ssm_st = torch.zeros((num_slots, 32, 128, 128), dtype=torch.bfloat16, device=device)
+    qsa_kc = torch.zeros((num_kv_blocks * block_size, 2, 256), dtype=torch.float8_e4m3fn, device=device)
+    qsa_vc = torch.zeros((num_kv_blocks * block_size, 2, 256), dtype=torch.float8_e4m3fn, device=device)
+    qsa_bsc = torch.zeros((num_kv_blocks + 1, 8), dtype=torch.float32, device=device)
+    qsa_tail = torch.zeros((num_tail_slots, block_size, 2, 512), dtype=torch.bfloat16, device=device)
+    qsa_comp = torch.zeros((num_kv_blocks + 1, 32, 128), dtype=torch.bfloat16, device=device)
+    qsa_rk = torch.zeros((num_slots, 4, 128), dtype=torch.bfloat16, device=device)
+    qsa_rp = torch.zeros((num_slots, 4, 3), dtype=torch.int32, device=device)
+
+    lw0 = ext.DirectLayerWeights()
+    lw0.is_qsa = False
+    lw0.attn_hc = _make_hc(True)
+    lw0.mlp_hc = _make_hc(True)
+    w_qb, s_qb = _alloc_f8((12416, 2048), 0.03)
+    s_qb[12352:].zero_()
+    w_go, s_go = _alloc_f8((2048, 4096), 0.03)
+    g_cw = (torch.randn((4, 8192), dtype=torch.float32, device=device) * 0.05).contiguous()
+    g_cb = torch.zeros((1,), dtype=torch.float32, device=device)
+    g_dec = torch.full((32,), -0.25, dtype=torch.float32, device=device)
+    g_dtb = torch.zeros((32,), dtype=torch.float32, device=device)
+    g_nw = torch.ones((128,), dtype=torch.float32, device=device)
+    keep.extend([g_cw, g_cb, g_dec, g_dtb, g_nw])
+    lw0.gdn_w_qkvz_ba_fp8 = ptr(w_qb)
+    lw0.gdn_w_qkvz_ba_sc = ptr(s_qb)
+    lw0.gdn_w_out_fp8 = ptr(w_go)
+    lw0.gdn_w_out_sc = ptr(s_go)
+    lw0.gdn_conv_w_t = ptr(g_cw)
+    lw0.gdn_conv_bias = ptr(g_cb)
+    lw0.gdn_g_decay = ptr(g_dec)
+    lw0.gdn_dt_bias = ptr(g_dtb)
+    lw0.gdn_norm_w = ptr(g_nw)
+    lw0.gdn_conv_state = ptr(gdn_conv_st)
+    lw0.gdn_ssm_state = ptr(gdn_ssm_st)
+    lw0.gdn_st_len = 3
+    lw0.gdn_num_slots = num_slots
+    lw0.gdn_gid = 0
+    lw0.gdn_has_bias = False
+    lw0.gdn_ssm_is_bf16 = True
+    lw0.gdn_gate_is_sigmoid = True
+    _fill_moe(lw0)
+
+    lw1 = ext.DirectLayerWeights()
+    lw1.is_qsa = True
+    lw1.attn_hc = _make_hc(True)
+    lw1.mlp_hc = _make_hc(True)
+    w_qi, s_qi = _alloc_f8((9856, 2048), 0.03)
+    w_qo, s_qo = _alloc_f8((2048, 4096), 0.03)
+    qn = torch.zeros((256,), dtype=torch.bfloat16, device=device)
+    kn = torch.zeros((256,), dtype=torch.bfloat16, device=device)
+    iqn = torch.zeros((128,), dtype=torch.bfloat16, device=device)
+    ikn = torch.zeros((128,), dtype=torch.bfloat16, device=device)
+    keep.extend([qn, kn, iqn, ikn])
+    lw1.qsa_w_qkv_idx_fp8 = ptr(w_qi)
+    lw1.qsa_w_qkv_idx_sc = ptr(s_qi)
+    lw1.qsa_w_o_fp8 = ptr(w_qo)
+    lw1.qsa_w_o_sc = ptr(s_qo)
+    lw1.qsa_q_norm_w = ptr(qn)
+    lw1.qsa_k_norm_w = ptr(kn)
+    lw1.qsa_idx_qn_w = ptr(iqn)
+    lw1.qsa_idx_kn_w = ptr(ikn)
+    lw1.qsa_key_cache = ptr(qsa_kc)
+    lw1.qsa_value_cache = ptr(qsa_vc)
+    lw1.qsa_comp_cache = ptr(qsa_comp)
+    lw1.qsa_raw_ring = ptr(qsa_rk)
+    lw1.qsa_pos_ring = ptr(qsa_rp)
+    lw1.qsa_num_kv_slots = num_kv_blocks * block_size
+    lw1.qsa_num_blks_p1 = num_kv_blocks + 1
+    lw1.qsa_num_ring_slots = num_slots
+    lw1.qsa_kv_is_fp8 = True
+    lw1.qsa_kv_blk_sc = ptr(qsa_bsc)
+    lw1.qsa_kv_tail_bf16 = ptr(qsa_tail)
+    lw1.qsa_num_tail_slots = num_tail_slots
+    _fill_moe(lw1)
+
+    embed_w = (torch.randn((vocab_size, 2048), dtype=torch.bfloat16, device=device) * 0.05).contiguous()
+    theta = torch.arange(max_pos, dtype=torch.float32, device=device).unsqueeze(1) * 0.01
+    freqs = theta.expand(max_pos, 32)
+    cos_sin = torch.cat([torch.cos(freqs), torch.sin(freqs)], dim=-1).contiguous()
+    keep.extend([embed_w, cos_sin])
+
+    cfg = ext.DirectQwen4ModelConfig()
+    cfg.num_layers = 2
+    cfg.vocab_size = vocab_size
+    cfg.max_pos = max_pos
+    cfg.mrope_sec_h = 11
+    cfg.mrope_sec_w = 10
+    cfg.rms_norm_eps = 1e-6
+    cfg.fp8_max = 224.0
+    cfg.embed_tokens = ptr(embed_w)
+    cfg.cos_sin_cache = ptr(cos_sin)
+    cfg.final_hc = _make_hc(False)
+    cfg.layers = [lw0, lw1]
+
+    rt = hpu_direct.get_runtime()
+    kdir = str(hpu_direct.kernel_build_dir())
+    # Set max_prefill_tokens = 12288 (< padded 2 * 8192 = 16384, >= compacted 8192 + 2048 = 10240!)
+    max_pf_toks = 12288
+    need_bytes = int(ext.DirectQwen4PrefillEngine.required_scratch_bytes(max_pf_toks))
+    scratch = torch.empty((need_bytes,), dtype=torch.uint8, device=device)
+    torch.hpu.synchronize()
+    pf_eng = ext.DirectQwen4PrefillEngine(rt, kdir, cfg, ptr(scratch), need_bytes, max_pf_toks)
+    pf_eng.prewarm_prefill_mme_shapes()
+
+    orig_pp = q4_mod.get_pp_group
+    q4_mod.get_pp_group = lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    try:
+        model = HpuQwen4MoeModel.__new__(HpuQwen4MoeModel)
+        model.config = SimpleNamespace(hidden_size=2048, hc_count=4)
+        model._return_mtp_multi_hidden = True
+        model._layer_gdn_gid = [0]
+        model._ple_refs = {}
+        model._direct_mid_snaps = None
+        model._direct_adapter = SimpleNamespace(
+            ext=ext,
+            prefill_engine=pf_eng,
+            max_prefill_tokens=max_pf_toks,
+            unified_fp8_kv=True,
+            run_prefill_step=lambda pargs: pf_eng.run_prefill_step(pargs),
+        )
+
+        def _reset_caches() -> None:
+            for t in (gdn_conv_st, gdn_ssm_st, qsa_bsc, qsa_tail, qsa_comp, qsa_rk, qsa_rp):
+                t.zero_()
+            qsa_kc.view(torch.uint8).zero_()
+            qsa_vc.view(torch.uint8).zero_()
+            torch.hpu.synchronize()
+
+        ql0, ql1 = 8192, 2048
+        ids0 = torch.randint(1, vocab_size, (ql0,), dtype=torch.int32, device=device)
+        ids1 = torch.randint(1, vocab_size, (ql1,), dtype=torch.int32, device=device)
+        ids_pad = torch.full((ql0 - ql1,), 777, dtype=torch.int32, device=device)
+        pos0 = torch.arange(ql0, dtype=torch.int32, device=device).unsqueeze(0).repeat(3, 1)
+        pos1 = torch.arange(ql1, dtype=torch.int32, device=device).unsqueeze(0).repeat(3, 1)
+        pos_pad = torch.full((3, ql0 - ql1), -1, dtype=torch.int32, device=device)
+
+        bt0 = torch.arange(1, 65, dtype=torch.int32, device=device)  # blocks 1..64
+        bt1_full = torch.cat([
+            torch.arange(65, 81, dtype=torch.int32, device=device),  # blocks 65..80
+            torch.zeros((48,), dtype=torch.int32, device=device),
+        ])
+        slots0 = torch.arange(1 * block_size, 65 * block_size, dtype=torch.int64, device=device)
+        slots1 = torch.arange(65 * block_size, 81 * block_size, dtype=torch.int64, device=device)
+        slots_pad = torch.full((ql0 - ql1,), -1, dtype=torch.int64, device=device)
+
+        # 1. Batched uneven [8192, 2048] inside [2, 8192] (num_tokens = 16384 > max_prefill_tokens = 12288)
+        _reset_caches()
+        ids_bat = torch.cat([ids0, ids1, ids_pad], dim=0)
+        pos_bat = torch.cat([pos0, pos1, pos_pad], dim=1).contiguous()
+        qsa_pos_bat = torch.stack([
+            torch.arange(ql0, dtype=torch.int32, device=device),
+            torch.cat([torch.arange(ql1, dtype=torch.int32, device=device), torch.full((ql0 - ql1,), -1, dtype=torch.int32, device=device)]),
+        ], dim=0)
+        bt_bat = torch.stack([bt0, bt1_full], dim=0)
+        slots_bat = torch.cat([slots0, slots1, slots_pad], dim=0)
+        meta_bat = SimpleNamespace(
+            is_prompt=True,
+            qsa_block_table=bt_bat,
+            qsa_logical_positions=qsa_pos_bat,
+            slot_mapping=slots_bat,
+            ple_query_lens_cpu=torch.tensor([ql0, ql1], dtype=torch.int32),
+            qsa_context_lens_cpu=torch.tensor([0, 0], dtype=torch.int32),
+            ple_load_slots_cpu=torch.tensor([[1, 2]], dtype=torch.int32),
+            ple_store_slots_cpu=torch.tensor([[1, 2]], dtype=torch.int32),
+            qsa_req_tail_ids_cpu=torch.tensor([0, 1], dtype=torch.int32),
+        )
+        res_bat = model._try_direct_forward(
+            input_ids=ids_bat,
+            positions=pos_bat,
+            inputs_embeds=None,
+            deepstack_input_embeds=None,
+            attn_metadata=meta_bat,
+            num_tokens=2 * ql0,
+            device=device,
+        )
+        assert res_bat is not None
+        samp_bat, (mult_bat,) = res_bat
+        torch.hpu.synchronize()
+        kc_bat = qsa_kc.view(torch.uint8).cpu().clone()
+        vc_bat = qsa_vc.view(torch.uint8).cpu().clone()
+        comp_bat = qsa_comp.cpu().clone()
+        ssm_bat = gdn_ssm_st[:3].cpu().clone()
+
+        # 2. Independent single-sequence runs: [1, 8192] then [1, 2048]
+        _reset_caches()
+        meta_s0 = SimpleNamespace(
+            is_prompt=True,
+            qsa_block_table=bt0.unsqueeze(0),
+            qsa_logical_positions=torch.arange(ql0, dtype=torch.int32, device=device).unsqueeze(0),
+            slot_mapping=slots0,
+            ple_query_lens_cpu=torch.tensor([ql0], dtype=torch.int32),
+            qsa_context_lens_cpu=torch.tensor([0], dtype=torch.int32),
+            ple_load_slots_cpu=torch.tensor([[1]], dtype=torch.int32),
+            ple_store_slots_cpu=torch.tensor([[1]], dtype=torch.int32),
+            qsa_req_tail_ids_cpu=torch.tensor([0], dtype=torch.int32),
+        )
+        res_s0 = model._try_direct_forward(
+            input_ids=ids0,
+            positions=pos0,
+            inputs_embeds=None,
+            deepstack_input_embeds=None,
+            attn_metadata=meta_s0,
+            num_tokens=ql0,
+            device=device,
+        )
+        assert res_s0 is not None
+        samp_s0, (mult_s0,) = res_s0
+
+        meta_s1 = SimpleNamespace(
+            is_prompt=True,
+            qsa_block_table=bt1_full.unsqueeze(0),
+            qsa_logical_positions=torch.arange(ql1, dtype=torch.int32, device=device).unsqueeze(0),
+            slot_mapping=slots1,
+            ple_query_lens_cpu=torch.tensor([ql1], dtype=torch.int32),
+            qsa_context_lens_cpu=torch.tensor([0], dtype=torch.int32),
+            ple_load_slots_cpu=torch.tensor([[2]], dtype=torch.int32),
+            ple_store_slots_cpu=torch.tensor([[2]], dtype=torch.int32),
+            qsa_req_tail_ids_cpu=torch.tensor([1], dtype=torch.int32),
+        )
+        res_s1 = model._try_direct_forward(
+            input_ids=ids1,
+            positions=pos1,
+            inputs_embeds=None,
+            deepstack_input_embeds=None,
+            attn_metadata=meta_s1,
+            num_tokens=ql1,
+            device=device,
+        )
+        assert res_s1 is not None
+        samp_s1, (mult_s1,) = res_s1
+        torch.hpu.synchronize()
+
+        # Bit-exact parity (max_diff == 0.0, cos == 1.0) across both sequences' active spans & states!
+        for b_sl, r_t in (
+            (samp_bat[:ql0], samp_s0[:ql0]),
+            (samp_bat[ql0 : ql0 + ql1], samp_s1[:ql1]),
+            (mult_bat[:ql0], mult_s0[:ql0]),
+            (mult_bat[ql0 : ql0 + ql1], mult_s1[:ql1]),
+        ):
+            bf = b_sl.cpu().double()
+            rf = r_t.cpu().double()
+            max_diff = float((bf - rf).abs().max().item())
+            cos = float(torch.nn.functional.cosine_similarity(bf.reshape(1, -1), rf.reshape(1, -1)).item())
+            assert max_diff == 0.0 and abs(cos - 1.0) < 1e-11
+            assert torch.equal(b_sl.cpu(), r_t.cpu())
+        assert bool((samp_bat[ql0 + ql1 :].cpu().float().abs().max().item()) == 0.0)
+        assert torch.equal(kc_bat[1 * block_size : 81 * block_size], qsa_kc.view(torch.uint8)[1 * block_size : 81 * block_size].cpu())
+        assert torch.equal(vc_bat[1 * block_size : 81 * block_size], qsa_vc.view(torch.uint8)[1 * block_size : 81 * block_size].cpu())
+        assert torch.equal(comp_bat[1:81], qsa_comp[1:81].cpu())
+        assert torch.equal(ssm_bat[1:3], gdn_ssm_st[1:3].cpu())
+    finally:
+        q4_mod.get_pp_group = orig_pp
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "hpu"])
+def test_mtp_prefill_fast_16k_slicing_and_multiseq_parity(
+    device_str: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify HpuQwen4MoeMTP.forward_qwen4_prefill_fast [1, <=8192] slicing parity on T=16384 and bsz=3 [8192, 2048, 512]."""
+    if device_str == "hpu" and not _hpu_silicon_available():
+        pytest.skip("HPU silicon not available")
+    import vllm.distributed.parallel_state as ps
+
+    if ps._TP is None:
+        monkeypatch.setattr(ps, "_TP", SimpleNamespace(rank_in_group=0, world_size=1))
+    device = torch.device(device_str)
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from vllm_gaudi.models.qwen4_moe import (
+        HpuGatedResidual,
+        HpuGemmaRMSNorm,
+        HpuQSAIndexer,
+        HpuQwen4MoeMTP,
+        HpuQwen4MoeMultiTokenPredictor,
+        HpuQwen4MoeQSAAttention,
+    )
+    from vllm_gaudi.ops import hpu_direct
+
+    is_hpu = device_str == "hpu"
+    torch.manual_seed(20261225)
+    if is_hpu:
+        H, hc, hc_lr = 2048, 4, 32
+        n_heads, n_kv, hd = 8, 2, 256
+        idx_heads, idx_hd, ratio, budget = 6, 128, 4, 2048
+    else:
+        H, hc, hc_lr = 32, 2, 8
+        n_heads, n_kv, hd = 4, 2, 16
+        idx_heads, idx_hd, ratio, budget = 1, 8, 4, 512
+    block_size = 128
+    num_blocks = 264  # block 0 null, blocks 1..262 usable, block 263 pad
+    num_slots = 8
+    num_tail_slots = 17
+
+    class _DummyRotary(nn.Module):
+        def __init__(self, rotary_dim: int, mrope_sec: list[int], max_pos: int = 32768) -> None:
+            super().__init__()
+            self.rotary_dim = rotary_dim
+            self.head_size = hd
+            self.is_neox_style = True
+            self.mrope_interleaved = True
+            self.mrope_section = list(mrope_sec)
+            inv_freq = 1.0 / (10000.0 ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim))
+            t = torch.arange(max_pos, dtype=torch.float32)
+            freqs = torch.outer(t, inv_freq)
+            self.register_buffer("cos_sin_cache", torch.cat([freqs.cos(), freqs.sin()], dim=-1), persistent=False)
+
+        def _match_cos_sin_cache_dtype(self, query: torch.Tensor) -> torch.Tensor:
+            return self.cos_sin_cache.to(device=query.device, dtype=query.dtype)
+
+    class _MiniLinear(nn.Module):
+        def __init__(self, in_f: int, out_f: int) -> None:
+            super().__init__()
+            self.lin = nn.Linear(in_f, out_f, bias=False, dtype=torch.bfloat16)
+
+        def forward(self, x: torch.Tensor):
+            return self.lin(x), None
+
+    class _MiniMLP(nn.Module):
+        def __init__(self, hidden: int) -> None:
+            super().__init__()
+            self.w1 = nn.Linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
+            self.w2 = nn.Linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.w2(F.silu(self.w1(x)))
+
+    class _MiniLayer(nn.Module):
+        def __init__(self, attn, mlp, hc_attn, hc_mlp) -> None:
+            super().__init__()
+            self.self_attn = attn
+            self.mlp = mlp
+            self.attn_hyper_connection = hc_attn
+            self.mlp_hyper_connection = hc_mlp
+
+    direct_qsa_adapter = None
+    if is_hpu and hpu_direct.is_available() and hpu_direct.load_direct_ext() is not None:
+        ext = hpu_direct.load_direct_ext()
+        rt = hpu_direct.get_runtime()
+        kdir = str(hpu_direct.kernel_build_dir())
+        direct_qsa_adapter = SimpleNamespace(
+            qsa_prefill=ext.DirectSramQsaPrefill(rt, kdir),
+            decode_engine=SimpleNamespace(mark_sram_weights_dirty=lambda: None),
+        )
+
+    def _build_mtp() -> HpuQwen4MoeMTP:
+        mrope_sec = [11, 11, 10] if is_hpu else [2, 1, 1]
+        cfg = SimpleNamespace(
+            hidden_size=H,
+            num_attention_heads=n_heads,
+            num_key_value_heads=n_kv,
+            head_dim=hd,
+            indexer_n_heads=idx_heads,
+            indexer_kv_heads=1,
+            indexer_head_dim=idx_hd,
+            indexer_compress_ratio=ratio,
+            indexer_budget=budget,
+            hc_count=hc,
+            hc_lowrank=hc_lr,
+            rms_norm_eps=1e-6,
+            rope_theta=10000.0,
+            rope_scaling={"mrope_section": mrope_sec, "mrope_interleaved": True},
+        )
+        rotary = _DummyRotary(rotary_dim=64 if is_hpu else idx_hd, mrope_sec=mrope_sec).to(device)
+        attn = HpuQwen4MoeQSAAttention.__new__(HpuQwen4MoeQSAAttention)
+        nn.Module.__init__(attn)
+        attn.config = cfg
+        attn.layer_idx = 0
+        attn.hidden_size = H
+        attn.num_heads = n_heads
+        attn.num_kv_heads = n_kv
+        attn.head_dim = hd
+        attn.q_size = n_heads * hd
+        attn.kv_size = n_kv * hd
+        attn.scaling = hd ** -0.5
+        attn.attn_output_gate = True
+        attn.qkv_proj = _MiniLinear(H, attn.q_size * 2 + 2 * attn.kv_size)
+        attn.o_proj = _MiniLinear(attn.q_size, H)
+        attn.q_norm = HpuGemmaRMSNorm(hd, eps=1e-6, dtype=torch.bfloat16)
+        attn.k_norm = HpuGemmaRMSNorm(hd, eps=1e-6, dtype=torch.bfloat16)
+        attn.rotary_emb = rotary
+        attn.indexer = HpuQSAIndexer(cfg, rotary, torch.bfloat16)
+        attn._fsdpa = None
+        attn._allow_tile_compile = False
+        attn._compiled_sparse_gqa_tile = None
+        attn.indexer._allow_topk_compile = False
+        if not is_hpu:
+            attn.indexer._use_packed_layout = False
+        attn._key_cache = torch.zeros((num_blocks * block_size, n_kv, hd), dtype=torch.float8_e4m3fn, device=device)
+        attn._value_cache = torch.zeros((num_blocks * block_size, n_kv, hd), dtype=torch.float8_e4m3fn, device=device)
+        attn._kv_block_scales = torch.zeros((num_blocks + 1, 8), dtype=torch.float32, device=device)
+        attn._kv_default_scales = None
+        attn._kv_tail_bf16 = torch.zeros((num_tail_slots, block_size, 2, n_kv * hd), dtype=torch.bfloat16, device=device)
+        attn.indexer.ensure_caches(
+            num_kv_blocks=num_blocks,
+            block_size=block_size,
+            num_state_slots=num_slots,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+
+        hc_attn = HpuGatedResidual(
+            hc_count=hc, hidden_size=H, hc_lowrank=hc_lr, rms_norm_eps=1e-6,
+            params_dtype=torch.bfloat16, use_mix=True, use_combine=True,
+        )
+        hc_mlp = HpuGatedResidual(
+            hc_count=hc, hidden_size=H, hc_lowrank=hc_lr, rms_norm_eps=1e-6,
+            params_dtype=torch.bfloat16, use_mix=True, use_combine=True,
+        )
+        hc_mix = HpuGatedResidual(
+            hc_count=hc, hidden_size=H, hc_lowrank=hc_lr, rms_norm_eps=1e-6,
+            params_dtype=torch.bfloat16, use_mix=True, use_combine=False,
+        )
+        layer = _MiniLayer(attn, _MiniMLP(H), hc_attn, hc_mlp)
+
+        mtp_model = HpuQwen4MoeMultiTokenPredictor.__new__(HpuQwen4MoeMultiTokenPredictor)
+        nn.Module.__init__(mtp_model)
+        mtp_model.config = cfg
+        mtp_model.hidden_size = H
+        mtp_model.hc_count = hc
+        mtp_model.num_mtp_layers = 1
+        mtp_model.embed_tokens = nn.Embedding(512, H, dtype=torch.bfloat16)
+        mtp_model.pre_fc_norm_embedding = HpuGemmaRMSNorm(H, eps=1e-6, dtype=torch.bfloat16)
+        mtp_model.pre_fc_norm_hidden = HpuGemmaRMSNorm(hc * H, eps=1e-6, dtype=torch.bfloat16)
+        mtp_model.fc_embedding = nn.Linear(H, H, bias=False, dtype=torch.bfloat16)
+        mtp_model.fc_hidden = nn.Linear(H, H, bias=False, dtype=torch.bfloat16)
+        mtp_model.layers = nn.ModuleList([layer])
+        mtp_model.hyper_connection_mixer = hc_mix
+        mtp_model._caches_prepared = True
+        mtp_model._gdn_cache_group_id_cpu = 0
+        mtp_model._qsa_rotary_ref = rotary
+        mtp_model._draft_ring_scratch_base = 4
+
+        mtp = HpuQwen4MoeMTP.__new__(HpuQwen4MoeMTP)
+        nn.Module.__init__(mtp)
+        mtp.model = mtp_model
+        mtp._direct_adapter = direct_qsa_adapter
+        mtp._prefill_kv_only_impl = None
+        mtp._prefill_kv_only_by_key = {}
+        mtp.to(device)
+        if is_hpu:
+            # Enable torch.compile(backend="hpu_backend", dynamic=False) without cyclic child module!
+            layer.__dict__["_orig_mod"] = layer
+        return mtp
+
+    with torch.no_grad():
+        mtp_sliced = _build_mtp()
+        for p in mtp_sliced.parameters():
+            p.copy_(torch.randn(p.shape, dtype=torch.float32).mul(0.06).to(p.dtype).to(device))
+        mtp_ref = _build_mtp()
+        mtp_ref.load_state_dict(mtp_sliced.state_dict())
+
+        def _reset_mtp_caches(m: HpuQwen4MoeMTP) -> None:
+            a = m.model.layers[0].self_attn
+            a._key_cache.view(torch.uint8).zero_()
+            a._value_cache.view(torch.uint8).zero_()
+            a._kv_block_scales.zero_()
+            a._kv_tail_bf16.zero_()
+            a.indexer._compressed_key_cache.zero_()
+            a.indexer._raw_key_ring.zero_()
+            a.indexer._rope_pos_ring.zero_()
+            if is_hpu:
+                torch.hpu.synchronize()
+
+        # ---- Case 1: Single request T = 16384 (auto-sliced 8192 + 8192) vs two sequential 8192 runs ----
+        _reset_mtp_caches(mtp_sliced)
+        _reset_mtp_caches(mtp_ref)
+        T16 = 16384
+        # Use non-4-aligned and non-128-aligned continuation start cl_start = 70 to exercise BOTH
+        # Path-1 BF16 active-tail ring continuation AND raw_ring/pos_ring state handoff across 8192 -> 8192!
+        cl_start = 70
+        n_blks_16 = (cl_start + T16 + block_size - 1) // block_size  # 129 blocks (1..129)
+        bt_16 = torch.arange(1, 1 + n_blks_16, dtype=torch.int32, device=device).unsqueeze(0)
+        ids_16 = torch.randint(0, 512, (1, T16), dtype=torch.int32, device=device)
+        lpos_16 = torch.arange(cl_start, cl_start + T16, dtype=torch.int32, device=device)
+        pos_16 = lpos_16.unsqueeze(0).repeat(3, 1).contiguous()
+        hid_16 = (torch.randn((1, T16, hc * H), dtype=torch.bfloat16, device=device) * 0.15).contiguous()
+        slots_16 = (1 * block_size + lpos_16.long()).contiguous()
+        q_idx_1 = torch.tensor([[1]], dtype=torch.int32, device=device)
+
+        # Seed initial [0..cl_start) prefix identically into both mtp_sliced & mtp_ref via [1, 128] bucket!
+        ids_pre = F.pad(torch.randint(0, 512, (cl_start,), dtype=torch.int32, device=device), (0, 128 - cl_start), value=0).view(1, 128)
+        lp_pre = F.pad(torch.arange(0, cl_start, dtype=torch.int32, device=device), (0, 128 - cl_start), value=-1)
+        pos_pre = lp_pre.unsqueeze(0).repeat(3, 1).contiguous()
+        hid_pre = F.pad((torch.randn((cl_start, hc * H), dtype=torch.bfloat16, device=device) * 0.15), (0, 0, 0, 128 - cl_start), value=0.0).view(1, 128, hc * H)
+        sl_pre = F.pad(1 * block_size + torch.arange(0, cl_start, dtype=torch.int64, device=device), (0, 128 - cl_start), value=-1)
+        for m_init in (mtp_sliced, mtp_ref):
+            meta_pre = SimpleNamespace(
+                is_prompt=True,
+                qsa_block_table=bt_16,
+                qsa_logical_positions=lp_pre.view(1, 128),
+                slot_mapping=sl_pre,
+                load_indices_tensor=q_idx_1,
+                store_indices_tensor=q_idx_1,
+                has_initial_states_p=torch.tensor([False], device=device),
+                block_size=block_size,
+                ple_query_lens_cpu=torch.tensor([cl_start], dtype=torch.int32),
+                qsa_context_lens_cpu=torch.tensor([0], dtype=torch.int32),
+                qsa_req_tail_ids_cpu=torch.tensor([2], dtype=torch.int32),
+            )
+            m_init.forward_qwen4_prefill_fast(
+                ids_pre, pos_pre, hid_pre, torch.tensor([cl_start - 1], dtype=torch.long, device=device), meta_pre, skip_extra_drafts=True
+            )
+        mtp_sliced._prefill_kv_only_by_key.clear()
+
+        # Run 16K in ONE call on mtp_sliced
+        meta_16 = SimpleNamespace(
+            is_prompt=True,
+            qsa_block_table=bt_16,
+            qsa_logical_positions=lpos_16.view(1, T16),
+            slot_mapping=slots_16,
+            load_indices_tensor=q_idx_1,
+            store_indices_tensor=q_idx_1,
+            has_initial_states_p=torch.tensor([True], device=device),
+            block_size=block_size,
+            ple_query_lens_cpu=torch.tensor([T16], dtype=torch.int32),
+            qsa_context_lens_cpu=torch.tensor([cl_start], dtype=torch.int32),
+            qsa_req_tail_ids_cpu=torch.tensor([2], dtype=torch.int32),
+        )
+        out_16 = mtp_sliced.forward_qwen4_prefill_fast(
+            ids_16, pos_16, hid_16, torch.tensor([T16 - 1], dtype=torch.long, device=device), meta_16, skip_extra_drafts=False
+        )
+        assert out_16 is not None
+        s_16, m_16 = out_16
+        # Verify zero >8192 graph keys were compiled!
+        assert all(k[0] == 1 and k[1] <= 8192 for k in mtp_sliced._prefill_kv_only_by_key)
+
+        # Reference: two sequential [1, 8192] chunks on mtp_ref
+        for c_idx, c_off in enumerate((0, 8192)):
+            meta_c = SimpleNamespace(
+                is_prompt=True,
+                qsa_block_table=bt_16,
+                qsa_logical_positions=lpos_16[c_off : c_off + 8192].view(1, 8192),
+                slot_mapping=slots_16[c_off : c_off + 8192],
+                load_indices_tensor=q_idx_1,
+                store_indices_tensor=q_idx_1,
+                has_initial_states_p=torch.tensor([True], device=device),
+                block_size=block_size,
+                ple_query_lens_cpu=torch.tensor([8192], dtype=torch.int32),
+                qsa_context_lens_cpu=torch.tensor([cl_start + c_off], dtype=torch.int32),
+                qsa_req_tail_ids_cpu=torch.tensor([2], dtype=torch.int32),
+            )
+            out_c = mtp_ref.forward_qwen4_prefill_fast(
+                ids_16[:, c_off : c_off + 8192].contiguous(),
+                pos_16[:, c_off : c_off + 8192].contiguous(),
+                hid_16[:, c_off : c_off + 8192, :].contiguous(),
+                torch.tensor([8191], dtype=torch.long, device=device),
+                meta_c,
+                skip_extra_drafts=(c_idx == 0),
+            )
+        assert out_c is not None
+        s_ref16, m_ref16 = out_c
+        if is_hpu:
+            torch.hpu.synchronize()
+
+        a_sl = mtp_sliced.model.layers[0].self_attn
+        a_rf = mtp_ref.model.layers[0].self_attn
+        assert torch.equal(a_sl._key_cache.view(torch.uint8).cpu(), a_rf._key_cache.view(torch.uint8).cpu())
+        assert torch.equal(a_sl._value_cache.view(torch.uint8).cpu(), a_rf._value_cache.view(torch.uint8).cpu())
+        assert torch.equal(a_sl._kv_block_scales.cpu(), a_rf._kv_block_scales.cpu())
+        assert torch.equal(a_sl._kv_tail_bf16.cpu(), a_rf._kv_tail_bf16.cpu())
+        assert torch.equal(a_sl.indexer._compressed_key_cache.cpu(), a_rf.indexer._compressed_key_cache.cpu())
+        assert torch.equal(a_sl.indexer._raw_key_ring[1].cpu(), a_rf.indexer._raw_key_ring[1].cpu())
+        assert torch.equal(a_sl.indexer._rope_pos_ring[1].cpu(), a_rf.indexer._rope_pos_ring[1].cpu())
+        assert torch.equal(s_16.cpu(), s_ref16.cpu())
+        assert torch.equal(m_16.cpu(), m_ref16.cpu())
+
+        # ---- Case 2: Uneven multi-seq bsz=3 [8192, 2048, 512] + trailing -1 last_token_indices padding ----
+        _reset_mtp_caches(mtp_sliced)
+        _reset_mtp_caches(mtp_ref)
+        mtp_sliced._prefill_kv_only_by_key.clear()
+
+        qls = [8192, 2048, 512]
+        seq_w = 8192
+        max_blks_b3 = 64
+        # Assign disjoint physical blocks: req 0 -> 1..64, req 1 -> 65..80, req 2 -> 81..84
+        bt_rows = [
+            torch.arange(1, 65, dtype=torch.int32, device=device),
+            torch.cat([torch.arange(65, 81, dtype=torch.int32, device=device), torch.zeros((48,), dtype=torch.int32, device=device)]),
+            torch.cat([torch.arange(81, 85, dtype=torch.int32, device=device), torch.zeros((60,), dtype=torch.int32, device=device)]),
+        ]
+        bt_b3 = torch.stack(bt_rows, dim=0)
+
+        ids_rows, pos_cols, hid_rows, qp_rows, sl_rows = [], [], [], [], []
+        single_inputs = []
+        blk_bases = [1, 65, 81]
+        for bi, ql in enumerate(qls):
+            pad = seq_w - ql
+            id_r = torch.randint(0, 512, (ql,), dtype=torch.int32, device=device)
+            lp_r = torch.arange(ql, dtype=torch.int32, device=device)
+            po_r = lp_r.unsqueeze(0).repeat(3, 1)
+            hi_r = torch.randn((ql, hc * H), dtype=torch.bfloat16, device=device) * 0.15
+            sl_r = blk_bases[bi] * block_size + lp_r.long()
+            single_inputs.append((id_r, lp_r, po_r, hi_r, sl_r))
+
+            ids_rows.append(F.pad(id_r, (0, pad), value=99))
+            qp_rows.append(F.pad(lp_r, (0, pad), value=-1))
+            pos_cols.append(F.pad(po_r, (0, pad), value=-1))
+            hid_rows.append(F.pad(hi_r, (0, 0, 0, pad), value=7.0))
+            sl_rows.append(F.pad(sl_r, (0, pad), value=-1))
+
+        ids_b3 = torch.stack(ids_rows, dim=0).contiguous()
+        pos_b3 = torch.cat(pos_cols, dim=1).contiguous()
+        hid_b3 = torch.cat(hid_rows, dim=0).unsqueeze(0).contiguous()
+        qp_b3 = torch.stack(qp_rows, dim=0).contiguous()
+        sl_b3 = torch.cat(sl_rows, dim=0).contiguous()
+        ld_b3 = torch.tensor([[1, 2, 3]], dtype=torch.int32, device=device)
+        # Include trailing -1 padding from logits_rounding (4 slots for 3 active requests!)
+        last_idx_b3 = torch.tensor([8191, seq_w + 2047, 2 * seq_w + 511, -1], dtype=torch.long, device=device)
+        meta_b3 = SimpleNamespace(
+            is_prompt=True,
+            qsa_block_table=bt_b3,
+            qsa_logical_positions=qp_b3,
+            slot_mapping=sl_b3,
+            load_indices_tensor=ld_b3,
+            store_indices_tensor=ld_b3,
+            has_initial_states_p=torch.tensor([False, False, False], device=device),
+            block_size=block_size,
+            ple_query_lens_cpu=torch.tensor(qls, dtype=torch.int32),
+            qsa_context_lens_cpu=torch.tensor([0, 0, 0], dtype=torch.int32),
+            qsa_req_tail_ids_cpu=torch.tensor([1, 2, 3], dtype=torch.int32),
+        )
+        out_b3 = mtp_sliced.forward_qwen4_prefill_fast(
+            ids_b3, pos_b3, hid_b3, last_idx_b3, meta_b3, skip_extra_drafts=False
+        )
+        assert out_b3 is not None
+        s_b3, m_b3 = out_b3
+        assert s_b3.shape == (4, H) and m_b3.shape == (4, hc * H)
+        assert not bool(torch.isnan(s_b3).any().item()) and not bool(torch.isnan(m_b3).any().item())
+        # Verify zero bsz > 1 graph keys were compiled (only (1, 8192), (1, 2048), (1, 512))!
+        compiled_shapes = {(k[0], k[1]) for k in mtp_sliced._prefill_kv_only_by_key}
+        assert compiled_shapes == {(1, 8192), (1, 2048), (1, 512)}
+
+        # Reference: 3 independent single-request runs [1, 8192], [1, 2048], [1, 512]
+        ref_s_list, ref_m_list = [], []
+        for bi, ql in enumerate(qls):
+            id_r, lp_r, po_r, hi_r, sl_r = single_inputs[bi]
+            st_1 = torch.tensor([[bi + 1]], dtype=torch.int32, device=device)
+            meta_1 = SimpleNamespace(
+                is_prompt=True,
+                qsa_block_table=bt_rows[bi].unsqueeze(0),
+                qsa_logical_positions=lp_r.view(1, ql),
+                slot_mapping=sl_r,
+                load_indices_tensor=st_1,
+                store_indices_tensor=st_1,
+                has_initial_states_p=torch.tensor([False], device=device),
+                block_size=block_size,
+                ple_query_lens_cpu=torch.tensor([ql], dtype=torch.int32),
+                qsa_context_lens_cpu=torch.tensor([0], dtype=torch.int32),
+                qsa_req_tail_ids_cpu=torch.tensor([bi + 1], dtype=torch.int32),
+            )
+            res_1 = mtp_ref.forward_qwen4_prefill_fast(
+                id_r.view(1, ql),
+                po_r.contiguous(),
+                hi_r.view(1, ql, hc * H),
+                torch.tensor([ql - 1], dtype=torch.long, device=device),
+                meta_1,
+                skip_extra_drafts=False,
+            )
+            assert res_1 is not None
+            ref_s_list.append(res_1[0])
+            ref_m_list.append(res_1[1])
+        if is_hpu:
+            torch.hpu.synchronize()
+
+        # L40 KV cache, scales, tail ring, compressed key cache, and ring states MUST match 100% bit-for-bit!
+        used_sl = slice(1 * block_size, 85 * block_size)
+        assert torch.equal(a_sl._key_cache[used_sl].view(torch.uint8).cpu(), a_rf._key_cache[used_sl].view(torch.uint8).cpu())
+        assert torch.equal(a_sl._value_cache[used_sl].view(torch.uint8).cpu(), a_rf._value_cache[used_sl].view(torch.uint8).cpu())
+        assert torch.equal(a_sl._kv_block_scales[1:85].cpu(), a_rf._kv_block_scales[1:85].cpu())
+        assert torch.equal(a_sl._kv_tail_bf16.cpu(), a_rf._kv_tail_bf16.cpu())
+        if a_sl.indexer._compressed_key_cache.ndim == 3:
+            assert torch.equal(a_sl.indexer._compressed_key_cache[1:85].cpu(), a_rf.indexer._compressed_key_cache[1:85].cpu())
+        else:
+            gpb = block_size // ratio
+            assert torch.equal(
+                a_sl.indexer._compressed_key_cache[1 * gpb : 85 * gpb].cpu(),
+                a_rf.indexer._compressed_key_cache[1 * gpb : 85 * gpb].cpu(),
+            )
+        assert torch.equal(a_sl.indexer._raw_key_ring[1:4].cpu(), a_rf.indexer._raw_key_ring[1:4].cpu())
+        assert torch.equal(a_sl.indexer._rope_pos_ring[1:4].cpu(), a_rf.indexer._rope_pos_ring[1:4].cpu())
+
+        ref_s_cat = torch.cat(ref_s_list, dim=0).cpu()
+        ref_m_cat = torch.cat(ref_m_list, dim=0).cpu()
+        if is_hpu:
+            assert torch.equal(s_b3[:3].cpu(), ref_s_cat)
+            assert torch.equal(m_b3[:3].cpu(), ref_m_cat)
+        else:
+            assert torch.allclose(s_b3[:3].cpu().float(), ref_s_cat.float(), atol=1e-2, rtol=1e-2)
+            assert torch.allclose(m_b3[:3].cpu().float(), ref_m_cat.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_hpu_model_runner_qwen4_multi_prefill_merge_and_bucketing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify HPUModelRunner multi-request & >8K prefill merging, isolation, and bucketing."""
+    import vllm_gaudi.v1.worker.hpu_model_runner as hmr
+    from vllm_gaudi.v1.worker.hpu_model_runner import (
+        BatchContents,
+        BucketingFailedException,
+        HPUModelRunner,
+        merge_contents,
+    )
+
+    monkeypatch.setattr(
+        hmr,
+        "async_h2d_copy",
+        lambda data, dtype=None, device=None, **kw: torch.as_tensor(
+            data, dtype=dtype, device="cpu"
+        ),
+    )
+
+    class _Strict8KBucketingManager:
+        """Simulates default warmup bucketing manager limited to bs=1, max_query=8192."""
+
+        def find_prompt_bucket(self, bs: int, seq: int, num_blocks: int) -> tuple[int, int, int]:
+            if bs != 1 or seq > 8192:
+                raise BucketingFailedException
+            for bkt in (128, 512, 2048, 4096, 8192):
+                if seq <= bkt:
+                    return (1, bkt, num_blocks)
+            raise BucketingFailedException
+
+    def _make_bc(req_id: str, ql: int, cl: int = 0, finish: bool = True) -> BatchContents:
+        n_blks = (cl + ql + 127) // 128
+        return BatchContents(
+            req_ids=[req_id],
+            token_ids=[list(range(10, 10 + ql))],
+            context_lens=[cl],
+            prompt_lens=[cl + ql if finish else cl + ql + 4096],
+            blocks=[list(range(1, 1 + n_blks))],
+            logits_positions=[[ql - 1] if finish else []],
+        )
+
+    def _pack_batches(runner: HPUModelRunner, items: list[BatchContents]) -> list[BatchContents]:
+        batches = [BatchContents()]
+        for raw_bc in items:
+            bc = BatchContents(
+                req_ids=raw_bc.req_ids.copy(),
+                token_ids=[t.copy() for t in raw_bc.token_ids],
+                context_lens=raw_bc.context_lens.copy(),
+                prompt_lens=raw_bc.prompt_lens.copy(),
+                blocks=[b.copy() for b in raw_bc.blocks],
+                logits_positions=[lp.copy() for lp in raw_bc.logits_positions],
+            )
+            if runner._can_merge_prefill_contents(batches[-1], bc):
+                merge_contents(batches[-1], bc)
+            else:
+                batches.append(bc)
+        return [b for b in batches if len(b.req_ids) > 0]
+
+    runner = HPUModelRunner.__new__(HPUModelRunner)
+    runner.is_qwen4 = True
+    runner.is_kimi_k3 = False
+    runner.use_prefix_caching = False
+    runner.use_merged_prefill = False
+    runner.num_mamba_like_layers = 30
+    runner.max_num_seqs = 12
+    runner.max_num_tokens = 32768
+    runner.max_num_batched_tokens = 32768
+    runner.prompt_max_batched_tokens = 32768
+    runner.max_prefill_batch_size = 1
+    runner.max_model_len = 262144
+    runner.attn_block_size = 128
+    runner.block_size = 128
+    runner.interleaved_sliding_window = False
+    runner.uses_mrope = False
+    runner.logits_rounding = 1
+    runner.pin_memory = False
+    runner.mamba_split_prefill_graph = False
+    runner.mamba_chunk_size = 128
+    runner.cache_config = SimpleNamespace(mamba_block_size=128)
+    runner.dtype = torch.bfloat16
+    runner.device = torch.device("cpu")
+    runner.profiler = SimpleNamespace(enabled=False)
+    runner.bucketing_manager = _Strict8KBucketingManager()
+    runner.get_dp_padding = lambda _x: 0
+    runner._qsa_shadow_blks = 0
+    runner._gemma4_mm_prefix = False
+    runner._PAD_BLOCK_ID = 0
+    runner._qwen4_tail_free_list = list(range(32))
+    runner._qwen4_req_to_tail_id = {}
+    runner._qwen4_req_tail_blks = {}
+    runner._qwen4_direct_adapter = SimpleNamespace(
+        prefill_engine=object(),
+        max_prefill_tokens=32768,
+    )
+    runner.supports_mm_inputs = True
+    monkeypatch.setattr(hmr, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+
+    req_ids_all = [f"r{i}" for i in range(10)]
+    runner.requests = {rid: SimpleNamespace(mm_features=[], mm_kwargs={}, mm_positions=[]) for rid in req_ids_all}
+    runner._compact_gdn_group_ids = {0}
+    runner._compact_gdn_group_offset = {0: 0}
+    runner._compact_gdn_spec_width = 3
+    runner._num_gdn_groups = 1
+    runner._gdn_req_to_base_slot = {rid: i for i, rid in enumerate(req_ids_all)}
+    runner.input_batch = SimpleNamespace(
+        req_ids=req_ids_all,
+        req_id_to_index={rid: i for i, rid in enumerate(req_ids_all)},
+        num_computed_tokens_cpu=torch.zeros(len(req_ids_all), dtype=torch.int32),
+        num_prompt_logprobs={},
+        block_table=SimpleNamespace(block_tables=[object()]),
+    )
+
+    monkeypatch.setenv("VLLM_QWEN4_MULTI_PREFILL", "1")
+    assert runner._qwen4_direct_prefill_merge_enabled() is True
+
+    # 1. bs = 2, 3, 4 uneven lengths + context_lens > 0 (continuation / P1 sparse-prefix hit)
+    runner.input_batch.num_computed_tokens_cpu[0] = 32768
+    runner.input_batch.num_computed_tokens_cpu[1] = 0
+    runner.input_batch.num_computed_tokens_cpu[2] = 8192
+    runner.input_batch.num_computed_tokens_cpu[3] = 4096
+
+    bcs_3 = [
+        _make_bc("r0", ql=9000, cl=32768, finish=True),
+        _make_bc("r1", ql=5000, cl=0, finish=False),
+        _make_bc("r2", ql=2000, cl=8192, finish=True),
+    ]
+    packed_3 = _pack_batches(runner, bcs_3)
+    assert len(packed_3) == 1
+    assert packed_3[0].req_ids == ["r0", "r1", "r2"]
+
+    pf_3 = runner._form_prefill_batch(packed_3[0])
+    assert pf_3.request_ids == [["r0", "r1", "r2"]]
+    # Exact target_bs=3 (non-power-of-2!), target_seq = round_up(9000, 128) = 9088
+    assert tuple(pf_3.token_ids[0].shape) == (3, 9088)
+    meta_3 = pf_3.attn_metadata[0]
+    assert meta_3.qsa_context_lens_cpu.tolist() == [32768, 0, 8192]
+    assert meta_3.ple_query_lens_cpu.tolist() == [9000, 5000, 2000]
+    assert meta_3.has_initial_states_p.tolist() == [1, 0, 1]
+    assert tuple(meta_3.qsa_block_table.shape)[0] == 3
+    assert len(set(meta_3.qsa_req_tail_ids_cpu.tolist())) == 3
+    # Finishing r0 (8999) and r2 (2*9088 + 1999); non-finishing r1 emits no logits
+    assert pf_3.logits_requests == [["r0", "r2"]]
+    assert pf_3.logits_indices[0].tolist() == [8999, 2 * 9088 + 1999]
+
+    # Pure-text Direct Prefill skips PyTorch embed_input_ids even when padded 3*9088 or 4*9088 > max_num_tokens
+    mm_in = runner._get_model_mm_inputs(
+        pf_3.token_ids[0],
+        pf_3.token_ids[0].shape[-1],
+        SimpleNamespace(num_scheduled_tokens={"r0": 9000, "r1": 5000, "r2": 2000}),
+        ["r0", "r1", "r2"],
+    )
+    assert mm_in == (None, None)
+
+    bcs_4 = bcs_3 + [_make_bc("r3", ql=3000, cl=4096, finish=True)]
+    packed_4 = _pack_batches(runner, bcs_4)
+    assert len(packed_4) == 1 and len(packed_4[0].req_ids) == 4
+    pf_4 = runner._form_prefill_batch(packed_4[0])
+    assert tuple(pf_4.token_ids[0].shape) == (4, 9088)
+
+    bcs_2 = bcs_3[:2]
+    packed_2 = _pack_batches(runner, bcs_2)
+    assert len(packed_2) == 1 and len(packed_2[0].req_ids) == 2
+    pf_2 = runner._form_prefill_batch(packed_2[0])
+    assert tuple(pf_2.token_ids[0].shape) == (2, 9088)
+
+    # 2. Single request > 8192 (16384 and 32768) bypasses strict 8K bucketing_manager cleanly
+    for big_ql in (16384, 32768):
+        pf_big = runner._form_prefill_batch(_make_bc("r1", ql=big_ql, cl=0))
+        assert tuple(pf_big.token_ids[0].shape) == (1, big_ql)
+
+    # 3. Automatic split into 2nd batch when combined real tokens exceed max_prefill_tokens (32768)
+    bcs_split = [
+        _make_bc("r0", ql=16384, cl=0),
+        _make_bc("r1", ql=12000, cl=0),  # 16384 + 12000 = 28384 <= 32768 -> merged!
+        _make_bc("r2", ql=8192, cl=0),   # 28384 + 8192 = 36576 > 32768 -> 2nd batch!
+        _make_bc("r3", ql=4096, cl=0),   # 8192 + 4096 = 12288 <= 32768 -> merged into 2nd batch!
+    ]
+    packed_split = _pack_batches(runner, bcs_split)
+    assert [b.req_ids for b in packed_split] == [["r0", "r1"], ["r2", "r3"]]
+
+    # 4. Multimodal & prompt_logprobs isolation while neighboring pure-text requests still merge
+    runner.requests["r1"].mm_features = [object()]
+    runner.input_batch.num_prompt_logprobs = {"r4": 5}
+    bcs_iso = [
+        _make_bc("r0", ql=1024),
+        _make_bc("r1", ql=1024),  # multimodal -> isolated!
+        _make_bc("r2", ql=1024),
+        _make_bc("r3", ql=1024),  # merges with r2!
+        _make_bc("r4", ql=1024),  # prompt_logprobs -> isolated!
+        _make_bc("r5", ql=1024),
+        _make_bc("r6", ql=1024),  # merges with r5!
+    ]
+    packed_iso = _pack_batches(runner, bcs_iso)
+    assert [b.req_ids for b in packed_iso] == [["r0"], ["r1"], ["r2", "r3"], ["r4"], ["r5", "r6"]]
+    runner.requests["r1"].mm_features = []
+    runner.input_batch.num_prompt_logprobs = {}
+
+    # 5. VLLM_QWEN4_MULTI_PREFILL=0 falls back to 1-request-per-batch serial splitting
+    monkeypatch.setenv("VLLM_QWEN4_MULTI_PREFILL", "0")
+    assert runner._qwen4_direct_prefill_merge_enabled() is False
+    packed_off = _pack_batches(runner, bcs_3)
+    assert [b.req_ids for b in packed_off] == [["r0"], ["r1"], ["r2"]]
+    # Single >8K request still buckets cleanly even when VLLM_QWEN4_MULTI_PREFILL=0!
+    pf_big_off = runner._form_prefill_batch(_make_bc("r0", ql=16384, cl=32768))
+    assert tuple(pf_big_off.token_ids[0].shape) == (1, 16384)
+
+
+def test_silicon_direct_fp8_dense_32k_multi_wave_parity() -> None:
+    """Silicon parity: DirectFp8Dense multi-wave HC (3 waves @ 32K) and Dense/Prequant (2 waves @ 32K) match 4x8K bit-identically."""
+    if not _hpu_silicon_available():
+        pytest.skip("HPU silicon not available")
+    from vllm_gaudi.ops import hpu_direct
+
+    if not hpu_direct.is_available():
+        pytest.skip("hpu_direct C++ extension not available")
+    ext = hpu_direct.load_direct_ext()
+    if ext is None:
+        pytest.skip("_vllm_qwen4_direct extension not built")
+
+    device = torch.device("hpu")
+    torch.manual_seed(20261225)
+    ptr = lambda t: int(hpu_direct.tensor_device_ptr(t))
+    rt = hpu_direct.get_runtime()
+    dense = ext.DirectFp8Dense(rt, str(hpu_direct.kernel_build_dir()))
+    dense.prewarm_qwen4_prefill_shapes()
+
+    T = 32768
+    chunk = 8192
+
+    # 1. HC combine_and_mix at T=32768 (3 waves: 11520 + 11520 + 9728) vs 4x8192 (1 wave each)
+    hyper_init = (torch.randn((T, 8192), dtype=torch.bfloat16, device=device) * 0.2).contiguous()
+    prev_out = (torch.randn((T, 2048), dtype=torch.bfloat16, device=device) * 0.2).contiguous()
+    prev_inj = (torch.rand((T, 4), dtype=torch.bfloat16, device=device) * 0.5).contiguous()
+    nw = torch.ones((8192,), dtype=torch.bfloat16, device=device)
+    w_di = (torch.randn((320, 8192), dtype=torch.bfloat16, device=device) * 0.05).to(torch.float8_e4m3fn).contiguous()
+    s_di = torch.full((320,), 1.0 / 64.0, dtype=torch.float32, device=device)
+    s_di[260:].zero_()
+    w_up = (torch.randn((8192, 256), dtype=torch.bfloat16, device=device) * 0.05).to(torch.float8_e4m3fn).contiguous()
+    s_up = torch.full((8192,), 1.0 / 64.0, dtype=torch.float32, device=device)
+    negk = (s_up * -184.6649652337873).to(torch.bfloat16).contiguous()
+
+    hyper_32k = hyper_init.clone()
+    inj_32k = prev_inj.clone()  # in-place prev_inj -> inj_out as in 40L prefill!
+    mix_32k = torch.empty((T, 2048), dtype=torch.bfloat16, device=device)
+    fp8_32k = torch.empty((T, 2048), dtype=torch.float8_e4m3fn, device=device)
+    sc_32k = torch.empty((T,), dtype=torch.float32, device=device)
+    torch.hpu.synchronize()
+
+    st_hc = dense.run_hc_combine_and_mix(
+        ptr(hyper_32k), ptr(prev_out), ptr(inj_32k), ptr(nw),
+        ptr(w_di), ptr(s_di), ptr(w_up), ptr(negk),
+        ptr(mix_32k), ptr(inj_32k), T, True, True,
+        1e-6, 224.0, ptr(fp8_32k), ptr(sc_32k), False, True, True,
+    )
+    assert st_hc.num_waves == 3
+    # Warm cached replay must also hit 3-wave cache cleanly
+    hyper_32k.copy_(hyper_init)
+    inj_32k.copy_(prev_inj)
+    torch.hpu.synchronize()
+    st_hc_warm = dense.run_hc_combine_and_mix(
+        ptr(hyper_32k), ptr(prev_out), ptr(inj_32k), ptr(nw),
+        ptr(w_di), ptr(s_di), ptr(w_up), ptr(negk),
+        ptr(mix_32k), ptr(inj_32k), T, True, True,
+        1e-6, 224.0, ptr(fp8_32k), ptr(sc_32k), False, True, True,
+    )
+    assert st_hc_warm.num_waves == 3
+
+    hyper_ref = hyper_init.clone()
+    inj_ref = prev_inj.clone()
+    fp8_ref = torch.empty_like(fp8_32k)
+    sc_ref = torch.empty_like(sc_32k)
+    torch.hpu.synchronize()
+    for i in range(4):
+        s0, s1 = i * chunk, (i + 1) * chunk
+        st_i = dense.run_hc_combine_and_mix(
+            ptr(hyper_ref[s0:s1]), ptr(prev_out[s0:s1]), ptr(inj_ref[s0:s1]), ptr(nw),
+            ptr(w_di), ptr(s_di), ptr(w_up), ptr(negk),
+            ptr(mix_32k[s0:s1]), ptr(inj_ref[s0:s1]), chunk, True, True,
+            1e-6, 224.0, ptr(fp8_ref[s0:s1]), ptr(sc_ref[s0:s1]), False, True, True,
+        )
+        assert st_i.num_waves == 1
+
+    torch.hpu.synchronize()
+    assert torch.equal(hyper_32k.cpu(), hyper_ref.cpu())
+    assert torch.equal(inj_32k.cpu(), inj_ref.cpu())
+    assert torch.equal(fp8_32k.view(torch.uint8).cpu(), fp8_ref.view(torch.uint8).cpu())
+    assert torch.equal(sc_32k.cpu(), sc_ref.cpu())
+
+    # 2. run_linear_fp8_prequant on GDN W_qkvz_ba (N=12416, K=2048) at M=32768 (2 waves) vs 4x8192
+    w_qb = (torch.randn((12416, 2048), dtype=torch.bfloat16, device=device) * 0.05).to(torch.float8_e4m3fn).contiguous()
+    s_qb = torch.full((12416,), 1.0 / 64.0, dtype=torch.float32, device=device)
+    out_pq_32k = torch.empty((T, 12416), dtype=torch.bfloat16, device=device)
+    out_pq_ref = torch.empty_like(out_pq_32k)
+    torch.hpu.synchronize()
+    st_pq = dense.run_linear_fp8_prequant(
+        ptr(fp8_32k), ptr(sc_32k), ptr(w_qb), ptr(s_qb), ptr(out_pq_32k), T, 2048, 12416, 1.0, 224.0
+    )
+    assert st_pq.num_waves == 2
+    for i in range(4):
+        s0, s1 = i * chunk, (i + 1) * chunk
+        st_i = dense.run_linear_fp8_prequant(
+            ptr(fp8_32k[s0:s1]), ptr(sc_32k[s0:s1]), ptr(w_qb), ptr(s_qb), ptr(out_pq_ref[s0:s1]), chunk, 2048, 12416, 1.0, 224.0
+        )
+        assert st_i.num_waves == 1
+    torch.hpu.synchronize()
+    assert torch.equal(out_pq_32k.cpu(), out_pq_ref.cpu())
+
+    # 3. run_linear_fp8 on Layer 1 PLE W_kv (N=10240, K=2048) at M=32768 (2 cached waves) vs 4x8192
+    w_kv = (torch.randn((10240, 2048), dtype=torch.bfloat16, device=device) * 0.05).to(torch.float8_e4m3fn).contiguous()
+    s_kv = torch.full((10240,), 1.0 / 64.0, dtype=torch.float32, device=device)
+    out_lin_32k = torch.empty((T, 10240), dtype=torch.bfloat16, device=device)
+    out_lin_ref = torch.empty_like(out_lin_32k)
+    torch.hpu.synchronize()
+    st_lin = dense.run_linear_fp8(
+        ptr(prev_out), ptr(w_kv), ptr(s_kv), ptr(out_lin_32k), T, 2048, 10240, 1.0, 224.0, False
+    )
+    assert st_lin.num_waves == 2
+    for i in range(4):
+        s0, s1 = i * chunk, (i + 1) * chunk
+        st_i = dense.run_linear_fp8(
+            ptr(prev_out[s0:s1]), ptr(w_kv), ptr(s_kv), ptr(out_lin_ref[s0:s1]), chunk, 2048, 10240, 1.0, 224.0, False
+        )
+        assert st_i.num_waves == 1
+    torch.hpu.synchronize()
+    assert torch.equal(out_lin_32k.cpu(), out_lin_ref.cpu())
+
+
+def test_direct_prefill_skips_rotary_prepare_and_warmup_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct Prefill skips eager mRoPE cos/sin prep and avoids bogus not-warmed-up warnings."""
+    from vllm_gaudi.v1.core.sched import hpu_scheduler
+    from vllm_gaudi.v1.worker import hpu_model_runner as hmr
+
+    assert hpu_scheduler.logger.name == "vllm"
+
+    class _FakeHpuTensor:
+        def __init__(self, shape: tuple[int, ...], device_type: str = "hpu") -> None:
+            self.shape = shape
+            self.ndim = len(shape)
+            self.device = SimpleNamespace(type=device_type)
+
+        def numel(self) -> int:
+            n = 1
+            for d in self.shape:
+                n *= d
+            return n
+
+    fake_adapter = SimpleNamespace(
+        prefill_engine=object(),
+        max_prefill_tokens=32768,
+        unified_fp8_kv=True,
+    )
+    fake_target_lm = SimpleNamespace(_try_direct_forward=lambda *a, **kw: None)
+    fake_vlm = SimpleNamespace(
+        _direct_adapter=fake_adapter,
+        language_model=SimpleNamespace(model=fake_target_lm),
+    )
+
+    adapter_obj = hmr.HpuModelAdapter.__new__(hmr.HpuModelAdapter)
+    adapter_obj.model = fake_vlm
+    adapter_obj.use_merged_prefill = False
+    adapter_obj.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1)
+    )
+
+    def _mk_meta(bs: int = 4, seq: int = 4096, qls: list[int] | None = None, is_prompt: bool = True):
+        if qls is None:
+            qls = [seq] * bs
+        return SimpleNamespace(
+            is_prompt=is_prompt,
+            qsa_block_table=_FakeHpuTensor((bs, 64)),
+            qsa_logical_positions=_FakeHpuTensor((bs, seq)),
+            slot_mapping=_FakeHpuTensor((bs, seq)),
+            ple_query_lens_cpu=torch.tensor(qls, dtype=torch.int32),
+            qsa_context_lens_cpu=torch.zeros((bs,), dtype=torch.int32),
+            ple_load_slots_cpu=torch.zeros((4, bs), dtype=torch.int32),
+            qsa_shadow_valid_cpu=None,
+            qsa_shadow_block_table=None,
+            qsa_shadow_slot_mapping=None,
+        )
+
+    ids = _FakeHpuTensor((4, 4096))
+    meta = _mk_meta(4, 4096)
+
+    monkeypatch.setenv("VLLM_QWEN4_DIRECT_PREFILL", "1")
+    # 1. Pure-text Qwen4 Direct Prefill (dynamic bs=4, seq=4096) skips prepare_cos_sin
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(meta, ids, {}) is True
+
+    # 2. Fallback conditions MUST still call prepare_cos_sin (return False)
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(_mk_meta(4, 4096, is_prompt=False), ids, {}) is False
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(meta, _FakeHpuTensor((4, 4096), "cpu"), {}) is False
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(meta, ids, {"inputs_embeds": object()}) is False
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(meta, ids, {"model_mm_kwargs": {}}) is False
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(_mk_meta(4, 4096, qls=[4096] * 4), ids, {}) is True
+    # Exceeds max_prefill_tokens -> Stage-0 fallback
+    fake_adapter.max_prefill_tokens = 8192
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(meta, ids, {}) is False
+    fake_adapter.max_prefill_tokens = 32768
+    # Legacy shadow mode without valid shadow -> Stage-0 fallback
+    fake_adapter.unified_fp8_kv = False
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(meta, ids, {}) is False
+    meta.qsa_shadow_valid_cpu = torch.tensor([1], dtype=torch.int32)
+    meta.qsa_shadow_block_table = _FakeHpuTensor((4, 64))
+    meta.qsa_shadow_slot_mapping = _FakeHpuTensor((4, 4096))
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(meta, ids, {}) is True
+    fake_adapter.unified_fp8_kv = True
+    # Missing ple_load_slots_cpu -> Stage-0 fallback
+    meta.ple_load_slots_cpu = None
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(meta, ids, {}) is False
+    meta.ple_load_slots_cpu = torch.zeros((4, 4), dtype=torch.int32)
+    # VLLM_QWEN4_DIRECT_PREFILL=0 -> Stage-0 fallback
+    monkeypatch.setenv("VLLM_QWEN4_DIRECT_PREFILL", "0")
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(meta, ids, {}) is False
+    monkeypatch.setenv("VLLM_QWEN4_DIRECT_PREFILL", "1")
+    # MTP drafter (no _try_direct_forward) must NOT skip
+    adapter_obj.model = SimpleNamespace(_direct_adapter=fake_adapter, model=SimpleNamespace())
+    assert adapter_obj._should_skip_rotary_prepare_cos_sin(meta, ids, {}) is False
+    adapter_obj.model = fake_vlm
+
+    # 3. _check_config suppresses not-warmed-up only for Direct Prefill prompt batches
+    warnings: list[tuple] = []
+    monkeypatch.setattr(hmr.logger, "warning", lambda fmt, *args: warnings.append((fmt, args)))
+    runner = hmr.HPUModelRunner.__new__(hmr.HPUModelRunner)
+    runner.is_qwen4 = True
+    runner.use_merged_prefill = False
+    runner._qwen4_direct_adapter = fake_adapter
+    runner.debug_fwd = None
+    runner.seen_configs = set()
+    monkeypatch.setattr(hmr.HPUModelRunner, "is_first_pp_rank", property(lambda self: True))
+    monkeypatch.setattr(hmr.HPUModelRunner, "is_last_pp_rank", property(lambda self: True))
+
+    # Direct Prefill dynamic shapes: 0 warnings
+    runner._check_config(4, 4096, 0, _mk_meta(4, 4096), warmup_mode=False)
+    runner._check_config(1, 16384, 0, _mk_meta(1, 16384), warmup_mode=False)
+    assert warnings == []
+
+    # Multimodal prompt, Decode bucket, and DIRECT_PREFILL=0 MUST still warn
+    runner._check_config(1, 2048, 0, _mk_meta(1, 2048), warmup_mode=False, is_mm_prompt=True)
+    runner._check_config(2, 1, 64, _mk_meta(2, 1, is_prompt=False), warmup_mode=False)
+    monkeypatch.setenv("VLLM_QWEN4_DIRECT_PREFILL", "0")
+    runner._check_config(1, 4096, 0, _mk_meta(1, 4096), warmup_mode=False)
+    assert len(warnings) == 3
+
+
+
+
+
 
 
 
