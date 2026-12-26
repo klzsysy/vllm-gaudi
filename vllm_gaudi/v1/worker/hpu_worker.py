@@ -735,6 +735,7 @@ class HPUWorker(WorkerBase):
         unified_fp8_kv = is_qwen4_runner and bool(
             getattr(self.model_runner, "_qwen4_unified_fp8_kv", False)
         )
+        qwen4_direct_active = False
         if is_qwen4_runner:
             # Subtract fixed (non-block-scaled) Qwen4 post-KV HBM reserves FIRST, before any
             # hybrid (padded_page / total_real) block-scaling factor is applied!
@@ -742,6 +743,7 @@ class HPUWorker(WorkerBase):
                 try:
                     from vllm_gaudi.ops import hpu_direct as _hpu_direct
                     if _hpu_direct.is_available():
+                        qwen4_direct_active = True
                         direct_pf_on = os.environ.get(
                             "VLLM_QWEN4_DIRECT_PREFILL", "1"
                         ).strip().lower() not in ("0", "false")
@@ -811,6 +813,13 @@ class HPUWorker(WorkerBase):
                     format_bytes(available),
                 )
 
+        qwen4_hier_subs = 0
+        if is_qwen4_runner and qwen4_direct_active:
+            from vllm_gaudi import envs as gaudi_envs
+            hier_on, _, hier_subs, _, _ = gaudi_envs.parse_qwen4_qsa_hier_config()
+            if hier_on:
+                qwen4_hier_subs = hier_subs
+
         gdn_scales_with_blocks = not compact_gdn or self.cache_config.enable_prefix_caching
         if has_attn and has_gdn and gdn_scales_with_blocks:
             # When GDN state scales with num_blocks (non-compact GDN, or
@@ -835,7 +844,12 @@ class HPUWorker(WorkerBase):
                 for s in kv_cache_spec.values() if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES)
             qsa_comp_per_page = 0
             if is_qwen4_runner:
-                comp_frac = 0.068 if unified_fp8_kv else 0.036
+                if qwen4_hier_subs == 4:
+                    comp_frac = 0.076 if unified_fp8_kv else 0.041
+                elif qwen4_hier_subs == 2:
+                    comp_frac = 0.072 if unified_fp8_kv else 0.039
+                else:
+                    comp_frac = 0.068 if unified_fp8_kv else 0.036
                 qsa_comp_per_page = int(real_attn * comp_frac)
             total_real = real_attn + qsa_comp_per_page + real_mamba
             if total_real > padded_page:
@@ -885,19 +899,28 @@ class HPUWorker(WorkerBase):
 
         if is_qwen4_runner:
             if not (has_attn and has_gdn and gdn_scales_with_blocks):
-                # Reserve Attention KV budget for QSA compressed indexer caches (+ packed [num_blks+1, 8] FP32 scales):
-                #   - BF16 KV (256 KiB/blk): comp_cache = 8 KiB/blk -> ~3.5%
-                #   - Unified FP8 KV (128 KiB/blk): comp_cache + kv_blk_sc = 8.031 KiB/blk -> ~6.5%
-                comp_frac = 0.065 if unified_fp8_kv else 0.035
+                # Reserve Attention KV budget for QSA compressed indexer caches (+ packed [num_blks+1, 8] FP32 scales,
+                # plus optional hierarchical summary cache: 1024 B/blk for sub4_mean, 512 B/blk for sub2_mean):
+                #   - BF16 KV (256 KiB/blk): comp_cache = 8 KiB/blk -> ~3.5% (+0.5% sub4 / +0.3% sub2)
+                #   - Unified FP8 KV (128 KiB/blk): comp_cache + kv_blk_sc = 8.031 KiB/blk -> ~6.5% (+1.0% sub4 / +0.5% sub2)
+                if qwen4_hier_subs == 4:
+                    comp_frac = 0.075 if unified_fp8_kv else 0.040
+                elif qwen4_hier_subs == 2:
+                    comp_frac = 0.070 if unified_fp8_kv else 0.038
+                else:
+                    comp_frac = 0.065 if unified_fp8_kv else 0.035
                 qsa_comp_bytes = int(available * comp_frac)
                 available = max(0, available - qsa_comp_bytes)
+                extra_desc = " & block scales" if unified_fp8_kv else ""
+                if qwen4_hier_subs > 0:
+                    extra_desc += f" + hier_sub{qwen4_hier_subs} summaries"
                 logger.info(
                     "Qwen4 QSA indexer (unified_fp8_kv=%s): reserved %s (~%.1f%%) for compressed key caches%s, "
                     "%s remaining.",
                     unified_fp8_kv,
                     format_bytes(qsa_comp_bytes),
                     comp_frac * 100.0,
-                    " & block scales" if unified_fp8_kv else "",
+                    extra_desc,
                     format_bytes(available),
                 )
             if (

@@ -74,10 +74,133 @@ static inline void qpg_write_trailing_ring(
     }
 }
 
+static inline void qpg_unpack_and_write_summary(
+    tensor comp_summary, int phys, int n_subs, uint64 lane_u) {
+    const uint64 l8 = lane_u & 7u;
+    const uint64 grp_bit = (lane_u & 8u) << 2;
+    const uchar256 m_x1 = (uchar256)((((l8 ^ 1u) | grp_bit | 0x80u)) * 0x01010101u);
+    const uchar256 m_x2 = (uchar256)((((l8 ^ 2u) | grp_bit | 0x80u)) * 0x01010101u);
+    const uchar256 m_x4 = (uchar256)((((l8 ^ 4u) | grp_bit | 0x80u)) * 0x01010101u);
+    const uchar256 m_x8 = (uchar256)(((l8 | (grp_bit ^ 0x20u) | 0x80u)) * 0x01010101u);
+    const uint64 l16 = lane_u & 15u;
+    const uchar256 m_il_lo = (uchar256)((((l16 >> 1) | 0x80u)) * 0x01010101u);
+    const uchar256 m_il_hi = (uchar256)((((l16 >> 1) | 0xA0u)) * 0x01010101u);
+
+    const bool64 b_odd1  = v_u32_cmp_neq_b(lane_u & 1u,  0u, 0, (bool64){0}, 1, 0);
+    const bool64 b_odd2  = v_u32_cmp_neq_b(lane_u & 2u,  0u, 0, (bool64){0}, 1, 0);
+    const bool64 b_odd4  = v_u32_cmp_neq_b(lane_u & 4u,  0u, 0, (bool64){0}, 1, 0);
+    const bool64 b_odd8  = v_u32_cmp_neq_b(lane_u & 8u,  0u, 0, (bool64){0}, 1, 0);
+    const bool64 b_odd16 = v_u32_cmp_neq_b(lane_u & 16u, 0u, 0, (bool64){0}, 1, 0);
+
+    // Stage 1 (stride 1): 2x2 transpose
+    #pragma loop_unroll(1)
+    for (int i = 0; i < 32; i += 2) {
+        float64 a = (float64)qpg_blk[i];
+        float64 b = (float64)qpg_blk[i + 1];
+        float64 ax = v_f32_shuffle_b(a, m_x1, 0, 0);
+        float64 bx = v_f32_shuffle_b(b, m_x1, 0, 0);
+        qpg_blk[i]     = (uint64)v_f32_mov_vb(bx, 0, a, b_odd1, 0);
+        qpg_blk[i + 1] = (uint64)v_f32_mov_vb(b,  0, ax, b_odd1, 0);
+    }
+    // Stage 2 (stride 2): 4x4 transpose
+    #pragma loop_unroll(1)
+    for (int i = 0; i < 32; i += 4) {
+        for (int j = 0; j < 2; ++j) {
+            float64 a = (float64)qpg_blk[i + j];
+            float64 b = (float64)qpg_blk[i + j + 2];
+            float64 ax = v_f32_shuffle_b(a, m_x2, 0, 0);
+            float64 bx = v_f32_shuffle_b(b, m_x2, 0, 0);
+            qpg_blk[i + j]     = (uint64)v_f32_mov_vb(bx, 0, a, b_odd2, 0);
+            qpg_blk[i + j + 2] = (uint64)v_f32_mov_vb(b,  0, ax, b_odd2, 0);
+        }
+    }
+    // Stage 3 (stride 4): 8x8 transpose
+    #pragma loop_unroll(1)
+    for (int i = 0; i < 32; i += 8) {
+        #pragma loop_unroll(1)
+        for (int j = 0; j < 4; ++j) {
+            float64 a = (float64)qpg_blk[i + j];
+            float64 b = (float64)qpg_blk[i + j + 4];
+            float64 ax = v_f32_shuffle_b(a, m_x4, 0, 0);
+            float64 bx = v_f32_shuffle_b(b, m_x4, 0, 0);
+            qpg_blk[i + j]     = (uint64)v_f32_mov_vb(bx, 0, a, b_odd4, 0);
+            qpg_blk[i + j + 4] = (uint64)v_f32_mov_vb(b,  0, ax, b_odd4, 0);
+        }
+    }
+    // Stage 4 (stride 8): 16x16 transpose
+    #pragma loop_unroll(1)
+    for (int i = 0; i < 32; i += 16) {
+        #pragma loop_unroll(1)
+        for (int j = 0; j < 8; ++j) {
+            float64 a = (float64)qpg_blk[i + j];
+            float64 b = (float64)qpg_blk[i + j + 8];
+            float64 ax = v_f32_shuffle_b(a, m_x8, 0, 0);
+            float64 bx = v_f32_shuffle_b(b, m_x8, 0, 0);
+            qpg_blk[i + j]     = (uint64)v_f32_mov_vb(bx, 0, a, b_odd8, 0);
+            qpg_blk[i + j + 8] = (uint64)v_f32_mov_vb(b,  0, ax, b_odd8, 0);
+        }
+    }
+    // Stage 5 (stride 16): 32x32 transpose + [lo0..31, hi0..31] interleave -> flat bfloat128 rows
+    #pragma loop_unroll(1)
+    for (int j = 0; j < 16; ++j) {
+        float64 a = (float64)qpg_blk[j];
+        float64 b = (float64)qpg_blk[j + 16];
+        float64 ax = v_f32_mov_dual_group_all_b(a, 0xffffffff, 1, 0, 3, 2, D_W_ALL_DG, 0);
+        float64 bx = v_f32_mov_dual_group_all_b(b, 0xffffffff, 1, 0, 3, 2, D_W_ALL_DG, 0);
+        float64 r0 = v_f32_mov_vb(bx, 0, a,  b_odd16, 0);  // g = j
+        float64 r1 = v_f32_mov_vb(b,  0, ax, b_odd16, 0);  // g = j + 16
+        {
+            float64 ev = v_f32_mov_dual_group_all_b(r0, 0xffffffff, 0, 0, 1, 1, D_W_ALL_DG, 0);
+            float64 od = v_f32_mov_dual_group_all_b(r0, 0xffffffff, 2, 2, 3, 3, D_W_ALL_DG, 0);
+            float64 ev_sw = v_f32_shuffle_b(ev, m_x8, 0, 0);
+            float64 od_sw = v_f32_shuffle_b(od, m_x8, 0, 0);
+            float64 ca = v_f32_mov_vb(od_sw, 0, ev, b_odd8, 0);
+            float64 cb = v_f32_mov_vb(od,    0, ev_sw, b_odd8, 0);
+            float64 comb = v_f32_mov_vb(cb, 0, ca, b_odd16, 0);
+            float64 out_lo = v_f32_shuffle_b(comb, m_il_lo, 0, 0);
+            float64 out_hi = v_f32_shuffle_b(comb, m_il_hi, 0, 0);
+            qpg_blk[j] = (uint64)v_f32_mov_vb(out_hi, 0, out_lo, b_odd1, 0);
+        }
+        {
+            float64 ev = v_f32_mov_dual_group_all_b(r1, 0xffffffff, 0, 0, 1, 1, D_W_ALL_DG, 0);
+            float64 od = v_f32_mov_dual_group_all_b(r1, 0xffffffff, 2, 2, 3, 3, D_W_ALL_DG, 0);
+            float64 ev_sw = v_f32_shuffle_b(ev, m_x8, 0, 0);
+            float64 od_sw = v_f32_shuffle_b(od, m_x8, 0, 0);
+            float64 ca = v_f32_mov_vb(od_sw, 0, ev, b_odd8, 0);
+            float64 cb = v_f32_mov_vb(od,    0, ev_sw, b_odd8, 0);
+            float64 comb = v_f32_mov_vb(cb, 0, ca, b_odd16, 0);
+            float64 out_lo = v_f32_shuffle_b(comb, m_il_lo, 0, 0);
+            float64 out_hi = v_f32_shuffle_b(comb, m_il_hi, 0, 0);
+            qpg_blk[j + 16] = (uint64)v_f32_mov_vb(out_hi, 0, out_lo, b_odd1, 0);
+        }
+    }
+
+    const int g_per_sub = (n_subs == 2) ? 16 : 8;
+    const float64 v_inv = (n_subs == 2) ? (float64)0.0625f : (float64)0.125f;
+    const bfloat128 zbf = {0};
+    #pragma loop_unroll(1)
+    for (int s = 0; s < n_subs; ++s) {
+        const int g0 = s * g_per_sub;
+        float64 sum_lo = (float64)0.0f;
+        float64 sum_hi = (float64)0.0f;
+        #pragma loop_unroll(1)
+        for (int k = 0; k < g_per_sub; ++k) {
+            float128 vf = v_convert_bf16_to_f32_all_b(
+                (bfloat128)qpg_blk[g0 + k], 0, (float128){0}, 1, 0);
+            sum_lo = sum_lo + vf.v1;
+            sum_hi = sum_hi + vf.v2;
+        }
+        bfloat128 out_bf = v_convert_f32_to_bf16_all_b(
+            (float128){sum_lo * v_inv, sum_hi * v_inv}, SW_RHNE, zbf, 1, 0);
+        v_bf16_st_tnsr((int5){0, s, phys, 0, 0}, comp_summary, out_bf);
+    }
+}
+
 void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
           tensor t6, tensor t7, tensor t8, tensor t9, tensor t10,
+          tensor comp_summary,
           int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7,
-          int mode, float fp_arg, int p8) {
+          int mode, float fp_arg, int p8, int n_subs) {
     const int5 begin = get_index_space_offset();
     const int5 end = begin + get_index_space_size();
     const bfloat128 zbf = {0};
@@ -298,10 +421,12 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
     //   t5: idx_kn_w [128] BF16
     //   t6: cos_sin_cache [64, max_pos] FP32
     //   t7: comp_cache [128, 32, num_blks_p1] BF16 (Layout-B)
+    //   comp_summary (tensor #12): [128, n_subs, num_blks_p1] BF16 flat sub-block means (when n_subs in {2, 4})
     //   p0 = tok_off, p1 = seq_len, p2 = lpos0, p3 = max_blks,
     //   p4 = load_slot | (has_init << 16), p5 = store_slot | (num_ring_slots << 16),
     //   p6 = num_blks_p1, p7 = max_pos (full 32-bit; supports >=4M RoPE tables!),
-    //   p8 = (mrope_sec_h & 0xFF) | ((mrope_sec_w & 0xFF) << 8) | (defer_st << 16), fp_arg = eps.
+    //   p8 = (mrope_sec_h & 0xFF) | ((mrope_sec_w & 0xFF) << 8) | (defer_st << 16), fp_arg = eps,
+    //   n_subs = 0 (disabled) or 2 / 4 (enabled).
     //   Grid: [defer_st ? n_blks : n_blks + 1, 1, 1, 1, 1], num_cores = min(24, grid), split_dim = 0.
     // =========================================================================
     if (mode == 4) {
@@ -339,6 +464,9 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
         const uchar256 ms1_4 = (uchar256)(((l8_4 ^ 1u) | grp4 | 0x80u) * 0x01010101u);
         const float inv_128 = 1.0f / 128.0f;
         const int valid_load = (has_init != 0) && (load_slot > 0) && (load_slot < num_ring_slots);
+        const int do_summary = (n_subs == 2 || n_subs == 4);
+        const int g_per_sub = (n_subs == 2) ? 16 : 8;
+        const float64 v_inv_sub = (n_subs == 2) ? (float64)0.0625f : (float64)0.125f;
         float64 nw0 = d_ld_bf16_linear_f32((int5){0,  0, 0, 0, 0}, t5) + (float64)1.0f;
         float64 nw1 = d_ld_bf16_linear_f32((int5){64, 0, 0, 0, 0}, t5) + (float64)1.0f;
 
@@ -367,6 +495,8 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
             }
 
             int touched = 0;
+            float64 sum_lo = (float64)0.0f;
+            float64 sum_hi = (float64)0.0f;
             #pragma loop_unroll(1)
             for (int g_in = 0; g_in < 32; ++g_in) {
                 const int gp0 = blk_p0 + (g_in << 2);
@@ -437,6 +567,19 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
                 float64 n0_rot = n0 * cos64 + qpg_swap64(n0) * sin64;
                 bfloat128 comp_k_bf = v_convert_f32_to_bf16_all_b(
                     (float128){n0_rot, n1}, SW_RHNE | SW_LINEAR, zbf, 1, 0);
+                if (do_summary && full_blk != 0) {
+                    float128 cf = v_convert_bf16_to_f32_all_b(comp_k_bf, 0, (float128){0}, 1, 0);
+                    sum_lo = sum_lo + cf.v1;
+                    sum_hi = sum_hi + cf.v2;
+                    if (((g_in + 1) & (g_per_sub - 1)) == 0) {
+                        const int sub_idx = (n_subs == 2) ? (g_in >> 4) : (g_in >> 3);
+                        bfloat128 s_bf = v_convert_f32_to_bf16_all_b(
+                            (float128){sum_lo * v_inv_sub, sum_hi * v_inv_sub}, SW_RHNE, zbf, 1, 0);
+                        v_bf16_st_tnsr((int5){0, sub_idx, phys, 0, 0}, comp_summary, s_bf);
+                        sum_lo = (float64)0.0f;
+                        sum_hi = (float64)0.0f;
+                    }
+                }
                 uint64 comp_u = (uint64)comp_k_bf;
                 bool64 m_lo = v_i32_cmp_eq_b(lane_i, g_in,      0, (bool64){0}, 1, 0);
                 bool64 m_hi = v_i32_cmp_eq_b(lane_i, g_in + 32, 0, (bool64){0}, 1, 0);
@@ -453,6 +596,9 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4, tensor t5,
             if (touched != 0) {
                 for (int c = 0; c < 32; ++c) {
                     v_bf16_st_tnsr((int5){0, c, phys, 0, 0}, t7, (bfloat128)qpg_blk[c]);
+                }
+                if (do_summary && full_blk == 0 && (blk_p0 + 128) <= lpos_end) {
+                    qpg_unpack_and_write_summary(comp_summary, phys, n_subs, lid4);
                 }
             }
         }

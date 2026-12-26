@@ -97,7 +97,11 @@ DirectQwen4DecodeEngine::DirectQwen4DecodeEngine(
   k_gdn_rec_f32_  = load_dir("direct_gdn_decode_rec_inplace.o");
   k_gdn_rec_bf16_ = load_dir("direct_gdn_decode_rec_inplace_bf16.o");
   k_qk_norm_rope_ = load_dir("direct_qk_norm_rope.o");
-  k_qsa_compress_ = load_dir("direct_qsa_compress.o");
+  k_qsa_compress_     = load_dir("direct_qsa_compress.o");
+  k_qsa_hier_s1_      = load_dir("direct_qsa_hier_s1.o");
+  k_qsa_hier_s1_topk_ = load_dir("direct_qsa_hier_s1_topk.o");
+  k_qsa_hier_s2_      = load_dir("direct_qsa_hier_s2.o");
+  k_qsa_hier_s2_topk_ = load_dir("direct_qsa_hier_s2_topk.o");
   k_ple_conv_     = load_dir("direct_ple_conv.o");
   k_vocab_argmax_ = load_dir("direct_vocab_argmax.o");
   k_mtp_advance_  = load_dir("direct_mtp_advance.o");
@@ -365,6 +369,14 @@ void DirectQwen4DecodeEngine::setup_sram_and_io_layout() {
   sm_.s_qsa_mask[1] = salloc(12ull * 512ull * 2ull);           // 12 KiB
   sm_.s_qsa_ml      = salloc(24ull * 8ull * 2ull * 4ull);      // 1.5 KiB
   sm_.s_qsa_alpha   = salloc(24ull * 8ull * 4ull);             // 768 B
+
+  // 2-level hierarchical QSA Decode Indexer scratch aliased cleanly inside s_qsa_v[0] (6 MiB arena,
+  // starting at qsa_sdpa_base + 6 MiB -> strictly disjoint from s_idx_q and all pre-SDPA scratch
+  // at qsa_sdpa_base + [0..1.54 MiB), s_q_rope/s_gate/s_sel_gids, and unused until Step 7 SDPA!):
+  // 384 KiB + 24 KiB (padded to 64 KiB) + 3.0 MiB = 3.44 MiB <= 6.0 MiB.
+  sm_.s_hier_coarse_scores = sm_.s_qsa_v[0];
+  sm_.s_hier_cand_blks     = sm_.s_qsa_v[0] + 384ull * 1024ull;
+  sm_.s_hier_fine_scores   = sm_.s_qsa_v[0] + 448ull * 1024ull;
 
   // Cached lm_head ping-pong scratch (2 x [64, 32768] BF16 = 8 MiB, aliased over blk_base)
   cur = blk_base;
@@ -1141,7 +1153,12 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_layer(
     tk_lkv = plan.add_tpc_grid(lkv, {tk_lr});
   }
 
-  // 5. 0-LUT Direct QSA Compress + In-Place comp_cache & raw/pos ring update!
+  // 5. 0-LUT Direct QSA Compress + In-Place comp_cache (+ optional comp_summary) & raw/pos ring update!
+  const uint32_t hier_subs =
+      (cfg_.qsa_hier_index && lw.qsa_comp_summary != 0u &&
+       (cfg_.qsa_hier_subs == 2u || cfg_.qsa_hier_subs == 4u))
+          ? cfg_.qsa_hier_subs
+          : 0u;
   TpcKernelLaunch lcp;
   lcp.kernel_addr = k_qsa_compress_;
   lcp.tensors = {
@@ -1156,100 +1173,206 @@ SyncToken DirectQwen4DecodeEngine::emit_qsa_layer(
       {lw.qsa_idx_kn_w, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 1},
       {cfg_.cos_sin_cache, TpcDtype::FP32, {64, cfg_.max_pos, 1, 1, 1}, {}, 2},
       {lw.qsa_comp_cache, TpcDtype::BF16, {128, 32, lw.qsa_num_blks_p1, 1, 1}, {}, 3},
+      {hier_subs ? lw.qsa_comp_summary : lw.qsa_comp_cache, TpcDtype::BF16,
+       {128, hier_subs ? hier_subs : 1u, lw.qsa_num_blks_p1, 1, 1}, {}, 3, 0, hier_subs != 0u},
   };
   lcp.srfs = {B, V, max_blks, lw.qsa_num_ring_slots, lw.qsa_num_blks_p1,
               cfg_.max_pos, cfg_.mrope_sec_h, cfg_.mrope_sec_w,
-              f2u(cfg_.rms_norm_eps)};
+              f2u(cfg_.rms_norm_eps), hier_subs};
   lcp.grid_size = {B, 1, 1, 1, 1};
   lcp.num_cores = std::min(24u, B);
   lcp.split_dim = 0;
   lcp.tpc_cmd_flags = kTpcFlagsFast;
   SyncToken tk_lcp = plan.add_tpc_grid(lcp, {tk_lkv});
 
-  // 6. Sparse Indexer (s1 + s2) when max_groups > 512, else Dense!
+  // 6. Sparse Indexer (2-level Hierarchical or 1-level s1+s1r+s2) when max_groups > 512, else Dense!
   //    24-core 2D scheduling across (num_chunks x B) + L0D enabled (aso_evict_l0 + 0x0A dcache_inv)!
   const uint32_t max_groups = max_blks * 32u;
   const bool is_dense = (max_groups <= 512u);
   SyncToken tk_pre_sdpa = tk_lcp;
   if (!is_dense) {
-    const uint32_t max_useful = std::max(1u, (max_blks + 15u) / 16u);
-    const uint32_t num_chunks = std::max(
-        1u, std::min({max_blks, max_useful, 24u / std::min(24u, B)}));
-    const uint32_t total_cand = num_chunks * 512u;
+    const uint32_t cand_k = std::max(
+        64u, std::min(512u, ((cfg_.qsa_hier_cand_blks + 63u) / 64u) * 64u));
+    const uint32_t min_blks = std::max(cand_k + 64u, cfg_.qsa_hier_min_blks);
+    const bool use_hier = (hier_subs != 0u) && (max_blks >= min_blks) &&
+                          (B <= 12u) && (V <= 4u) && (max_blks <= 8192u);
+    if (use_hier) {
+      const uint32_t num_chunks_s1 = std::max(
+          1u, std::min({(max_blks + 63u) / 64u, 24u / std::min(24u, B)}));
+      const uint32_t num_chunks_s2 = std::max(
+          1u, std::min({cand_k / 2u, 24u / std::min(24u, B)}));
 
-    TpcKernelLaunch ls1;
-    ls1.kernel_addr = k_qsa_idx_s1_;
-    ls1.tensors = {
-        {sm_.s_idx_q, TpcDtype::BF16, {128, 4, V, B, 1}, {}, 4},
-        {lw.qsa_comp_cache, TpcDtype::BF16, {128, 32, lw.qsa_num_blks_p1, 1, 1}, {}, 3},
-        {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
-        {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
-        {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
-    };
-    ls1.srfs = {B, V, max_blks, lw.qsa_num_blks_p1, num_chunks};
-    ls1.grid_size = {num_chunks, B, 1, 1, 1};
-    for (uint32_t b = 0; b < B; ++b) {
-      for (uint32_t cid = 0; cid < num_chunks; ++cid) {
-        ls1.core_tid_base.push_back({cid, b, 0u, 0u, 0u});
-        ls1.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
-      }
-    }
-    ls1.num_cores = static_cast<uint32_t>(ls1.core_tid_base.size());
-    ls1.tpc_cmd_flags = kTpcFlagsFast;
-    SyncToken tk_ls1 = plan.add_tpc_grid(ls1, {tk_lcp});
-
-    // Separate SOF-fenced chunk radix pass guarantees all s1 scratch_scores AXI writes have
-    // committed to HBM before any chunk reads scratch_scores (zero Gaudi2 ST->LD RAW hazard!).
-    TpcKernelLaunch ls1r;
-    ls1r.kernel_addr = k_qsa_idx_s1r_;
-    ls1r.tensors = {
-        {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
-        {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
-        {io_.h_idx_cand_s, TpcDtype::FP32, {512, num_chunks, V, B, 1}, {}, 4},
-        {io_.h_idx_cand_g, TpcDtype::INT32, {512, num_chunks, V, B, 1}, {}, 4},
-    };
-    ls1r.srfs = {B, V, max_blks, num_chunks};
-    ls1r.grid_size = {num_chunks, B, 1, 1, 1};
-    ls1r.core_tid_base = ls1.core_tid_base;
-    ls1r.core_tid_size = ls1.core_tid_size;
-    ls1r.num_cores = ls1.num_cores;
-    ls1r.tpc_cmd_flags = kTpcFlagsFast;
-    SyncToken tk_ls1r = plan.add_tpc_grid(ls1r, {tk_ls1});
-
-    TpcKernelLaunch ls2;
-    ls2.kernel_addr = k_qsa_idx_s2_;
-    ls2.tensors = {
-        {io_.h_idx_cand_s, TpcDtype::FP32, {total_cand, V, B, 1, 1}, {}, 3},
-        {io_.h_idx_cand_g, TpcDtype::INT32, {total_cand, V, B, 1, 1}, {}, 3},
-        {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
-        {sm_.s_sel_gids, TpcDtype::INT32, {512, V, B, 1, 1}, {}, 3},
-    };
-    ls2.srfs = {B, V, total_cand};
-    ls2.grid_size = {V, B, 1, 1, 1};
-    if (B * V <= 24u) {
+      TpcKernelLaunch lhs1;
+      lhs1.kernel_addr = k_qsa_hier_s1_;
+      lhs1.tensors = {
+          {sm_.s_idx_q, TpcDtype::BF16, {128, 4, V, B, 1}, {}, 4},
+          {lw.qsa_comp_summary, TpcDtype::UINT32, {64, hier_subs, lw.qsa_num_blks_p1, 1, 1}, {}, 3},
+          {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
+          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+          {sm_.s_hier_coarse_scores, TpcDtype::FP32, {max_blks, B, 1, 1, 1}, {}, 2},
+      };
+      lhs1.srfs = {B, V, max_blks, lw.qsa_num_blks_p1, num_chunks_s1, hier_subs};
+      lhs1.grid_size = {num_chunks_s1, B, 1, 1, 1};
       for (uint32_t b = 0; b < B; ++b) {
-        for (uint32_t v = 0; v < V; ++v) {
-          ls2.core_tid_base.push_back({v, b, 0u, 0u, 0u});
-          ls2.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
+        for (uint32_t cid = 0; cid < num_chunks_s1; ++cid) {
+          lhs1.core_tid_base.push_back({cid, b, 0u, 0u, 0u});
+          lhs1.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
         }
       }
-      ls2.num_cores = B * V;
-    } else if (B <= 12u && V >= 2u) {
-      const uint32_t v0 = V / 2u;
-      const uint32_t v1 = V - v0;
+      lhs1.num_cores = static_cast<uint32_t>(lhs1.core_tid_base.size());
+      lhs1.tpc_cmd_flags = kTpcFlagsFast;
+      SyncToken tk_hs1 = plan.add_tpc_grid(lhs1, {tk_lcp});
+
+      TpcKernelLaunch lhs1t;
+      lhs1t.kernel_addr = k_qsa_hier_s1_topk_;
+      lhs1t.tensors = {
+          {sm_.s_hier_coarse_scores, TpcDtype::FP32, {max_blks, B, 1, 1, 1}, {}, 2},
+          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+          {sm_.s_hier_cand_blks, TpcDtype::INT32, {cand_k, B, 1, 1, 1}, {}, 2},
+      };
+      lhs1t.srfs = {B, V, max_blks, cand_k};
+      lhs1t.grid_size = {B, 1, 1, 1, 1};
+      lhs1t.num_cores = std::min(24u, B);
+      lhs1t.split_dim = 0;
+      lhs1t.tpc_cmd_flags = kTpcFlagsFast;
+      SyncToken tk_hs1t = plan.add_tpc_grid(lhs1t, {tk_hs1});
+
+      TpcKernelLaunch lhs2;
+      lhs2.kernel_addr = k_qsa_hier_s2_;
+      lhs2.tensors = {
+          {sm_.s_idx_q, TpcDtype::BF16, {128, 4, V, B, 1}, {}, 4},
+          {lw.qsa_comp_cache, TpcDtype::BF16, {128, 32, lw.qsa_num_blks_p1, 1, 1}, {}, 3},
+          {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
+          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+          {sm_.s_hier_cand_blks, TpcDtype::INT32, {cand_k, B, 1, 1, 1}, {}, 2},
+          {sm_.s_hier_fine_scores, TpcDtype::FP32, {cand_k * 32u, V, B, 1, 1}, {}, 3},
+      };
+      lhs2.srfs = {B, V, max_blks, lw.qsa_num_blks_p1, cand_k, num_chunks_s2};
+      lhs2.grid_size = {num_chunks_s2, B, 1, 1, 1};
       for (uint32_t b = 0; b < B; ++b) {
-        ls2.core_tid_base.push_back({0u, b, 0u, 0u, 0u});
-        ls2.core_tid_size.push_back({v0, 1u, 1u, 1u, 1u});
-        ls2.core_tid_base.push_back({v0, b, 0u, 0u, 0u});
-        ls2.core_tid_size.push_back({v1, 1u, 1u, 1u, 1u});
+        for (uint32_t cid = 0; cid < num_chunks_s2; ++cid) {
+          lhs2.core_tid_base.push_back({cid, b, 0u, 0u, 0u});
+          lhs2.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
+        }
       }
-      ls2.num_cores = B * 2u;
+      lhs2.num_cores = static_cast<uint32_t>(lhs2.core_tid_base.size());
+      lhs2.tpc_cmd_flags = kTpcFlagsFast;
+      SyncToken tk_hs2 = plan.add_tpc_grid(lhs2, {tk_hs1t});
+
+      TpcKernelLaunch lhs2t;
+      lhs2t.kernel_addr = k_qsa_hier_s2_topk_;
+      lhs2t.tensors = {
+          {sm_.s_hier_fine_scores, TpcDtype::FP32, {cand_k * 32u, V, B, 1, 1}, {}, 3},
+          {sm_.s_hier_cand_blks, TpcDtype::INT32, {cand_k, B, 1, 1, 1}, {}, 2},
+          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+          {sm_.s_sel_gids, TpcDtype::INT32, {512, V, B, 1, 1}, {}, 3},
+      };
+      lhs2t.srfs = {B, V, cand_k};
+      lhs2t.grid_size = {V, B, 1, 1, 1};
+      if (B * V <= 24u) {
+        for (uint32_t b = 0; b < B; ++b) {
+          for (uint32_t v = 0; v < V; ++v) {
+            lhs2t.core_tid_base.push_back({v, b, 0u, 0u, 0u});
+            lhs2t.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
+          }
+        }
+        lhs2t.num_cores = B * V;
+      } else if (B <= 12u && V >= 2u) {
+        const uint32_t v0 = V / 2u;
+        const uint32_t v1 = V - v0;
+        for (uint32_t b = 0; b < B; ++b) {
+          lhs2t.core_tid_base.push_back({0u, b, 0u, 0u, 0u});
+          lhs2t.core_tid_size.push_back({v0, 1u, 1u, 1u, 1u});
+          lhs2t.core_tid_base.push_back({v0, b, 0u, 0u, 0u});
+          lhs2t.core_tid_size.push_back({v1, 1u, 1u, 1u, 1u});
+        }
+        lhs2t.num_cores = B * 2u;
+      } else {
+        lhs2t.split_dim = (B >= V) ? 1 : 0;
+        lhs2t.num_cores = std::min(24u, (B >= V) ? B : V);
+      }
+      lhs2t.tpc_cmd_flags = kTpcFlagsFast;
+      tk_pre_sdpa = plan.add_tpc_grid(lhs2t, {tk_hs2});
     } else {
-      ls2.split_dim = (B >= V) ? 1 : 0;
-      ls2.num_cores = std::min(24u, (B >= V) ? B : V);
+      const uint32_t max_useful = std::max(1u, (max_blks + 15u) / 16u);
+      const uint32_t num_chunks = std::max(
+          1u, std::min({max_blks, max_useful, 24u / std::min(24u, B)}));
+      const uint32_t total_cand = num_chunks * 512u;
+
+      TpcKernelLaunch ls1;
+      ls1.kernel_addr = k_qsa_idx_s1_;
+      ls1.tensors = {
+          {sm_.s_idx_q, TpcDtype::BF16, {128, 4, V, B, 1}, {}, 4},
+          {lw.qsa_comp_cache, TpcDtype::BF16, {128, 32, lw.qsa_num_blks_p1, 1, 1}, {}, 3},
+          {io_.qsa_bt, TpcDtype::INT32, {max_blks, B, 1, 1, 1}, {}, 2},
+          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+          {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
+      };
+      ls1.srfs = {B, V, max_blks, lw.qsa_num_blks_p1, num_chunks};
+      ls1.grid_size = {num_chunks, B, 1, 1, 1};
+      for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t cid = 0; cid < num_chunks; ++cid) {
+          ls1.core_tid_base.push_back({cid, b, 0u, 0u, 0u});
+          ls1.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
+        }
+      }
+      ls1.num_cores = static_cast<uint32_t>(ls1.core_tid_base.size());
+      ls1.tpc_cmd_flags = kTpcFlagsFast;
+      SyncToken tk_ls1 = plan.add_tpc_grid(ls1, {tk_lcp});
+
+      // Separate SOF-fenced chunk radix pass guarantees all s1 scratch_scores AXI writes have
+      // committed to HBM before any chunk reads scratch_scores (zero Gaudi2 ST->LD RAW hazard!).
+      TpcKernelLaunch ls1r;
+      ls1r.kernel_addr = k_qsa_idx_s1r_;
+      ls1r.tensors = {
+          {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
+          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+          {io_.h_idx_cand_s, TpcDtype::FP32, {512, num_chunks, V, B, 1}, {}, 4},
+          {io_.h_idx_cand_g, TpcDtype::INT32, {512, num_chunks, V, B, 1}, {}, 4},
+      };
+      ls1r.srfs = {B, V, max_blks, num_chunks};
+      ls1r.grid_size = {num_chunks, B, 1, 1, 1};
+      ls1r.core_tid_base = ls1.core_tid_base;
+      ls1r.core_tid_size = ls1.core_tid_size;
+      ls1r.num_cores = ls1.num_cores;
+      ls1r.tpc_cmd_flags = kTpcFlagsFast;
+      SyncToken tk_ls1r = plan.add_tpc_grid(ls1r, {tk_ls1});
+
+      TpcKernelLaunch ls2;
+      ls2.kernel_addr = k_qsa_idx_s2_;
+      ls2.tensors = {
+          {io_.h_idx_cand_s, TpcDtype::FP32, {total_cand, V, B, 1, 1}, {}, 3},
+          {io_.h_idx_cand_g, TpcDtype::INT32, {total_cand, V, B, 1, 1}, {}, 3},
+          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+          {sm_.s_sel_gids, TpcDtype::INT32, {512, V, B, 1, 1}, {}, 3},
+      };
+      ls2.srfs = {B, V, total_cand};
+      ls2.grid_size = {V, B, 1, 1, 1};
+      if (B * V <= 24u) {
+        for (uint32_t b = 0; b < B; ++b) {
+          for (uint32_t v = 0; v < V; ++v) {
+            ls2.core_tid_base.push_back({v, b, 0u, 0u, 0u});
+            ls2.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
+          }
+        }
+        ls2.num_cores = B * V;
+      } else if (B <= 12u && V >= 2u) {
+        const uint32_t v0 = V / 2u;
+        const uint32_t v1 = V - v0;
+        for (uint32_t b = 0; b < B; ++b) {
+          ls2.core_tid_base.push_back({0u, b, 0u, 0u, 0u});
+          ls2.core_tid_size.push_back({v0, 1u, 1u, 1u, 1u});
+          ls2.core_tid_base.push_back({v0, b, 0u, 0u, 0u});
+          ls2.core_tid_size.push_back({v1, 1u, 1u, 1u, 1u});
+        }
+        ls2.num_cores = B * 2u;
+      } else {
+        ls2.split_dim = (B >= V) ? 1 : 0;
+        ls2.num_cores = std::min(24u, (B >= V) ? B : V);
+      }
+      ls2.tpc_cmd_flags = kTpcFlagsFast;
+      tk_pre_sdpa = plan.add_tpc_grid(ls2, {tk_ls1r});
     }
-    ls2.tpc_cmd_flags = kTpcFlagsFast;
-    tk_pre_sdpa = plan.add_tpc_grid(ls2, {tk_ls1r});
   }
 
   // 7. QSA Decode Attention + Sigmoid Gate -> s_attn_out!
@@ -1481,9 +1604,9 @@ DirectQwen4DecodeEngine::get_or_build_target_chain(const BucketKey& key) {
   const uint32_t est_gdn_mons = 260u;
   const uint32_t est_gdn_sobs = 32u;
   const uint32_t est_qsa_attn_mons =
-      280u + qsa_mme_chunks * qsa_tiles_per_chunk * 56u;
+      280u + (cfg_.qsa_hier_index ? 28u : 0u) + qsa_mme_chunks * qsa_tiles_per_chunk * 56u;
   const uint32_t est_qsa_attn_sobs =
-      34u + qsa_mme_chunks * qsa_tiles_per_chunk * 6u;
+      34u + (cfg_.qsa_hier_index ? 2u : 0u) + qsa_mme_chunks * qsa_tiles_per_chunk * 6u;
   const uint32_t est_mlp_moe_mons = 200u;
   const uint32_t est_mlp_moe_sobs = 24u;
 
@@ -1801,9 +1924,9 @@ DirectQwen4DecodeEngine::get_or_build_mtp_chain(const BucketKey& key) {
   const uint32_t qsa_tiles_per_chunk =
       qsa_is_dense ? std::max(1u, (key.max_blks * 128u + 511u) / 512u) : 4u;
   const uint32_t est_qsa_attn_mons =
-      280u + qsa_mme_chunks * qsa_tiles_per_chunk * 56u;
+      280u + (cfg_.qsa_hier_index ? 28u : 0u) + qsa_mme_chunks * qsa_tiles_per_chunk * 56u;
   const uint32_t est_qsa_attn_sobs =
-      34u + qsa_mme_chunks * qsa_tiles_per_chunk * 6u;
+      34u + (cfg_.qsa_hier_index ? 2u : 0u) + qsa_mme_chunks * qsa_tiles_per_chunk * 6u;
   const uint32_t est_mlp_moe_mons = 280u;
   const uint32_t est_mlp_moe_sobs = 32u;
 
@@ -3347,83 +3470,199 @@ DirectDecodeBlockProfile DirectQwen4DecodeEngine::profile_blocks(
     });
     const uint32_t max_groups = bucket_blks * 32u;
     const bool is_dense_p = (max_groups <= 512u);
-    const uint32_t max_useful = std::max(1u, (bucket_blks + 15u) / 16u);
-    const uint32_t num_chunks = std::max(
-        1u, std::min({bucket_blks, max_useful, 24u / std::min(24u, B)}));
-    const uint32_t total_cand = num_chunks * 512u;
-    double t_s1 = time_single([&](DirectPlan& p) {
-      TpcKernelLaunch ls1;
-      ls1.kernel_addr = k_qsa_idx_s1_;
-      ls1.tensors = {
-          {sm_.s_idx_q, TpcDtype::BF16, {128, 4, V, B, 1}, {}, 4},
-          {qsa_lw->qsa_comp_cache, TpcDtype::BF16, {128, 32, qsa_lw->qsa_num_blks_p1, 1, 1}, {}, 3},
-          {io_.qsa_bt, TpcDtype::INT32, {bucket_blks, B, 1, 1, 1}, {}, 2},
-          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
-          {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
-      };
-      ls1.srfs = {B, V, bucket_blks, qsa_lw->qsa_num_blks_p1, num_chunks};
-      ls1.grid_size = {num_chunks, B, 1, 1, 1};
-      for (uint32_t b = 0; b < B; ++b) {
-        for (uint32_t cid = 0; cid < num_chunks; ++cid) {
-          ls1.core_tid_base.push_back({cid, b, 0u, 0u, 0u});
-          ls1.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
-        }
-      }
-      ls1.num_cores = static_cast<uint32_t>(ls1.core_tid_base.size());
-      ls1.tpc_cmd_flags = kTpcFlagsFast;
-      SyncToken tk1 = p.add_tpc_grid(ls1, {});
-      TpcKernelLaunch ls1r;
-      ls1r.kernel_addr = k_qsa_idx_s1r_;
-      ls1r.tensors = {
-          {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
-          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
-          {io_.h_idx_cand_s, TpcDtype::FP32, {512, num_chunks, V, B, 1}, {}, 4},
-          {io_.h_idx_cand_g, TpcDtype::INT32, {512, num_chunks, V, B, 1}, {}, 4},
-      };
-      ls1r.srfs = {B, V, bucket_blks, num_chunks};
-      ls1r.grid_size = {num_chunks, B, 1, 1, 1};
-      ls1r.core_tid_base = ls1.core_tid_base;
-      ls1r.core_tid_size = ls1.core_tid_size;
-      ls1r.num_cores = ls1.num_cores;
-      ls1r.tpc_cmd_flags = kTpcFlagsFast;
-      p.set_terminals({p.add_tpc_grid(ls1r, {tk1})});
-    });
-    double t_s2 = time_single([&](DirectPlan& p) {
-      TpcKernelLaunch ls2;
-      ls2.kernel_addr = k_qsa_idx_s2_;
-      ls2.tensors = {
-          {io_.h_idx_cand_s, TpcDtype::FP32, {total_cand, V, B, 1, 1}, {}, 3},
-          {io_.h_idx_cand_g, TpcDtype::INT32, {total_cand, V, B, 1, 1}, {}, 3},
-          {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
-          {sm_.s_sel_gids, TpcDtype::INT32, {512, V, B, 1, 1}, {}, 3},
-      };
-      ls2.srfs = {B, V, total_cand};
-      ls2.grid_size = {V, B, 1, 1, 1};
-      if (B * V <= 24u) {
+    const uint32_t hier_subs_p =
+        (cfg_.qsa_hier_index && qsa_lw->qsa_comp_summary != 0u &&
+         (cfg_.qsa_hier_subs == 2u || cfg_.qsa_hier_subs == 4u))
+            ? cfg_.qsa_hier_subs
+            : 0u;
+    const uint32_t cand_k_p = std::max(
+        64u, std::min(512u, ((cfg_.qsa_hier_cand_blks + 63u) / 64u) * 64u));
+    const uint32_t min_blks_p = std::max(cand_k_p + 64u, cfg_.qsa_hier_min_blks);
+    const bool use_hier_p = !is_dense_p && (hier_subs_p != 0u) &&
+                            (bucket_blks >= min_blks_p) && (B <= 12u) &&
+                            (V <= 4u) && (bucket_blks <= 8192u);
+    double t_s1 = 0.0;
+    double t_s2 = 0.0;
+    if (use_hier_p) {
+      const uint32_t num_chunks_s1 = std::max(
+          1u, std::min({(bucket_blks + 63u) / 64u, 24u / std::min(24u, B)}));
+      const uint32_t num_chunks_s2 = std::max(
+          1u, std::min({cand_k_p / 2u, 24u / std::min(24u, B)}));
+      t_s1 = time_single([&](DirectPlan& p) {
+        TpcKernelLaunch lhs1;
+        lhs1.kernel_addr = k_qsa_hier_s1_;
+        lhs1.tensors = {
+            {sm_.s_idx_q, TpcDtype::BF16, {128, 4, V, B, 1}, {}, 4},
+            {qsa_lw->qsa_comp_summary, TpcDtype::UINT32,
+             {64, hier_subs_p, qsa_lw->qsa_num_blks_p1, 1, 1}, {}, 3},
+            {io_.qsa_bt, TpcDtype::INT32, {bucket_blks, B, 1, 1, 1}, {}, 2},
+            {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+            {sm_.s_hier_coarse_scores, TpcDtype::FP32, {bucket_blks, B, 1, 1, 1}, {}, 2},
+        };
+        lhs1.srfs = {B, V, bucket_blks, qsa_lw->qsa_num_blks_p1, num_chunks_s1, hier_subs_p};
+        lhs1.grid_size = {num_chunks_s1, B, 1, 1, 1};
         for (uint32_t b = 0; b < B; ++b) {
-          for (uint32_t v = 0; v < V; ++v) {
-            ls2.core_tid_base.push_back({v, b, 0u, 0u, 0u});
-            ls2.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
+          for (uint32_t cid = 0; cid < num_chunks_s1; ++cid) {
+            lhs1.core_tid_base.push_back({cid, b, 0u, 0u, 0u});
+            lhs1.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
           }
         }
-        ls2.num_cores = B * V;
-      } else if (B <= 12u && V >= 2u) {
-        const uint32_t v0 = V / 2u;
-        const uint32_t v1 = V - v0;
+        lhs1.num_cores = static_cast<uint32_t>(lhs1.core_tid_base.size());
+        lhs1.tpc_cmd_flags = kTpcFlagsFast;
+        SyncToken tk1 = p.add_tpc_grid(lhs1, {});
+
+        TpcKernelLaunch lhs1t;
+        lhs1t.kernel_addr = k_qsa_hier_s1_topk_;
+        lhs1t.tensors = {
+            {sm_.s_hier_coarse_scores, TpcDtype::FP32, {bucket_blks, B, 1, 1, 1}, {}, 2},
+            {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+            {sm_.s_hier_cand_blks, TpcDtype::INT32, {cand_k_p, B, 1, 1, 1}, {}, 2},
+        };
+        lhs1t.srfs = {B, V, bucket_blks, cand_k_p};
+        lhs1t.grid_size = {B, 1, 1, 1, 1};
+        lhs1t.num_cores = std::min(24u, B);
+        lhs1t.split_dim = 0;
+        lhs1t.tpc_cmd_flags = kTpcFlagsFast;
+        p.set_terminals({p.add_tpc_grid(lhs1t, {tk1})});
+      });
+      t_s2 = time_single([&](DirectPlan& p) {
+        TpcKernelLaunch lhs2;
+        lhs2.kernel_addr = k_qsa_hier_s2_;
+        lhs2.tensors = {
+            {sm_.s_idx_q, TpcDtype::BF16, {128, 4, V, B, 1}, {}, 4},
+            {qsa_lw->qsa_comp_cache, TpcDtype::BF16,
+             {128, 32, qsa_lw->qsa_num_blks_p1, 1, 1}, {}, 3},
+            {io_.qsa_bt, TpcDtype::INT32, {bucket_blks, B, 1, 1, 1}, {}, 2},
+            {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+            {sm_.s_hier_cand_blks, TpcDtype::INT32, {cand_k_p, B, 1, 1, 1}, {}, 2},
+            {sm_.s_hier_fine_scores, TpcDtype::FP32, {cand_k_p * 32u, V, B, 1, 1}, {}, 3},
+        };
+        lhs2.srfs = {B, V, bucket_blks, qsa_lw->qsa_num_blks_p1, cand_k_p, num_chunks_s2};
+        lhs2.grid_size = {num_chunks_s2, B, 1, 1, 1};
         for (uint32_t b = 0; b < B; ++b) {
-          ls2.core_tid_base.push_back({0u, b, 0u, 0u, 0u});
-          ls2.core_tid_size.push_back({v0, 1u, 1u, 1u, 1u});
-          ls2.core_tid_base.push_back({v0, b, 0u, 0u, 0u});
-          ls2.core_tid_size.push_back({v1, 1u, 1u, 1u, 1u});
+          for (uint32_t cid = 0; cid < num_chunks_s2; ++cid) {
+            lhs2.core_tid_base.push_back({cid, b, 0u, 0u, 0u});
+            lhs2.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
+          }
         }
-        ls2.num_cores = B * 2u;
-      } else {
-        ls2.split_dim = (B >= V) ? 1 : 0;
-        ls2.num_cores = std::min(24u, (B >= V) ? B : V);
-      }
-      ls2.tpc_cmd_flags = kTpcFlagsFast;
-      p.set_terminals({p.add_tpc_grid(ls2, {})});
-    });
+        lhs2.num_cores = static_cast<uint32_t>(lhs2.core_tid_base.size());
+        lhs2.tpc_cmd_flags = kTpcFlagsFast;
+        SyncToken tk2 = p.add_tpc_grid(lhs2, {});
+
+        TpcKernelLaunch lhs2t;
+        lhs2t.kernel_addr = k_qsa_hier_s2_topk_;
+        lhs2t.tensors = {
+            {sm_.s_hier_fine_scores, TpcDtype::FP32, {cand_k_p * 32u, V, B, 1, 1}, {}, 3},
+            {sm_.s_hier_cand_blks, TpcDtype::INT32, {cand_k_p, B, 1, 1, 1}, {}, 2},
+            {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+            {sm_.s_sel_gids, TpcDtype::INT32, {512, V, B, 1, 1}, {}, 3},
+        };
+        lhs2t.srfs = {B, V, cand_k_p};
+        lhs2t.grid_size = {V, B, 1, 1, 1};
+        if (B * V <= 24u) {
+          for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t v = 0; v < V; ++v) {
+              lhs2t.core_tid_base.push_back({v, b, 0u, 0u, 0u});
+              lhs2t.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
+            }
+          }
+          lhs2t.num_cores = B * V;
+        } else if (B <= 12u && V >= 2u) {
+          const uint32_t v0 = V / 2u;
+          const uint32_t v1 = V - v0;
+          for (uint32_t b = 0; b < B; ++b) {
+            lhs2t.core_tid_base.push_back({0u, b, 0u, 0u, 0u});
+            lhs2t.core_tid_size.push_back({v0, 1u, 1u, 1u, 1u});
+            lhs2t.core_tid_base.push_back({v0, b, 0u, 0u, 0u});
+            lhs2t.core_tid_size.push_back({v1, 1u, 1u, 1u, 1u});
+          }
+          lhs2t.num_cores = B * 2u;
+        } else {
+          lhs2t.split_dim = (B >= V) ? 1 : 0;
+          lhs2t.num_cores = std::min(24u, (B >= V) ? B : V);
+        }
+        lhs2t.tpc_cmd_flags = kTpcFlagsFast;
+        p.set_terminals({p.add_tpc_grid(lhs2t, {tk2})});
+      });
+    } else {
+      const uint32_t max_useful = std::max(1u, (bucket_blks + 15u) / 16u);
+      const uint32_t num_chunks = std::max(
+          1u, std::min({bucket_blks, max_useful, 24u / std::min(24u, B)}));
+      const uint32_t total_cand = num_chunks * 512u;
+      t_s1 = time_single([&](DirectPlan& p) {
+        TpcKernelLaunch ls1;
+        ls1.kernel_addr = k_qsa_idx_s1_;
+        ls1.tensors = {
+            {sm_.s_idx_q, TpcDtype::BF16, {128, 4, V, B, 1}, {}, 4},
+            {qsa_lw->qsa_comp_cache, TpcDtype::BF16, {128, 32, qsa_lw->qsa_num_blks_p1, 1, 1}, {}, 3},
+            {io_.qsa_bt, TpcDtype::INT32, {bucket_blks, B, 1, 1, 1}, {}, 2},
+            {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+            {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
+        };
+        ls1.srfs = {B, V, bucket_blks, qsa_lw->qsa_num_blks_p1, num_chunks};
+        ls1.grid_size = {num_chunks, B, 1, 1, 1};
+        for (uint32_t b = 0; b < B; ++b) {
+          for (uint32_t cid = 0; cid < num_chunks; ++cid) {
+            ls1.core_tid_base.push_back({cid, b, 0u, 0u, 0u});
+            ls1.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
+          }
+        }
+        ls1.num_cores = static_cast<uint32_t>(ls1.core_tid_base.size());
+        ls1.tpc_cmd_flags = kTpcFlagsFast;
+        SyncToken tk1 = p.add_tpc_grid(ls1, {});
+        TpcKernelLaunch ls1r;
+        ls1r.kernel_addr = k_qsa_idx_s1r_;
+        ls1r.tensors = {
+            {io_.h_idx_scratch, TpcDtype::FP32, {max_groups, V, B, 1, 1}, {}, 3},
+            {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+            {io_.h_idx_cand_s, TpcDtype::FP32, {512, num_chunks, V, B, 1}, {}, 4},
+            {io_.h_idx_cand_g, TpcDtype::INT32, {512, num_chunks, V, B, 1}, {}, 4},
+        };
+        ls1r.srfs = {B, V, bucket_blks, num_chunks};
+        ls1r.grid_size = {num_chunks, B, 1, 1, 1};
+        ls1r.core_tid_base = ls1.core_tid_base;
+        ls1r.core_tid_size = ls1.core_tid_size;
+        ls1r.num_cores = ls1.num_cores;
+        ls1r.tpc_cmd_flags = kTpcFlagsFast;
+        p.set_terminals({p.add_tpc_grid(ls1r, {tk1})});
+      });
+      t_s2 = time_single([&](DirectPlan& p) {
+        TpcKernelLaunch ls2;
+        ls2.kernel_addr = k_qsa_idx_s2_;
+        ls2.tensors = {
+            {io_.h_idx_cand_s, TpcDtype::FP32, {total_cand, V, B, 1, 1}, {}, 3},
+            {io_.h_idx_cand_g, TpcDtype::INT32, {total_cand, V, B, 1, 1}, {}, 3},
+            {sm_.s_vis, TpcDtype::INT32, {V, B, 1, 1, 1}, {}, 2},
+            {sm_.s_sel_gids, TpcDtype::INT32, {512, V, B, 1, 1}, {}, 3},
+        };
+        ls2.srfs = {B, V, total_cand};
+        ls2.grid_size = {V, B, 1, 1, 1};
+        if (B * V <= 24u) {
+          for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t v = 0; v < V; ++v) {
+              ls2.core_tid_base.push_back({v, b, 0u, 0u, 0u});
+              ls2.core_tid_size.push_back({1u, 1u, 1u, 1u, 1u});
+            }
+          }
+          ls2.num_cores = B * V;
+        } else if (B <= 12u && V >= 2u) {
+          const uint32_t v0 = V / 2u;
+          const uint32_t v1 = V - v0;
+          for (uint32_t b = 0; b < B; ++b) {
+            ls2.core_tid_base.push_back({0u, b, 0u, 0u, 0u});
+            ls2.core_tid_size.push_back({v0, 1u, 1u, 1u, 1u});
+            ls2.core_tid_base.push_back({v0, b, 0u, 0u, 0u});
+            ls2.core_tid_size.push_back({v1, 1u, 1u, 1u, 1u});
+          }
+          ls2.num_cores = B * 2u;
+        } else {
+          ls2.split_dim = (B >= V) ? 1 : 0;
+          ls2.num_cores = std::min(24u, (B >= V) ? B : V);
+        }
+        ls2.tpc_cmd_flags = kTpcFlagsFast;
+        p.set_terminals({p.add_tpc_grid(ls2, {})});
+      });
+    }
     double t_sdpa = time_single([&](DirectPlan& p) {
       if (M == 1u || (is_dense_p && M <= 8u)) {
         const uint32_t n_groups_cap = is_dense_p ? max_groups : 513u;

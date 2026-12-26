@@ -413,12 +413,14 @@ def _build_layer_weights(
 
         k_cache, v_cache = qsa._key_cache, qsa._value_cache
         comp_cache = qsa.indexer._compressed_key_cache
+        comp_summary = getattr(qsa.indexer, "_comp_summary_cache", None)
         raw_ring = qsa.indexer._raw_key_ring
         pos_ring = qsa.indexer._rope_pos_ring
         assert k_cache is not None and v_cache is not None and comp_cache is not None
         lw.qsa_key_cache = _hpu_ptr(k_cache)
         lw.qsa_value_cache = _hpu_ptr(v_cache)
         lw.qsa_comp_cache = _hpu_ptr(comp_cache)
+        lw.qsa_comp_summary = _hpu_ptr(comp_summary) if comp_summary is not None else 0
         lw.qsa_raw_ring = _hpu_ptr(raw_ring)
         lw.qsa_pos_ring = _hpu_ptr(pos_ring)
         lw.qsa_num_kv_slots = int(k_cache.shape[0])
@@ -587,12 +589,21 @@ class Qwen4DirectAdapter:
             prequant_bundle is not None and prequant_bundle.get("release_bf16", False)
         )
 
+        from vllm_gaudi import envs as gaudi_envs
+
+        hier_index, _, hier_subs, hier_cand_blks, hier_min_blks = (
+            gaudi_envs.parse_qwen4_qsa_hier_config()
+        )
         cfg = self.ext.DirectQwen4ModelConfig()
         hf_cfg = target_model.config
         cfg.num_layers = len(target_model.layers)
         cfg.vocab_size = int(hf_cfg.vocab_size)
         cfg.rms_norm_eps = float(hf_cfg.rms_norm_eps)
         cfg.fp8_max = float(fp8_max)
+        cfg.qsa_hier_index = bool(hier_index)
+        cfg.qsa_hier_subs = int(hier_subs)
+        cfg.qsa_hier_cand_blks = int(hier_cand_blks)
+        cfg.qsa_hier_min_blks = int(hier_min_blks)
 
         embed_w = target_model.embed_tokens.weight.detach().contiguous()
         if embed_w is not target_model.embed_tokens.weight:

@@ -2378,6 +2378,742 @@ def test_direct_prefill_skips_rotary_prepare_and_warmup_warning(
     assert len(warnings) == 3
 
 
+def test_qwen4_qsa_hier_env_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CPU test: gaudi_envs.parse_qwen4_qsa_hier_config defaults, mode fallback, and clamping."""
+    import vllm_gaudi.envs as gaudi_envs
+
+    for var in (
+        "VLLM_QWEN4_QSA_HIER_INDEX",
+        "VLLM_QWEN4_QSA_HIER_MODE",
+        "VLLM_QWEN4_QSA_HIER_CAND_BLKS",
+        "VLLM_QWEN4_QSA_HIER_MIN_BLKS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert gaudi_envs.parse_qwen4_qsa_hier_config() == (False, "sub2_mean", 2, 256, 1024)
+    assert gaudi_envs.VLLM_QWEN4_QSA_HIER_INDEX is False
+    assert gaudi_envs.VLLM_QWEN4_QSA_HIER_MODE == "sub2_mean"
+    assert gaudi_envs.VLLM_QWEN4_QSA_HIER_CAND_BLKS == 256
+    assert gaudi_envs.VLLM_QWEN4_QSA_HIER_MIN_BLKS == 1024
+
+    # Enable + sub2_mean (case/whitespace insensitive)
+    monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_INDEX", "1")
+    monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_MODE", " SUB2_MEAN ")
+    assert gaudi_envs.parse_qwen4_qsa_hier_config() == (True, "sub2_mean", 2, 256, 1024)
+
+    monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_INDEX", "true")
+    monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_MODE", "sub4_mean")
+    assert gaudi_envs.parse_qwen4_qsa_hier_config() == (True, "sub4_mean", 4, 256, 1024)
+
+    # Invalid mode falls back cleanly to sub2_mean (subs=2)
+    for bad_mode in ("sub8_mean", "invalid", ""):
+        monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_MODE", bad_mode)
+        enabled, mode, subs, _, _ = gaudi_envs.parse_qwen4_qsa_hier_config()
+        assert enabled is True
+        assert mode == "sub2_mean"
+        assert subs == 2
+
+    # cand_blks: ceil-aligned to multiple of 64 and clamped to [64, 512]
+    for raw_cand, exp_cand in (
+        (-32, 64),
+        (0, 64),
+        (1, 64),
+        (64, 64),
+        (65, 128),
+        (250, 256),
+        (256, 256),
+        (384, 384),
+        (400, 448),
+        (512, 512),
+        (513, 512),
+        (1024, 512),
+    ):
+        monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_CAND_BLKS", str(raw_cand))
+        _, _, _, cand_blks, _ = gaudi_envs.parse_qwen4_qsa_hier_config()
+        assert cand_blks == exp_cand
+        assert cand_blks % 64 == 0
+        assert 64 <= cand_blks <= 512
+
+    # min_blks: clamped to >= 64
+    for raw_min, exp_min in ((-10, 64), (0, 64), (32, 64), (64, 64), (512, 512), (2048, 2048)):
+        monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_MIN_BLKS", str(raw_min))
+        _, _, _, _, min_blks = gaudi_envs.parse_qwen4_qsa_hier_config()
+        assert min_blks == exp_min
+        assert min_blks >= 64
+
+    # Launch script & docker-compose expose matching P3-A defaults
+    repo = Path(__file__).resolve().parents[2]
+    serve_sh = (repo / "examples" / "serve_qwen4_35b_a3b_gaudi2.sh").read_text(encoding="utf-8")
+    compose_yml = (repo / "docker-compose.yml").read_text(encoding="utf-8")
+    for name, default_val in (
+        ("VLLM_QWEN4_QSA_HIER_INDEX", "1"),
+        ("VLLM_QWEN4_QSA_HIER_MODE", "sub2_mean"),
+        ("VLLM_QWEN4_QSA_HIER_CAND_BLKS", "256"),
+        ("VLLM_QWEN4_QSA_HIER_MIN_BLKS", "1024"),
+    ):
+        assert f'export {name}="${{{name}:-{default_val}}}"' in serve_sh
+        assert f"- {name}=${{{name}:-{default_val}}}" in compose_yml
+
+
+def test_qwen4_qsa_hier_summary_alloc_and_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CPU/mock test: HpuQSAIndexer.ensure_caches allocates _comp_summary_cache only when hier+direct+packed are active."""
+    import torch.nn as nn
+    import vllm.distributed.parallel_state as ps
+    import vllm_gaudi.models.qwen4_moe as q4_mod
+    from vllm_gaudi.models.qwen4_moe import HpuQSAIndexer
+    from vllm_gaudi.ops import hpu_direct
+
+    if ps._TP is None:
+        monkeypatch.setattr(ps, "_TP", SimpleNamespace(rank_in_group=0, world_size=1))
+
+    cfg = SimpleNamespace(
+        hidden_size=128,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        rms_norm_eps=1e-6,
+    )
+
+    class _FakeRotary(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rotary_dim = 64
+            self.mrope_section = [11, 11, 10]
+            self.register_buffer("cos_sin_cache", torch.zeros((16, 64), dtype=torch.float32), persistent=False)
+
+    fake_hpu = SimpleNamespace(type="hpu")
+    orig_zeros = torch.zeros
+
+    def _patched_zeros(*args, **kwargs):
+        if kwargs.get("device") is fake_hpu:
+            kwargs = dict(kwargs)
+            kwargs["device"] = torch.device("cpu")
+        return orig_zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", _patched_zeros)
+    monkeypatch.setattr(q4_mod.qtpc, "available", True)
+    monkeypatch.delenv("VLLM_QWEN4_DISABLE_TPC_QSA", raising=False)
+    monkeypatch.setattr(hpu_direct, "is_available", lambda: True)
+
+    idx = HpuQSAIndexer(cfg, _FakeRotary(), torch.bfloat16)
+    monkeypatch.setattr(idx, "_prepare_cos_sin_f32", lambda _dev: idx.rotary_emb.cos_sin_cache)
+    assert idx._comp_summary_cache is None
+    assert idx._comp_summary_subs == 0
+
+    num_blocks = 12
+    need_blocks = num_blocks + 1
+
+    # 1. Default (VLLM_QWEN4_QSA_HIER_INDEX unset) -> None
+    monkeypatch.delenv("VLLM_QWEN4_QSA_HIER_INDEX", raising=False)
+    monkeypatch.setenv("VLLM_QWEN4_DIRECT_ENGINE", "1")
+    idx.ensure_caches(num_blocks, 128, 16, fake_hpu, torch.bfloat16)  # type: ignore[arg-type]
+    assert idx._use_packed_layout is True
+    assert idx._comp_summary_cache is None
+    assert idx._comp_summary_subs == 0
+
+    # 2. HIER_INDEX=1 + DIRECT_ENGINE=1 + use_packed + sub4_mean -> (need_blocks, 4, 128) BF16
+    monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_INDEX", "1")
+    monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_MODE", "sub4_mean")
+    idx.ensure_caches(num_blocks, 128, 16, fake_hpu, torch.bfloat16)  # type: ignore[arg-type]
+    assert idx._use_packed_layout is True
+    assert idx._comp_summary_cache is not None
+    assert tuple(idx._comp_summary_cache.shape) == (need_blocks, 4, 128)
+    assert idx._comp_summary_cache.dtype == torch.bfloat16
+    assert idx._comp_summary_subs == 4
+
+    # 3. Switch mode to sub2_mean -> (need_blocks, 2, 128) BF16
+    monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_MODE", "sub2_mean")
+    idx.ensure_caches(num_blocks, 128, 16, fake_hpu, torch.bfloat16)  # type: ignore[arg-type]
+    assert idx._comp_summary_cache is not None
+    assert tuple(idx._comp_summary_cache.shape) == (need_blocks, 2, 128)
+    assert idx._comp_summary_cache.dtype == torch.bfloat16
+    assert idx._comp_summary_subs == 2
+
+    # 4. HIER_INDEX=0 -> clears _comp_summary_cache to None
+    monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_INDEX", "0")
+    idx.ensure_caches(num_blocks, 128, 16, fake_hpu, torch.bfloat16)  # type: ignore[arg-type]
+    assert idx._comp_summary_cache is None
+    assert idx._comp_summary_subs == 0
+
+    # 5. DIRECT_ENGINE=0 -> leaves _comp_summary_cache None even when HIER_INDEX=1
+    monkeypatch.setenv("VLLM_QWEN4_QSA_HIER_INDEX", "1")
+    monkeypatch.setenv("VLLM_QWEN4_DIRECT_ENGINE", "0")
+    idx.ensure_caches(num_blocks, 128, 16, fake_hpu, torch.bfloat16)  # type: ignore[arg-type]
+    assert idx._comp_summary_cache is None
+    assert idx._comp_summary_subs == 0
+
+    # 6. Direct extension unavailable -> leaves _comp_summary_cache None
+    monkeypatch.setenv("VLLM_QWEN4_DIRECT_ENGINE", "1")
+    monkeypatch.setattr(hpu_direct, "is_available", lambda: False)
+    idx.ensure_caches(num_blocks, 128, 16, fake_hpu, torch.bfloat16)  # type: ignore[arg-type]
+    assert idx._comp_summary_cache is None
+    assert idx._comp_summary_subs == 0
+
+    # 7. use_packed=False (non-HPU device or TPC QSA disabled) -> leaves _comp_summary_cache None
+    monkeypatch.setattr(hpu_direct, "is_available", lambda: True)
+    idx.ensure_caches(num_blocks, 128, 16, torch.device("cpu"), torch.bfloat16)
+    assert idx._use_packed_layout is False
+    assert idx._comp_summary_cache is None
+    assert idx._comp_summary_subs == 0
+
+    monkeypatch.setenv("VLLM_QWEN4_DISABLE_TPC_QSA", "1")
+    idx.ensure_caches(num_blocks, 128, 16, fake_hpu, torch.bfloat16)  # type: ignore[arg-type]
+    assert idx._use_packed_layout is False
+    assert idx._comp_summary_cache is None
+    assert idx._comp_summary_subs == 0
+
+
+def test_direct_qsa_build_comp_summary_blocks_hpu() -> None:
+    """HPU silicon test: DirectSramQsaPrefill.build_comp_summary_blocks matches PyTorch FP32 mean->BF16."""
+    if not _hpu_silicon_available():
+        pytest.skip("HPU silicon not available")
+    from vllm_gaudi.ops import hpu_direct
+    from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
+
+    if not hpu_direct.is_available():
+        pytest.skip("hpu_direct C++ extension not available")
+    ext = hpu_direct.load_direct_ext()
+    if ext is None:
+        pytest.skip("_vllm_qwen4_direct extension not built")
+
+    import torch.nn.functional as F
+
+    device = torch.device("hpu")
+    hpu_direct.configure_scal_env(force=False)
+    _ = torch.empty((1,), dtype=torch.uint8, device=device)
+    torch.manual_seed(20261226)
+    ptr = lambda t: int(hpu_direct.tensor_device_ptr(t))
+    rt = hpu_direct.get_runtime()
+    qsa_pf = ext.DirectSramQsaPrefill(rt, str(hpu_direct.kernel_build_dir()))
+
+    n_blks = 96
+    n_blks_p1 = n_blks + 1
+    # Non-contiguous physical blocks spanning > 24 TPC cores, leaving ~44 blocks untouched (incl. 0 and n_blks)
+    phys_blks = [b for b in range(1, n_blks) if (b % 2 == 1) or (b in (4, 16, 40, 64, 88))]
+    phys_set = set(phys_blks)
+    untouched = [b for b in range(n_blks_p1) if b not in phys_set]
+
+    raw_layers = [
+        (torch.randn((n_blks_p1, 32, 128), dtype=torch.bfloat16) * 0.75).contiguous()
+        for _ in range(2)
+    ]
+    packed_layers = [
+        qtpc.pack_qsa_comp_cache(raw).to(device=device).contiguous()
+        for raw in raw_layers
+    ]
+
+    for n_subs in (4, 2):
+        sum_layers = [
+            torch.zeros((n_blks_p1, n_subs, 128), dtype=torch.bfloat16, device=device)
+            for _ in range(2)
+        ]
+        layer_specs = [
+            (ptr(packed_layers[i]), ptr(sum_layers[i]), n_blks_p1)
+            for i in range(2)
+        ]
+        torch.hpu.synchronize()
+
+        # Empty phys_blks must be a clean no-op
+        qsa_pf.build_comp_summary_blocks(layer_specs, [], n_subs)
+        torch.hpu.synchronize()
+        for sl in sum_layers:
+            assert torch.all(sl.cpu() == 0)
+
+        qsa_pf.build_comp_summary_blocks(layer_specs, phys_blks, n_subs)
+        torch.hpu.synchronize()
+
+        g_per_sub = 32 // n_subs
+        for i in range(2):
+            got = sum_layers[i].cpu()
+            assert torch.isfinite(got).all()
+            assert torch.all(got[untouched] == 0), f"Untouched blocks modified (layer={i}, n_subs={n_subs})"
+
+            got_sel = got[phys_blks]
+            ref_sel = (
+                raw_layers[i][phys_blks]
+                .float()
+                .view(len(phys_blks), n_subs, g_per_sub, 128)
+                .mean(dim=2)
+                .to(torch.bfloat16)
+            )
+            max_abs = float((got_sel.float() - ref_sel.float()).abs().max().item())
+            cos = float(
+                F.cosine_similarity(
+                    got_sel.float().reshape(-1), ref_sel.float().reshape(-1), dim=0
+                ).item()
+            )
+            assert max_abs <= 1.5e-2, f"layer={i} n_subs={n_subs}: max_abs={max_abs}"
+            assert cos > 0.99999, f"layer={i} n_subs={n_subs}: cos={cos}"
+
+
+def test_direct_qsa_hier_decode_e2e_hpu() -> None:
+    """HPU silicon E2E test for P3-A 2-level hierarchical QSA Decode Indexer + compress summary update."""
+    if not _hpu_silicon_available():
+        pytest.skip("HPU silicon not available")
+    from vllm_gaudi.ops import hpu_direct
+    from vllm_gaudi.ops import hpu_qwen4_tpc as qtpc
+
+    if not hpu_direct.is_available():
+        pytest.skip("hpu_direct C++ extension not available")
+    ext = hpu_direct.load_direct_ext()
+    if ext is None:
+        pytest.skip("_vllm_qwen4_direct extension not built")
+
+    import torch.nn.functional as F
+
+    device = torch.device("hpu")
+    hpu_direct.configure_scal_env(force=False)
+    _ = torch.empty((1,), dtype=torch.uint8, device=device)
+    torch.manual_seed(20261226)
+    ptr = lambda t: int(hpu_direct.tensor_device_ptr(t))
+    rt = hpu_direct.get_runtime()
+    kdir = str(hpu_direct.kernel_build_dir())
+
+    vocab_size = 256
+    block_size = 128
+    num_kv_blocks = 2100  # 0=null, 1..2048=bg, 2049=needle, 2050..2053=per-req tails, 2100=dead sink
+    num_blks_p1 = num_kv_blocks + 1
+    num_kv_slots = num_kv_blocks * block_size
+    max_pos = 270336  # 2112 * 128 > 2048 * 128
+    num_ring_slots = 32
+    phys_needle = 2049
+    b_needle = 1337
+    tail_base = 2050
+    keep: list[torch.Tensor] = []
+
+    def _alloc_f8(
+        shape: tuple[int, ...], scale: float = 0.05, w_scale: float = 1.0 / 64.0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bf = (
+            (torch.randn(shape, dtype=torch.float32) * scale)
+            .clamp(-1.0, 1.0)
+            .to(device=device, dtype=torch.bfloat16)
+        )
+        w_f8 = bf.to(torch.float8_e4m3fn).contiguous()
+        w_sc = torch.full((shape[0],), w_scale, dtype=torch.float32, device=device)
+        keep.extend([w_f8, w_sc])
+        return w_f8, w_sc
+
+    def _make_hc(has_inj: bool) -> object:
+        hc_w = ext.DirectHcWeights()
+        nw = torch.ones((8192,), dtype=torch.bfloat16, device=device)
+        w_di, s_di = _alloc_f8((320, 8192), 0.02)
+        if not has_inj:
+            s_di[256:].zero_()
+        else:
+            s_di[260:].zero_()
+        w_up, s_up = _alloc_f8((8192, 256), 0.02)
+        negk = (s_up * -184.6649652337873).to(torch.bfloat16).contiguous()
+        keep.extend([nw, negk])
+        hc_w.norm_w_p1 = ptr(nw)
+        hc_w.w_di_fp8 = ptr(w_di)
+        hc_w.w_di_sc = ptr(s_di)
+        hc_w.w_up_fp8 = ptr(w_up)
+        hc_w.w_up_sc = ptr(s_up)
+        hc_w.w_up_sc_negk_bf = ptr(negk)
+        return hc_w
+
+    # Synthesize 1-QSA-layer DirectQwen4DecodeEngine weights (BF16 KV for zero FP8 quantization noise)
+    w_qi, s_qi = _alloc_f8((9856, 2048), 0.03)
+    w_qo, s_qo = _alloc_f8((2048, 4096), 0.08, w_scale=1.0 / 8.0)
+    qn = torch.zeros((256,), dtype=torch.bfloat16, device=device)
+    kn = torch.zeros((256,), dtype=torch.bfloat16, device=device)
+    iqn = torch.zeros((128,), dtype=torch.bfloat16, device=device)
+    ikn = torch.zeros((128,), dtype=torch.bfloat16, device=device)
+    w_rs, s_rs = _alloc_f8((1408, 2048), 0.02)
+    s_rs[1281:].zero_()
+    w_dn, s_dn = _alloc_f8((2048, 512), 0.02)
+    w13 = (
+        (torch.randn((16, 2048, 1024), dtype=torch.bfloat16, device=device) * 0.02)
+        .repeat(16, 1, 1)
+        .to(torch.float8_e4m3fn)
+        .contiguous()
+    )
+    s13 = torch.full((256, 1024), 1.0 / 64.0, dtype=torch.float32, device=device)
+    s13_bf = s13.to(torch.bfloat16).contiguous()
+    w2 = (
+        (torch.randn((16, 512, 2048), dtype=torch.bfloat16, device=device) * 0.02)
+        .repeat(16, 1, 1)
+        .to(torch.float8_e4m3fn)
+        .contiguous()
+    )
+    s2 = torch.full((256, 2048), 1.0 / 64.0, dtype=torch.float32, device=device)
+    s2_bf = s2.to(torch.bfloat16).contiguous()
+    embed_w = (torch.randn((vocab_size, 2048), dtype=torch.bfloat16, device=device) * 0.1).contiguous()
+    w_lm, s_lm = _alloc_f8((vocab_size, 2048), 0.03)
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64.0))
+    freqs = torch.outer(torch.arange(max_pos, dtype=torch.float32), inv_freq)
+    cos_sin = torch.cat([torch.cos(freqs), torch.sin(freqs)], dim=-1).to(device=device).contiguous()
+    keep.extend([qn, kn, iqn, ikn, w13, s13, s13_bf, w2, s2, s2_bf, embed_w, cos_sin])
+
+    # KV, Layout-B compressed keys, sub4/sub2 summaries, and raw/pos rings
+    qsa_kc = (torch.randn((num_kv_slots, 2, 256), dtype=torch.bfloat16, device=device) * 0.1).contiguous()
+    qsa_vc = (torch.randn((num_kv_slots, 2, 256), dtype=torch.bfloat16, device=device) * 0.05).contiguous()
+
+    # Plant distinctive needle K/V in phys_needle (unrotated dims 64..255 ensure strong alignment regardless of sign)
+    k_dir = torch.zeros((2, 256), dtype=torch.bfloat16)
+    k_dir[:, 64::2] = 4.0
+    k_dir[:, 65::2] = -4.0
+    k_needle = torch.empty((block_size, 2, 256), dtype=torch.bfloat16)
+    k_needle[0::2] = k_dir
+    k_needle[1::2] = -k_dir
+    qsa_kc[phys_needle * block_size : (phys_needle + 1) * block_size].copy_(k_needle.to(device))
+
+    v_needle = torch.empty((block_size, 2, 256), dtype=torch.bfloat16)
+    v_needle[:, :, 0::2] = 4.0
+    v_needle[:, :, 1::2] = -4.0
+    qsa_vc[phys_needle * block_size : (phys_needle + 1) * block_size].copy_(v_needle.to(device))
+
+    # Align req 3's tail block (tail_base+3) with req 0's tail block (tail_base+0)
+    qsa_kc[(tail_base + 3) * block_size : (tail_base + 4) * block_size].copy_(
+        qsa_kc[tail_base * block_size : (tail_base + 1) * block_size]
+    )
+    qsa_vc[(tail_base + 3) * block_size : (tail_base + 4) * block_size].copy_(
+        qsa_vc[tail_base * block_size : (tail_base + 1) * block_size]
+    )
+
+    comp_raw = (torch.randn((num_blks_p1, 32, 128), dtype=torch.bfloat16) * 0.05).contiguous()
+    comp_raw[0].zero_()
+    comp_raw[num_kv_blocks].zero_()
+    # Plant needle compressed keys on unrotated dims 64..127 so BOTH sub4_mean and sub2_mean summaries
+    # preserve +/-needle_dir with zero cancellation and rank #1 after pinned blocks for any q_idx sign.
+    needle_idx_dir = torch.zeros((128,), dtype=torch.bfloat16)
+    needle_idx_dir[64:96] = 6.0
+    needle_idx_dir[96:128] = -6.0
+    comp_raw[phys_needle, 0:16, :] = needle_idx_dir
+    comp_raw[phys_needle, 16:32, :] = -needle_idx_dir
+    comp_raw[tail_base + 3].copy_(comp_raw[tail_base])
+
+    qsa_comp = qtpc.pack_qsa_comp_cache(comp_raw).to(device=device).contiguous()
+    qsa_sum4 = torch.zeros((num_blks_p1, 4, 128), dtype=torch.bfloat16, device=device)
+    qsa_sum2 = torch.zeros((num_blks_p1, 2, 128), dtype=torch.bfloat16, device=device)
+    qsa_rk = (torch.randn((num_ring_slots, 4, 128), dtype=torch.bfloat16, device=device) * 0.1).contiguous()
+    qsa_rp = torch.full((num_ring_slots, 4, 3), 2047 * block_size + 124, dtype=torch.int32, device=device)
+    qsa_rk[4].copy_(qsa_rk[1])
+    qsa_rp[4].copy_(qsa_rp[1])
+    keep.extend([qsa_kc, qsa_vc, qsa_comp, qsa_sum4, qsa_sum2, qsa_rk, qsa_rp])
+
+    # Build initial sub4_mean and sub2_mean summary caches on HPU across all active physical blocks
+    qsa_pf = ext.DirectSramQsaPrefill(rt, kdir)
+    all_valid_blks = list(range(1, num_kv_blocks))
+    torch.hpu.synchronize()
+    qsa_pf.build_comp_summary_blocks([(ptr(qsa_comp), ptr(qsa_sum4), num_blks_p1)], all_valid_blks, 4)
+    qsa_pf.build_comp_summary_blocks([(ptr(qsa_comp), ptr(qsa_sum2), num_blks_p1)], all_valid_blks, 2)
+    torch.hpu.synchronize()
+
+    # Snapshot mutable tail blocks & ring slots so every comparison run starts bit-identically
+    init_rk = qsa_rk.clone()
+    init_rp = qsa_rp.clone()
+    init_tail_kc = qsa_kc[tail_base * block_size : (tail_base + 4) * block_size].clone()
+    init_tail_vc = qsa_vc[tail_base * block_size : (tail_base + 4) * block_size].clone()
+    init_tail_comp = qsa_comp[tail_base : tail_base + 4].clone()
+    init_tail_sum4 = qsa_sum4[tail_base : tail_base + 4].clone()
+    init_tail_sum2 = qsa_sum2[tail_base : tail_base + 4].clone()
+
+    def _restore_mutable() -> None:
+        qsa_rk.copy_(init_rk)
+        qsa_rp.copy_(init_rp)
+        qsa_kc[tail_base * block_size : (tail_base + 4) * block_size].copy_(init_tail_kc)
+        qsa_vc[tail_base * block_size : (tail_base + 4) * block_size].copy_(init_tail_vc)
+        qsa_comp[tail_base : tail_base + 4].copy_(init_tail_comp)
+        qsa_sum4[tail_base : tail_base + 4].copy_(init_tail_sum4)
+        qsa_sum2[tail_base : tail_base + 4].copy_(init_tail_sum2)
+
+    attn_hc = _make_hc(True)
+    mlp_hc = _make_hc(True)
+    final_hc = _make_hc(False)
+
+    def _make_engine(
+        hier_on: bool, subs: int, cand_blks: int, min_blks: int, sum_t: torch.Tensor | None
+    ) -> object:
+        lw = ext.DirectLayerWeights()
+        lw.is_qsa = True
+        lw.attn_hc = attn_hc
+        lw.mlp_hc = mlp_hc
+        lw.qsa_w_qkv_idx_fp8 = ptr(w_qi)
+        lw.qsa_w_qkv_idx_sc = ptr(s_qi)
+        lw.qsa_w_o_fp8 = ptr(w_qo)
+        lw.qsa_w_o_sc = ptr(s_qo)
+        lw.qsa_q_norm_w = ptr(qn)
+        lw.qsa_k_norm_w = ptr(kn)
+        lw.qsa_idx_qn_w = ptr(iqn)
+        lw.qsa_idx_kn_w = ptr(ikn)
+        lw.qsa_key_cache = ptr(qsa_kc)
+        lw.qsa_value_cache = ptr(qsa_vc)
+        lw.qsa_comp_cache = ptr(qsa_comp)
+        lw.qsa_comp_summary = ptr(sum_t) if (hier_on and sum_t is not None) else 0
+        lw.qsa_raw_ring = ptr(qsa_rk)
+        lw.qsa_pos_ring = ptr(qsa_rp)
+        lw.qsa_num_kv_slots = num_kv_slots
+        lw.qsa_num_blks_p1 = num_blks_p1
+        lw.qsa_num_ring_slots = num_ring_slots
+        lw.qsa_kv_is_fp8 = False
+        lw.moe_w_rt_se_fp8 = ptr(w_rs)
+        lw.moe_w_rt_se_sc = ptr(s_rs)
+        lw.moe_w_se_dn_fp8 = ptr(w_dn)
+        lw.moe_w_se_dn_sc = ptr(s_dn)
+        lw.moe_w13_fp8_t = ptr(w13)
+        lw.moe_w13_sc = ptr(s13)
+        lw.moe_w13_sc_bf = ptr(s13_bf)
+        lw.moe_w2_fp8_t = ptr(w2)
+        lw.moe_w2_sc = ptr(s2)
+        lw.moe_w2_sc_bf = ptr(s2_bf)
+
+        cfg = ext.DirectQwen4ModelConfig()
+        cfg.num_layers = 1
+        cfg.vocab_size = vocab_size
+        cfg.max_pos = max_pos
+        cfg.mrope_sec_h = 11
+        cfg.mrope_sec_w = 10
+        cfg.rms_norm_eps = 1e-6
+        cfg.fp8_max = 224.0
+        cfg.qsa_hier_index = hier_on
+        cfg.qsa_hier_subs = subs
+        cfg.qsa_hier_cand_blks = cand_blks
+        cfg.qsa_hier_min_blks = min_blks
+        cfg.embed_tokens = ptr(embed_w)
+        cfg.cos_sin_cache = ptr(cos_sin)
+        cfg.final_hc = final_hc
+        cfg.lm_head_fp8 = ptr(w_lm)
+        cfg.lm_head_sc = ptr(s_lm)
+        cfg.layers = [lw]
+        return ext.DirectQwen4DecodeEngine(rt, kdir, cfg)
+
+    # 3 engines fit cleanly inside the 24 MiB DirectRuntime persistent hbm_shared arena (~19.9 MiB)
+    # while covering 1-level baseline, sub4_mean (cand=384), and sub2_mean (cand=256) at min_blks=512.
+    eng_1lvl = _make_engine(False, 4, 384, 512, None)
+    eng_sub4 = _make_engine(True, 4, 384, 512, qsa_sum4)
+    eng_sub2 = _make_engine(True, 2, 256, 512, qsa_sum2)
+
+    def _run_step(
+        eng: object,
+        B: int,
+        V: int,
+        max_blks: int,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        qsa_bt: torch.Tensor,
+        qsa_lpos: torch.Tensor,
+        qsa_load_slots: torch.Tensor,
+        qsa_store_slots: torch.Tensor,
+        *,
+        restore: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if restore:
+            _restore_mutable()
+        M = B * V
+        sample_out = torch.empty((M, 2048), dtype=torch.bfloat16, device=device)
+        logits_out = torch.empty((M, vocab_size), dtype=torch.bfloat16, device=device)
+        args = ext.DirectDecodeStepArgs()
+        args.B = B
+        args.V = V
+        args.max_blks = max_blks
+        args.qsa_bt_stride = max_blks
+        args.num_gdn_groups = 1
+        args.is_mrope3 = False
+        args.use_inputs_embeds = False
+        args.return_multi_hidden = False
+        args.input_ids = ptr(input_ids)
+        args.positions = ptr(positions)
+        args.slot_mapping = ptr(slot_mapping)
+        args.qsa_bt = ptr(qsa_bt)
+        args.qsa_lpos = ptr(qsa_lpos)
+        args.qsa_load_slots = ptr(qsa_load_slots)
+        args.qsa_store_slots = ptr(qsa_store_slots)
+        args.sample_hidden_out = ptr(sample_out)
+        args.logits_out = ptr(logits_out)
+        eng.mark_sram_weights_dirty()
+        torch.hpu.synchronize()
+        eng.run_target_step(args)
+        torch.hpu.synchronize()
+        return sample_out.cpu(), logits_out.cpu()
+
+    def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
+        return float(
+            F.cosine_similarity(a.float().reshape(-1), b.float().reshape(-1), dim=0).item()
+        )
+
+    # ------------------------------------------------------------------
+    # 1. Below threshold (max_blks=128 < min_blks=512): BIT-EXACT parity
+    # ------------------------------------------------------------------
+    for B, V in ((1, 3), (4, 3)):
+        M = B * V
+        max_blks = 128
+        bt_cpu = torch.zeros((B, max_blks), dtype=torch.int32)
+        lpos_cpu = torch.zeros((B, V), dtype=torch.int32)
+        slots_cpu = torch.zeros((B, V), dtype=torch.int32)
+        for b in range(B):
+            bt_cpu[b, : max_blks - 1] = torch.arange(1, max_blks, dtype=torch.int32)
+            bt_cpu[b, max_blks - 1] = tail_base + b
+            for v in range(V):
+                lpos_cpu[b, v] = (max_blks - 1) * block_size + 10 + v
+                slots_cpu[b, v] = (tail_base + b) * block_size + 10 + v
+        ids_h = (torch.arange(M, dtype=torch.int32) % vocab_size).to(device).contiguous()
+        pos_h = lpos_cpu.reshape(-1).to(device).contiguous()
+        slot_h = slots_cpu.reshape(-1).to(device).contiguous()
+        bt_h = bt_cpu.to(device).contiguous()
+        lpos_h = lpos_cpu.to(device).contiguous()
+        load_h = torch.arange(1, B + 1, dtype=torch.int32, device=device)
+        store_h = torch.arange(5, 5 + M, dtype=torch.int32, device=device)
+
+        h_ref, l_ref = _run_step(eng_1lvl, B, V, max_blks, ids_h, pos_h, slot_h, bt_h, lpos_h, load_h, store_h)
+        h_s4, l_s4 = _run_step(eng_sub4, B, V, max_blks, ids_h, pos_h, slot_h, bt_h, lpos_h, load_h, store_h)
+        h_s2, l_s2 = _run_step(eng_sub2, B, V, max_blks, ids_h, pos_h, slot_h, bt_h, lpos_h, load_h, store_h)
+
+        assert torch.isfinite(h_ref).all() and torch.isfinite(l_ref).all()
+        assert torch.equal(h_s4, h_ref), f"Below-threshold sub4 hidden mismatch (B={B}, V={V})"
+        assert torch.equal(l_s4, l_ref), f"Below-threshold sub4 logits mismatch (B={B}, V={V})"
+        assert torch.equal(h_s2, h_ref), f"Below-threshold sub2 hidden mismatch (B={B}, V={V})"
+        assert torch.equal(l_s2, l_ref), f"Below-threshold sub2 logits mismatch (B={B}, V={V})"
+
+    # ------------------------------------------------------------------
+    # 2. Above threshold (max_blks=2048 >= 512): B=1, V=3 with needle
+    # ------------------------------------------------------------------
+    B, V, max_blks = 1, 3, 2048
+    bt_cpu = torch.zeros((B, max_blks), dtype=torch.int32)
+    bt_cpu[0, : max_blks - 1] = torch.arange(1, max_blks, dtype=torch.int32)
+    bt_cpu[0, b_needle] = phys_needle
+    bt_cpu[0, max_blks - 1] = tail_base
+    lpos_cpu = torch.tensor([[2047 * block_size + 10 + v for v in range(V)]], dtype=torch.int32)
+    slots_cpu = torch.tensor([[tail_base * block_size + 10 + v for v in range(V)]], dtype=torch.int32)
+    ids_h = torch.tensor([11, 22, 33], dtype=torch.int32, device=device)
+    pos_h = lpos_cpu.reshape(-1).to(device).contiguous()
+    slot_h = slots_cpu.reshape(-1).to(device).contiguous()
+    bt_h = bt_cpu.to(device).contiguous()
+    lpos_h = lpos_cpu.to(device).contiguous()
+    load_h = torch.tensor([1], dtype=torch.int32, device=device)
+    store_h = torch.arange(5, 5 + V, dtype=torch.int32, device=device)
+
+    h_ref, l_ref = _run_step(eng_1lvl, B, V, max_blks, ids_h, pos_h, slot_h, bt_h, lpos_h, load_h, store_h)
+    for tag, eng in (("sub4_c384", eng_sub4), ("sub2_c256", eng_sub2)):
+        h_hi, l_hi = _run_step(eng, B, V, max_blks, ids_h, pos_h, slot_h, bt_h, lpos_h, load_h, store_h)
+        assert torch.isfinite(h_hi).all() and torch.isfinite(l_hi).all()
+        assert _cos(h_hi, h_ref) > 0.99, f"B=1 V=3 {tag} hidden cos={_cos(h_hi, h_ref)}"
+        assert _cos(l_hi, l_ref) > 0.99, f"B=1 V=3 {tag} logits cos={_cos(l_hi, l_ref)}"
+
+    # ------------------------------------------------------------------
+    # 3. Above threshold mixed-length B=4, V=3 & V=4:
+    #    req 0: 2048 blks (act_blk > cand_k, background only)
+    #    req 1:  128 blks (act_blk <= cand_k)
+    #    req 2:    8 blks (vis_l <= 512 dense fast path)
+    #    req 3: 2048 blks (same inputs/bg as req 0 + needle at b_needle=1337)
+    # ------------------------------------------------------------------
+    for V in (3, 4):
+        B, max_blks = 4, 2048
+        M = B * V
+        req_blks = (2048, 128, 8, 2048)
+        bt_cpu = torch.zeros((B, max_blks), dtype=torch.int32)
+        lpos_cpu = torch.zeros((B, V), dtype=torch.int32)
+        slots_cpu = torch.zeros((B, V), dtype=torch.int32)
+        ids_cpu = torch.zeros((B, V), dtype=torch.int32)
+        for b, n_b in enumerate(req_blks):
+            bt_cpu[b, : n_b - 1] = torch.arange(1, n_b, dtype=torch.int32)
+            bt_cpu[b, n_b - 1] = tail_base + b
+            for v in range(V):
+                lpos_cpu[b, v] = (n_b - 1) * block_size + 10 + v
+                slots_cpu[b, v] = (tail_base + b) * block_size + 10 + v
+                ids_cpu[b, v] = (17 * (0 if b == 3 else b) + 3 * v + 5) % vocab_size
+        bt_cpu[3, b_needle] = phys_needle
+
+        ids_h = ids_cpu.reshape(-1).to(device).contiguous()
+        pos_h = lpos_cpu.reshape(-1).to(device).contiguous()
+        slot_h = slots_cpu.reshape(-1).to(device).contiguous()
+        bt_h = bt_cpu.to(device).contiguous()
+        lpos_h = lpos_cpu.to(device).contiguous()
+        load_h = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)
+        store_h = torch.arange(5, 5 + M, dtype=torch.int32, device=device)
+
+        h_ref, l_ref = _run_step(eng_1lvl, B, V, max_blks, ids_h, pos_h, slot_h, bt_h, lpos_h, load_h, store_h)
+        h_ref_v = h_ref.view(B, V, 2048)
+        l_ref_v = l_ref.view(B, V, vocab_size)
+        assert torch.isfinite(h_ref).all() and torch.isfinite(l_ref).all()
+        # Non-vacuous check: planted needle at b_needle materially changes req 3 vs req 0 in 1-level exact
+        ref_needle_delta = float((h_ref_v[3].float() - h_ref_v[0].float()).abs().max().item())
+        assert ref_needle_delta > 0.1, f"Planted needle had negligible effect in 1-level ref: {ref_needle_delta}"
+
+        for tag, eng in (("sub4_c384", eng_sub4), ("sub2_c256", eng_sub2)):
+            h_hi, l_hi = _run_step(eng, B, V, max_blks, ids_h, pos_h, slot_h, bt_h, lpos_h, load_h, store_h)
+            assert torch.isfinite(h_hi).all() and torch.isfinite(l_hi).all()
+            h_hi_v = h_hi.view(B, V, 2048)
+            l_hi_v = l_hi.view(B, V, vocab_size)
+
+            # Req 2 (8 blks, vis_l <= 512 dense fast path)
+            assert _cos(h_hi_v[2], h_ref_v[2]) > 0.9999, f"V={V} {tag} dense req2 cos={_cos(h_hi_v[2], h_ref_v[2])}"
+            assert _cos(l_hi_v[2], l_ref_v[2]) > 0.9999, f"V={V} {tag} dense req2 logits cos"
+
+            # Req 1 (128 blks <= cand_k: all active blocks passed to Stage 2)
+            assert _cos(h_hi_v[1], h_ref_v[1]) > 0.999, f"V={V} {tag} req1 cos={_cos(h_hi_v[1], h_ref_v[1])}"
+            assert _cos(l_hi_v[1], l_ref_v[1]) > 0.999, f"V={V} {tag} req1 logits cos"
+
+            # Req 3 (2048 blks + needle at b_needle=1337): high parity vs 1-level AND strong needle retrieval
+            assert _cos(h_hi_v[3], h_ref_v[3]) > 0.99, f"V={V} {tag} needle req3 cos={_cos(h_hi_v[3], h_ref_v[3])}"
+            assert _cos(l_hi_v[3], l_ref_v[3]) > 0.99, f"V={V} {tag} needle req3 logits cos"
+            hi_needle_delta = float((h_hi_v[3].float() - h_hi_v[0].float()).abs().max().item())
+            assert hi_needle_delta > 0.1, f"V={V} {tag} missed needle block: delta={hi_needle_delta}"
+
+    # ------------------------------------------------------------------
+    # 4. direct_qsa_compress crossing p % 128 == 127 (g_in_blk == 31)
+    #    accurately updates _comp_summary_cache[phys] vs PyTorch ref
+    # ------------------------------------------------------------------
+    bt_b_cpu = torch.zeros((1, 2048), dtype=torch.int32)
+    bt_b_cpu[0, :2047] = torch.arange(1, 2048, dtype=torch.int32)
+    bt_b_cpu[0, 2047] = tail_base
+    bt_b_h = bt_b_cpu.to(device).contiguous()
+    ids_b_h = torch.tensor([3, 7, 15], dtype=torch.int32, device=device)
+    load_b_h = torch.tensor([1], dtype=torch.int32, device=device)
+    store_b_h = torch.tensor([5, 6, 7], dtype=torch.int32, device=device)
+
+    for n_subs, eng, sum_t in ((4, eng_sub4, qsa_sum4), (2, eng_sub2, qsa_sum2)):
+        # 4a. Non-boundary step (ends at p % 128 == 126): summary must stay untouched
+        _restore_mutable()
+        sum_t[tail_base].fill_(-77.0)
+        lpos_nb = torch.tensor([[2047 * block_size + 124, 2047 * block_size + 125, 2047 * block_size + 126]], dtype=torch.int32)
+        slots_nb = torch.tensor([[tail_base * block_size + 124, tail_base * block_size + 125, tail_base * block_size + 126]], dtype=torch.int32)
+        _run_step(
+            eng, 1, 3, 2048, ids_b_h,
+            lpos_nb.reshape(-1).to(device).contiguous(),
+            slots_nb.reshape(-1).to(device).contiguous(),
+            bt_b_h, lpos_nb.to(device).contiguous(), load_b_h, store_b_h,
+            restore=False,
+        )
+        assert torch.all(sum_t[tail_base].cpu() == -77.0), f"n_subs={n_subs}: summary overwritten before g_in_blk==31"
+
+        # 4b. Boundary step (crosses p % 128 == 127 -> g_in_blk == 31): summary must match PyTorch FP32 mean->BF16
+        _restore_mutable()
+        sum_t[tail_base].fill_(-77.0)
+        lpos_bd = torch.tensor([[2047 * block_size + 125, 2047 * block_size + 126, 2047 * block_size + 127]], dtype=torch.int32)
+        slots_bd = torch.tensor([[tail_base * block_size + 125, tail_base * block_size + 126, tail_base * block_size + 127]], dtype=torch.int32)
+        h_bd, l_bd = _run_step(
+            eng, 1, 3, 2048, ids_b_h,
+            lpos_bd.reshape(-1).to(device).contiguous(),
+            slots_bd.reshape(-1).to(device).contiguous(),
+            bt_b_h, lpos_bd.to(device).contiguous(), load_b_h, store_b_h,
+            restore=False,
+        )
+        assert torch.isfinite(h_bd).all() and torch.isfinite(l_bd).all()
+
+        got_sum = sum_t[tail_base].cpu()
+        assert torch.isfinite(got_sum).all()
+        assert float((got_sum.float() + 77.0).abs().max().item()) > 1.0, (
+            f"n_subs={n_subs}: summary not updated at p % 128 == 127"
+        )
+        unpacked_tail = qtpc.unpack_qsa_comp_cache(qsa_comp[tail_base : tail_base + 1].cpu())[0]
+        ref_sum = (
+            unpacked_tail.float()
+            .view(n_subs, 32 // n_subs, 128)
+            .mean(dim=1)
+            .to(torch.bfloat16)
+        )
+        max_abs = float((got_sum.float() - ref_sum.float()).abs().max().item())
+        cos = _cos(got_sum, ref_sum)
+        assert max_abs <= 1.5e-2, f"compress boundary n_subs={n_subs}: max_abs={max_abs}"
+        assert cos > 0.99999, f"compress boundary n_subs={n_subs}: cos={cos}"
+
+
+
 
 
 

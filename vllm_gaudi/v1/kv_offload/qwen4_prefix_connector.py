@@ -533,6 +533,8 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
         self._rec_specs: list[tuple[int, int, int, int]] = []  # (base_ptr, row_stride, row_bytes, gid)
         self._rec_offsets: list[int] = []
         self._ckpt_total_bytes: int = 0
+        self._comp_summary_layer_specs: list[tuple[int, int, int]] = []
+        self._comp_summary_subs: int = 0
         self._worker_kblks_per_sblk: int = 1
         self._worker_handshake: Qwen4PrefixHandshakeMetadata | None = None
         self._pending_worker_meta: Qwen4PrefixWorkerMetadata | None = None
@@ -719,6 +721,8 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
                     d.num_rows = int(t.shape[0])
             return d
 
+        comp_summary_layer_specs: list[tuple[int, int, int]] = []
+        comp_summary_subs = 0
         for sa, _ in qsa_layers:
             if (
                 sa._key_cache is None
@@ -733,6 +737,25 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
             kv_descs.append(_make_kv_desc(sa._value_cache, is_slot_indexed=True))
             kv_descs.append(_make_kv_desc(sa.indexer._compressed_key_cache, is_slot_indexed=False))
             kv_descs.append(_make_kv_desc(sa._kv_block_scales, is_slot_indexed=False))
+            comp_sum = getattr(sa.indexer, "_comp_summary_cache", None)
+            subs_i = int(getattr(sa.indexer, "_comp_summary_subs", 0))
+            if comp_sum is not None and subs_i in (2, 4):
+                if not comp_sum.is_contiguous():
+                    raise RuntimeError("Qwen4SparsePrefixConnector: non-contiguous _comp_summary_cache")
+                comp_summary_layer_specs.append((
+                    int(tensor_device_ptr(sa.indexer._compressed_key_cache)),
+                    int(tensor_device_ptr(comp_sum)),
+                    int(sa.indexer._compressed_key_cache.shape[0]),
+                ))
+                if comp_summary_subs == 0:
+                    comp_summary_subs = subs_i
+                elif comp_summary_subs != subs_i:
+                    raise RuntimeError(
+                        f"Qwen4SparsePrefixConnector: mismatched _comp_summary_subs "
+                        f"({comp_summary_subs} vs {subs_i})"
+                    )
+        self._comp_summary_layer_specs = comp_summary_layer_specs
+        self._comp_summary_subs = comp_summary_subs
 
         # 2. Collect all recurrent state slices (30L GDN conv+ssm + 1L PLE conv+hist + 10L/11L QSA rings),
         #    256B-aligned per slice so DirectQwen4PrefillEngine TPC vector stores write directly in-flight!
@@ -2767,14 +2790,39 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
             adapter.decode_engine.wait_all_async()
         torch.hpu.synchronize()
 
+        qsa_prefill = (
+            getattr(adapter, "qsa_prefill", None)
+            if (
+                adapter is not None
+                and self._comp_summary_layer_specs
+                and self._comp_summary_subs in (2, 4)
+            )
+            else None
+        )
+        can_build_summary = (
+            qsa_prefill is not None
+            and hasattr(qsa_prefill, "build_comp_summary_blocks")
+        )
+
         t0 = time.perf_counter()
+        restored_kblks: list[int] = []
+        restored_seen: set[int] = set()
         for op in meta.loads:
             dst_kblks = self._expand_sblks_to_kblks(op.dst_sblk_ids, op.num_kblks)
+            kv_restored = False
             if op.kv_tier == "L1" and op.src_sblk_ids is not None:
                 src_kblks = self._expand_sblks_to_kblks(op.src_sblk_ids, op.num_kblks)
                 self._xfer.edma_copy_kv_blocks(src_kblks, dst_kblks)
+                kv_restored = True
             elif op.kv_tier == "L2" and op.l2_kv_slots is not None:
                 self._xfer.l2_load_kv_blocks(op.l2_kv_slots, dst_kblks)
+                kv_restored = True
+
+            if kv_restored and can_build_summary:
+                for kb in dst_kblks:
+                    if kb >= 0 and kb not in restored_seen:
+                        restored_seen.add(kb)
+                        restored_kblks.append(kb)
 
             dst_rec_addrs, rec_sizes = self._active_rec_addrs_for_req(op.req_id)
             if op.ckpt_tier == "L1" and op.ckpt_slot >= 0 and self._l1_ckpt_pool is not None:
@@ -2787,6 +2835,13 @@ class Qwen4SparsePrefixConnector(KVConnectorBase_V1, SupportsHMA):
                     self._xfer.edma_copy_slices(dst_rec_addrs, prom_rec_addrs, rec_sizes)
 
             self._worker_completed_loads.append(op.req_id)
+
+        if restored_kblks and can_build_summary:
+            qsa_prefill.build_comp_summary_blocks(
+                self._comp_summary_layer_specs,
+                restored_kblks,
+                self._comp_summary_subs,
+            )
 
         self._worker_load_ms = (time.perf_counter() - t0) * 1000.0
 

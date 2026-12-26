@@ -39,6 +39,10 @@ if TYPE_CHECKING:
     VLLM_QWEN4_QSA_PREFILL_MODE: str = "tilemax"
     VLLM_QWEN4_QSA_TILEMAX_QTILE: int = 128
     VLLM_QWEN4_QSA_TILEMAX_MSEL: int = 768
+    VLLM_QWEN4_QSA_HIER_INDEX: bool = False
+    VLLM_QWEN4_QSA_HIER_MODE: str = "sub4_mean"
+    VLLM_QWEN4_QSA_HIER_CAND_BLKS: int = 384
+    VLLM_QWEN4_QSA_HIER_MIN_BLKS: int = 1024
     VLLM_QWEN4_MOE_TRANSPOSED: bool = True
     VLLM_QWEN4_MOE_SINGLE_STAGE: bool = False
     VLLM_QWEN4_PREFILL_CHAIN: bool = True
@@ -224,6 +228,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_QWEN4_QSA_TILEMAX_MSEL":
     lambda: int(os.environ.get("VLLM_QWEN4_QSA_TILEMAX_MSEL", "768")),
 
+    # Opt-in 2-level hierarchical QSA indexer (P3): maintains flat sub-block mean
+    # summaries ("sub4_mean": 4x8 compressed groups = 1024 B/blk; "sub2_mean":
+    # 2x16 = 512 B/blk) for coarse-to-fine long-context block screening.
+    "VLLM_QWEN4_QSA_HIER_INDEX":
+    lambda: os.environ.get("VLLM_QWEN4_QSA_HIER_INDEX", "0").strip().lower() in ("1", "true"),
+    "VLLM_QWEN4_QSA_HIER_MODE":
+    lambda: (
+        m if (m := os.environ.get("VLLM_QWEN4_QSA_HIER_MODE", "sub2_mean").strip().lower())
+        in ("sub4_mean", "sub2_mean") else "sub2_mean"
+    ),
+    "VLLM_QWEN4_QSA_HIER_CAND_BLKS":
+    lambda: int(os.environ.get("VLLM_QWEN4_QSA_HIER_CAND_BLKS", "256")),
+    "VLLM_QWEN4_QSA_HIER_MIN_BLKS":
+    lambda: int(os.environ.get("VLLM_QWEN4_QSA_HIER_MIN_BLKS", "1024")),
+
     # Transpose Qwen4 FP8 routed MoE weights in-place to [E, K, N] at load (0 extra HBM)
     # for 24-TPC outer-product SW_L0CS deduplicated decode kernels and trans_B=False prefill.
     "VLLM_QWEN4_MOE_TRANSPOSED":
@@ -274,6 +293,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
 }
 
 # end-env-vars-definition
+
+
+def parse_qwen4_qsa_hier_config() -> tuple[bool, str, int, int, int]:
+    """Return ``(enabled, mode, hier_subs, cand_blks, min_blks)`` for Qwen4 QSA hierarchical indexing."""
+    enabled = bool(environment_variables["VLLM_QWEN4_QSA_HIER_INDEX"]())
+    mode = str(environment_variables["VLLM_QWEN4_QSA_HIER_MODE"]())
+    hier_subs = 2 if mode == "sub2_mean" else 4
+    raw_cand = int(environment_variables["VLLM_QWEN4_QSA_HIER_CAND_BLKS"]())
+    cand_blks = max(64, min(512, ((raw_cand + 63) // 64) * 64))
+    raw_min = int(environment_variables["VLLM_QWEN4_QSA_HIER_MIN_BLKS"]())
+    min_blks = max(64, raw_min)
+    return enabled, mode, hier_subs, cand_blks, min_blks
 
 
 def __getattr__(name: str):

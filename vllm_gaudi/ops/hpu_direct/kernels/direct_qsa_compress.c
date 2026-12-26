@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Strictly 0-LUT Direct QSA Decode 4-Token Raw-Key Ring Update + Mean + GemmaRMSNorm +
-// NeoX RoPE64 + In-Place Layout-B comp_cache & raw_ring/pos_ring Update!
+// NeoX RoPE64 + In-Place Layout-B comp_cache & raw_ring/pos_ring Update (+ P3-A comp_summary)!
 // Eliminates BOTH hardware LUT usage AND the separate 10x QSA state scatter TPC launch!
+// VLM footprint: 8 KiB (<= 80 KiB), strictly 0 VPU LUTs!
 #include "direct_common.h"
+
+__local__ uint64 qc_blk_vlm[32];  // 8 KiB VLM: zero-hazard g_in_blk==31 Layout-B unpack -> comp_summary
 
 static inline float64 qc_swap64(float64 x) {
     return v_f32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 0, 1, D_W_ALL_DG, 0);
@@ -33,12 +36,154 @@ static inline void qc_patch_dg8_inplace(
     }
 }
 
+static inline void qc_patch_dg8_vlm_and_store(
+    uint64 dg_vec, int c_base, int target_phys,
+    bool64 m_lo, bool64 m_hi, tensor comp_cache) {
+    #pragma loop_unroll(1)
+    for (int j = 0; j < 8; ++j) {
+        const int c = c_base + j;
+        const int i0 = 2 * j;
+        const int i1 = 2 * j + 1;
+        unsigned int b0 = (unsigned int)((i0 & 7) | ((i0 & 8) << 2) | 0x80);
+        unsigned int b1 = (unsigned int)((i1 & 7) | ((i1 & 8) << 2) | 0x80);
+        uint64 p01 = (uint64)v_f32_shuffle_b((float64)dg_vec, (uchar256)(uint64)(b0 * 0x01010101u), 0, 0);
+        uint64 p23 = (uint64)v_f32_shuffle_b((float64)dg_vec, (uchar256)(uint64)(b1 * 0x01010101u), 0, 0);
+        uint64 blk_u = (uint64)v_bf16_ld_tnsr_b((int5){0, c, target_phys, 0, 0}, comp_cache);
+        blk_u = v_u32_mov_vb(p01, 0, blk_u, m_lo, 0);
+        blk_u = v_u32_mov_vb(p23, 0, blk_u, m_hi, 0);
+        qc_blk_vlm[c] = blk_u;
+        v_bf16_st_tnsr((int5){0, c, target_phys, 0, 0}, comp_cache, (bfloat128)blk_u);
+    }
+}
+
+static inline void qc_unpack_and_write_summary(
+    tensor comp_summary, int phys, int n_subs, uint64 lane_u) {
+    const uint64 l8 = lane_u & 7u;
+    const uint64 grp_bit = (lane_u & 8u) << 2;
+    const uchar256 m_x1 = (uchar256)((((l8 ^ 1u) | grp_bit | 0x80u)) * 0x01010101u);
+    const uchar256 m_x2 = (uchar256)((((l8 ^ 2u) | grp_bit | 0x80u)) * 0x01010101u);
+    const uchar256 m_x4 = (uchar256)((((l8 ^ 4u) | grp_bit | 0x80u)) * 0x01010101u);
+    const uchar256 m_x8 = (uchar256)(((l8 | (grp_bit ^ 0x20u) | 0x80u)) * 0x01010101u);
+    const uint64 l16 = lane_u & 15u;
+    const uchar256 m_il_lo = (uchar256)((((l16 >> 1) | 0x80u)) * 0x01010101u);
+    const uchar256 m_il_hi = (uchar256)((((l16 >> 1) | 0xA0u)) * 0x01010101u);
+
+    const bool64 b_odd1  = v_u32_cmp_neq_b(lane_u & 1u,  0u, 0, (bool64){0}, 1, 0);
+    const bool64 b_odd2  = v_u32_cmp_neq_b(lane_u & 2u,  0u, 0, (bool64){0}, 1, 0);
+    const bool64 b_odd4  = v_u32_cmp_neq_b(lane_u & 4u,  0u, 0, (bool64){0}, 1, 0);
+    const bool64 b_odd8  = v_u32_cmp_neq_b(lane_u & 8u,  0u, 0, (bool64){0}, 1, 0);
+    const bool64 b_odd16 = v_u32_cmp_neq_b(lane_u & 16u, 0u, 0, (bool64){0}, 1, 0);
+
+    // Stage 1 (stride 1): 2x2 transpose
+    #pragma loop_unroll(1)
+    for (int i = 0; i < 32; i += 2) {
+        float64 a = (float64)qc_blk_vlm[i];
+        float64 b = (float64)qc_blk_vlm[i + 1];
+        float64 ax = v_f32_shuffle_b(a, m_x1, 0, 0);
+        float64 bx = v_f32_shuffle_b(b, m_x1, 0, 0);
+        qc_blk_vlm[i]     = (uint64)v_f32_mov_vb(bx, 0, a, b_odd1, 0);
+        qc_blk_vlm[i + 1] = (uint64)v_f32_mov_vb(b,  0, ax, b_odd1, 0);
+    }
+    // Stage 2 (stride 2): 4x4 transpose
+    #pragma loop_unroll(1)
+    for (int i = 0; i < 32; i += 4) {
+        for (int j = 0; j < 2; ++j) {
+            float64 a = (float64)qc_blk_vlm[i + j];
+            float64 b = (float64)qc_blk_vlm[i + j + 2];
+            float64 ax = v_f32_shuffle_b(a, m_x2, 0, 0);
+            float64 bx = v_f32_shuffle_b(b, m_x2, 0, 0);
+            qc_blk_vlm[i + j]     = (uint64)v_f32_mov_vb(bx, 0, a, b_odd2, 0);
+            qc_blk_vlm[i + j + 2] = (uint64)v_f32_mov_vb(b,  0, ax, b_odd2, 0);
+        }
+    }
+    // Stage 3 (stride 4): 8x8 transpose
+    #pragma loop_unroll(1)
+    for (int i = 0; i < 32; i += 8) {
+        #pragma loop_unroll(1)
+        for (int j = 0; j < 4; ++j) {
+            float64 a = (float64)qc_blk_vlm[i + j];
+            float64 b = (float64)qc_blk_vlm[i + j + 4];
+            float64 ax = v_f32_shuffle_b(a, m_x4, 0, 0);
+            float64 bx = v_f32_shuffle_b(b, m_x4, 0, 0);
+            qc_blk_vlm[i + j]     = (uint64)v_f32_mov_vb(bx, 0, a, b_odd4, 0);
+            qc_blk_vlm[i + j + 4] = (uint64)v_f32_mov_vb(b,  0, ax, b_odd4, 0);
+        }
+    }
+    // Stage 4 (stride 8): 16x16 transpose
+    #pragma loop_unroll(1)
+    for (int i = 0; i < 32; i += 16) {
+        #pragma loop_unroll(1)
+        for (int j = 0; j < 8; ++j) {
+            float64 a = (float64)qc_blk_vlm[i + j];
+            float64 b = (float64)qc_blk_vlm[i + j + 8];
+            float64 ax = v_f32_shuffle_b(a, m_x8, 0, 0);
+            float64 bx = v_f32_shuffle_b(b, m_x8, 0, 0);
+            qc_blk_vlm[i + j]     = (uint64)v_f32_mov_vb(bx, 0, a, b_odd8, 0);
+            qc_blk_vlm[i + j + 8] = (uint64)v_f32_mov_vb(b,  0, ax, b_odd8, 0);
+        }
+    }
+    // Stage 5 (stride 16): 32x32 transpose + [lo0..31, hi0..31] interleave -> flat bfloat128 rows
+    #pragma loop_unroll(1)
+    for (int j = 0; j < 16; ++j) {
+        float64 a = (float64)qc_blk_vlm[j];
+        float64 b = (float64)qc_blk_vlm[j + 16];
+        float64 ax = v_f32_mov_dual_group_all_b(a, 0xffffffff, 1, 0, 3, 2, D_W_ALL_DG, 0);
+        float64 bx = v_f32_mov_dual_group_all_b(b, 0xffffffff, 1, 0, 3, 2, D_W_ALL_DG, 0);
+        float64 r0 = v_f32_mov_vb(bx, 0, a,  b_odd16, 0);  // g = j
+        float64 r1 = v_f32_mov_vb(b,  0, ax, b_odd16, 0);  // g = j + 16
+        {
+            float64 ev = v_f32_mov_dual_group_all_b(r0, 0xffffffff, 0, 0, 1, 1, D_W_ALL_DG, 0);
+            float64 od = v_f32_mov_dual_group_all_b(r0, 0xffffffff, 2, 2, 3, 3, D_W_ALL_DG, 0);
+            float64 ev_sw = v_f32_shuffle_b(ev, m_x8, 0, 0);
+            float64 od_sw = v_f32_shuffle_b(od, m_x8, 0, 0);
+            float64 ca = v_f32_mov_vb(od_sw, 0, ev, b_odd8, 0);
+            float64 cb = v_f32_mov_vb(od,    0, ev_sw, b_odd8, 0);
+            float64 comb = v_f32_mov_vb(cb, 0, ca, b_odd16, 0);
+            float64 out_lo = v_f32_shuffle_b(comb, m_il_lo, 0, 0);
+            float64 out_hi = v_f32_shuffle_b(comb, m_il_hi, 0, 0);
+            qc_blk_vlm[j] = (uint64)v_f32_mov_vb(out_hi, 0, out_lo, b_odd1, 0);
+        }
+        {
+            float64 ev = v_f32_mov_dual_group_all_b(r1, 0xffffffff, 0, 0, 1, 1, D_W_ALL_DG, 0);
+            float64 od = v_f32_mov_dual_group_all_b(r1, 0xffffffff, 2, 2, 3, 3, D_W_ALL_DG, 0);
+            float64 ev_sw = v_f32_shuffle_b(ev, m_x8, 0, 0);
+            float64 od_sw = v_f32_shuffle_b(od, m_x8, 0, 0);
+            float64 ca = v_f32_mov_vb(od_sw, 0, ev, b_odd8, 0);
+            float64 cb = v_f32_mov_vb(od,    0, ev_sw, b_odd8, 0);
+            float64 comb = v_f32_mov_vb(cb, 0, ca, b_odd16, 0);
+            float64 out_lo = v_f32_shuffle_b(comb, m_il_lo, 0, 0);
+            float64 out_hi = v_f32_shuffle_b(comb, m_il_hi, 0, 0);
+            qc_blk_vlm[j + 16] = (uint64)v_f32_mov_vb(out_hi, 0, out_lo, b_odd1, 0);
+        }
+    }
+
+    const int g_per_sub = (n_subs == 2) ? 16 : 8;
+    const float64 v_inv = (n_subs == 2) ? (float64)0.0625f : (float64)0.125f;
+    const bfloat128 zbf = {0};
+    #pragma loop_unroll(1)
+    for (int s = 0; s < n_subs; ++s) {
+        const int g0 = s * g_per_sub;
+        float64 sum_lo = (float64)0.0f;
+        float64 sum_hi = (float64)0.0f;
+        #pragma loop_unroll(1)
+        for (int k = 0; k < g_per_sub; ++k) {
+            float128 vf = v_convert_bf16_to_f32_all_b(
+                (bfloat128)qc_blk_vlm[g0 + k], 0, (float128){0}, 1, 0);
+            sum_lo = sum_lo + vf.v1;
+            sum_hi = sum_hi + vf.v2;
+        }
+        bfloat128 out_bf = v_convert_f32_to_bf16_all_b(
+            (float128){sum_lo * v_inv, sum_hi * v_inv}, SW_RHNE, zbf, 1, 0);
+        v_bf16_st_tnsr((int5){0, s, phys, 0, 0}, comp_summary, out_bf);
+    }
+}
+
 void main(tensor raw_k, tensor logical_pos, tensor mrope_pos, tensor qsa_bt,
           tensor load_slots, tensor store_slots,
           tensor raw_ring, tensor pos_ring, tensor k_norm_w, tensor cos_sin_cache,
-          tensor comp_cache,
+          tensor comp_cache, tensor comp_summary,
           int bsz, int seq_len, int max_blks, int num_slots, int num_blks_p1, int max_pos,
-          int mrope_sec_h, int mrope_sec_w, float eps) {
+          int mrope_sec_h, int mrope_sec_w, float eps, int n_subs) {
     const int5 begin = get_index_space_offset();
     const int5 end = begin + get_index_space_size();
     const int dead_blk = num_blks_p1 - 1;
@@ -153,10 +298,20 @@ void main(tensor raw_k, tensor logical_pos, tensor mrope_pos, tensor qsa_bt,
                         uint64 dg1 = v_u32_mov_dual_group_all_b(comp_u, 0xffffffff, 1, 1, 1, 1, D_W_ALL_DG, 0);
                         uint64 dg2 = v_u32_mov_dual_group_all_b(comp_u, 0xffffffff, 2, 2, 2, 2, D_W_ALL_DG, 0);
                         uint64 dg3 = v_u32_mov_dual_group_all_b(comp_u, 0xffffffff, 3, 3, 3, 3, D_W_ALL_DG, 0);
-                        qc_patch_dg8_inplace(dg0,  0, phys, m_lo, m_hi, comp_cache);
-                        qc_patch_dg8_inplace(dg1,  8, phys, m_lo, m_hi, comp_cache);
-                        qc_patch_dg8_inplace(dg2, 16, phys, m_lo, m_hi, comp_cache);
-                        qc_patch_dg8_inplace(dg3, 24, phys, m_lo, m_hi, comp_cache);
+                        if (g_in_blk == 31 && (n_subs == 2 || n_subs == 4)) {
+                            // Zero-hazard single-pass load-patch-store into VLM + comp_cache,
+                            // then unpack all 32 completed groups in-place -> comp_summary!
+                            qc_patch_dg8_vlm_and_store(dg0,  0, phys, m_lo, m_hi, comp_cache);
+                            qc_patch_dg8_vlm_and_store(dg1,  8, phys, m_lo, m_hi, comp_cache);
+                            qc_patch_dg8_vlm_and_store(dg2, 16, phys, m_lo, m_hi, comp_cache);
+                            qc_patch_dg8_vlm_and_store(dg3, 24, phys, m_lo, m_hi, comp_cache);
+                            qc_unpack_and_write_summary(comp_summary, phys, n_subs, as_uint64(lane_i));
+                        } else {
+                            qc_patch_dg8_inplace(dg0,  0, phys, m_lo, m_hi, comp_cache);
+                            qc_patch_dg8_inplace(dg1,  8, phys, m_lo, m_hi, comp_cache);
+                            qc_patch_dg8_inplace(dg2, 16, phys, m_lo, m_hi, comp_cache);
+                            qc_patch_dg8_inplace(dg3, 24, phys, m_lo, m_hi, comp_cache);
+                        }
                     }
                 }
             }

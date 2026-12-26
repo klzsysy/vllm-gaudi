@@ -1170,8 +1170,9 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
+            {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
         };
-        la0.srfs = {T, sh_trash, 0u, 0u, 0u, 0u, 0u, 0u, 0u, f2u(3.0f / 240.0f)};
+        la0.srfs = {T, sh_trash, 0u, 0u, 0u, 0u, 0u, 0u, 0u, f2u(3.0f / 240.0f), 0u, 0u};
         la0.grid_size = {24u, 1, 1, 1, 1};
         la0.num_cores = 24;
         la0.split_dim = 0;
@@ -1199,6 +1200,14 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
         const uint32_t last_blk = (seq.lpos_start + seq.tok_len - 1u) >> 7;
         const uint32_t n_blks = last_blk - first_blk + 1u;
 
+        const uint32_t sum_subs =
+            (cfg_.qsa_hier_index && lw.qsa_comp_summary != 0ull &&
+             (cfg_.qsa_hier_subs == 2u || cfg_.qsa_hier_subs == 4u))
+                ? cfg_.qsa_hier_subs
+                : 0u;
+        const uint64_t sum_addr = sum_subs ? lw.qsa_comp_summary : lw.qsa_comp_cache;
+        const uint32_t sum_dim1 = sum_subs ? sum_subs : 1u;
+
         TpcKernelLaunch lcp;
         lcp.kernel_addr = k_qsa_glue_;
         lcp.tensors = {
@@ -1213,6 +1222,7 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
+            {sum_addr, TpcDtype::BF16, {128, sum_dim1, lw.qsa_num_blks_p1, 1, 1}, {}, 3, 0, true},
         };
         const bool defer_st = (seq.has_init && seq.qsa_load_slot > 0u &&
                                seq.qsa_load_slot == seq.qsa_store_slot &&
@@ -1223,7 +1233,7 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
         const uint32_t p8 = (cfg_.mrope_sec_h & 0xFFu) | ((cfg_.mrope_sec_w & 0xFFu) << 8) |
                             (defer_st ? (1u << 16) : 0u);
         lcp.srfs = {seq.tok_offset, seq.tok_len, seq.lpos_start, seq.max_blks,
-                    p4, p5, lw.qsa_num_blks_p1, p7, 4u, f2u(cfg_.rms_norm_eps), p8};
+                    p4, p5, lw.qsa_num_blks_p1, p7, 4u, f2u(cfg_.rms_norm_eps), p8, sum_subs};
         const uint32_t m4_grid = defer_st ? n_blks : (n_blks + 1u);
         lcp.grid_size = {m4_grid, 1, 1, 1, 1};
         lcp.num_cores = std::min(24u, m4_grid);
@@ -1233,6 +1243,7 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
         if (defer_st) {
           TpcKernelLaunch lst = lcp;
           lst.srfs[8] = 6u;
+          lst.srfs[11] = 0u;
           lst.grid_size = {1u, 1, 1, 1, 1};
           lst.num_cores = 1;
           tk_prev = p.add_tpc_grid(lst, {tk_prev});
@@ -1248,6 +1259,7 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
           lqs.srfs[4] = 0u;
           lqs.srfs[5] = 0u | (1u << 16);  // store_slot=0, num_ring_slots=1
           lqs.srfs[8] = 6u;
+          lqs.srfs[11] = 0u;
           lqs.grid_size = {1u, 1, 1, 1, 1};
           lqs.num_cores = 1;
           tk_prev = p.add_tpc_grid(lqs, {tk_prev});
@@ -1352,8 +1364,9 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
           {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
           {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
           {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
+          {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
       };
-      lm.srfs = {n_tiles, m_sel, seq.max_blks, kv_grps, 0u, 0u, 0u, 0u, 5u, 0u};
+      lm.srfs = {n_tiles, m_sel, seq.max_blks, kv_grps, 0u, 0u, 0u, 0u, 5u, 0u, 0u, 0u};
       lm.grid_size = {n_tiles, 1, 1, 1, 1};
       lm.num_cores = std::min(24u, n_tiles);
       lm.split_dim = 0;
@@ -1423,8 +1436,9 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
             {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
+            {hm_.h_dummy, TpcDtype::BF16, {128, 1, 1, 1, 1}, {}, 2},
         };
-        lg.srfs = {seq.tok_offset, seq.tok_len, 1u, 0u, 0u, 0u, 0u, 0u, 3u, f2u(cfg_.fp8_max)};
+        lg.srfs = {seq.tok_offset, seq.tok_len, 1u, 0u, 0u, 0u, 0u, 0u, 3u, f2u(cfg_.fp8_max), 0u, 0u};
         lg.grid_size = {seq.tok_len, 1, 1, 1, 1};
         lg.num_cores = 24;
         lg.split_dim = 0;

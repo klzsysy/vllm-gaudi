@@ -108,6 +108,13 @@ class DirectSramQsaPrefill {
       const std::vector<int32_t>& phys_blks,
       float fp8_max = 224.0f);
 
+  // Single-CCB 24-TPC multi-layer rebuild of _comp_summary_cache from Layout-B comp_cache.
+  //   layer_specs: per QSA layer {comp_cache_addr, comp_summary_addr, num_blks_p1}
+  void build_comp_summary_blocks(
+      const std::vector<std::array<uint64_t, 3>>& layer_specs,
+      const std::vector<int32_t>& phys_blks,
+      uint32_t n_subs);
+
  private:
   DirectRuntime& rt_;
   uint64_t k_idx_gather_kc_ = 0;
@@ -121,6 +128,7 @@ class DirectSramQsaPrefill {
   uint64_t k_sdpa_online_acc_ = 0;
   uint64_t k_sdpa_online_acc_blk_ = 0;
   uint64_t k_qsa_kv_fp8_blk_ = 0;
+  uint64_t k_qsa_build_summary_ = 0;
 
   // Cached MME programs (prewarmed once -> 0 ms cold compile!)
   const MmeGemmProgram* p_idx_16_ = nullptr;   // [8192, 128]  @ [768, 128]^T BF16->BF16

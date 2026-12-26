@@ -58,6 +58,7 @@ struct DirectLayerWeights {
   uint64_t qsa_key_cache = 0;      // [num_kv_blocks * block_size, 2, 256] BF16 (zero-copy PyTorch HBM!)
   uint64_t qsa_value_cache = 0;    // [num_kv_blocks * block_size, 2, 256] BF16
   uint64_t qsa_comp_cache = 0;     // [num_kv_blocks + 1, 32, 128] BF16 (Layout-B packed!)
+  uint64_t qsa_comp_summary = 0;   // [qsa_num_blks_p1, qsa_hier_subs, 128] BF16 flat sub-block means (0 = disabled)
   uint64_t qsa_raw_ring = 0;       // [num_slots, 4, 128] BF16
   uint64_t qsa_pos_ring = 0;       // [num_slots, 4, 3] INT32
   uint32_t qsa_num_kv_slots = 0;   // num_kv_blocks * block_size
@@ -136,6 +137,10 @@ struct DirectQwen4ModelConfig {
   uint32_t mrope_sec_w = 10;
   float rms_norm_eps = 1e-6f;
   float fp8_max = 224.0f;
+  bool qsa_hier_index = false;
+  uint32_t qsa_hier_subs = 2;
+  uint32_t qsa_hier_cand_blks = 256;
+  uint32_t qsa_hier_min_blks = 1024;
 
   uint64_t embed_tokens = 0;       // [vocab_size, 2048] BF16
   uint64_t cos_sin_cache = 0;      // [max_pos, 64] FP32
@@ -445,6 +450,13 @@ class DirectQwen4DecodeEngine {
     uint64_t s_qsa_ml = 0;            // [24, 8, 2] FP32 (1.5 KiB)
     uint64_t s_qsa_alpha = 0;         // [24, 8] FP32 (768 B)
 
+    // 2-level hierarchical QSA Decode Indexer scratch (safely aliased over s_qsa_v[0], 6 MiB,
+    // starting at qsa_sdpa_base + 6 MiB -> strictly disjoint from s_idx_q and all pre-SDPA
+    // scratch at qsa_sdpa_base + [0..1.54 MiB), s_q_rope/s_gate/s_sel_gids, and strictly before SDPA!)
+    uint64_t s_hier_coarse_scores = 0;  // [12, 8192] FP32 (384 KiB)
+    uint64_t s_hier_cand_blks = 0;      // [12, 512] INT32 (24 KiB)
+    uint64_t s_hier_fine_scores = 0;    // [12, 4, 16384] FP32 (3.0 MiB)
+
     // Cached lm_head ping-pong scratch (2 x [64, 32768] BF16 = 8 MiB, aliased over blk_base)
     uint64_t s_lm_y[2] = {0, 0};
 
@@ -661,6 +673,10 @@ class DirectQwen4DecodeEngine {
   uint64_t k_qsa_idx_s1_ = 0;
   uint64_t k_qsa_idx_s1r_ = 0;
   uint64_t k_qsa_idx_s2_ = 0;
+  uint64_t k_qsa_hier_s1_ = 0;
+  uint64_t k_qsa_hier_s1_topk_ = 0;
+  uint64_t k_qsa_hier_s2_ = 0;
+  uint64_t k_qsa_hier_s2_topk_ = 0;
   uint64_t k_moe_router_ = 0;
   uint64_t k_moe_plan256_ = 0;
   uint64_t k_moe_w13_t_ = 0;

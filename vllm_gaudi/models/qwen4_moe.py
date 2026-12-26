@@ -4017,6 +4017,8 @@ class HpuQSAIndexer(nn.Module):
 
         # Lazily allocated once KV cache & GDN state sizes are known.
         self._compressed_key_cache: torch.Tensor | None = None  # [num_blocks+1, gpb, D] (Layout B) or [(num_blocks+1)*gpb, D]
+        self._comp_summary_cache: torch.Tensor | None = None    # [num_blocks+1, hier_subs, D] BF16 flat sub-block means
+        self._comp_summary_subs: int = 0
         self._raw_key_ring: torch.Tensor | None = None          # [num_slots, ratio, D]
         self._rope_pos_ring: torch.Tensor | None = None         # [num_slots, ratio, 3]
         self._groups_per_block: int = 32
@@ -4083,7 +4085,38 @@ class HpuQSAIndexer(nn.Module):
                     dtype=dtype,
                     device=device,
                 )
+            from vllm_gaudi import envs as hpu_envs
+
+            hier_on, _, n_subs, _, _ = hpu_envs.parse_qwen4_qsa_hier_config()
+            direct_enabled = bool(hpu_envs.VLLM_QWEN4_DIRECT_ENGINE)
+            if direct_enabled and hier_on:
+                try:
+                    from vllm_gaudi.ops import hpu_direct as _hpu_direct
+                    direct_enabled = bool(_hpu_direct.is_available())
+                except Exception:
+                    direct_enabled = False
+            if hier_on and direct_enabled:
+                if (
+                    self._comp_summary_cache is None
+                    or self._comp_summary_cache.ndim != 3
+                    or self._comp_summary_cache.shape[0] < need_blocks
+                    or self._comp_summary_cache.shape[1] != n_subs
+                    or self._comp_summary_cache.shape[2] != self.index_head_dim
+                    or self._comp_summary_cache.dtype != torch.bfloat16
+                    or self._comp_summary_cache.device != device
+                ):
+                    self._comp_summary_cache = torch.zeros(
+                        (need_blocks, n_subs, self.index_head_dim),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                self._comp_summary_subs = n_subs
+            else:
+                self._comp_summary_cache = None
+                self._comp_summary_subs = 0
         else:
+            self._comp_summary_cache = None
+            self._comp_summary_subs = 0
             # Extra terminal block acts as dead sink for incomplete/pad writes.
             total_group_slots = (num_kv_blocks + 1) * gpb
             if (
@@ -9190,7 +9223,21 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
                     n_kv_slots = int(self_attn_pf._key_cache.shape[0])
                     ql_list = q_lens_cpu.reshape(-1).tolist()
                     cl_list = ctx_lens_cpu.reshape(-1).tolist()
+                    idx_pf = self_attn_pf.indexer
+                    comp_cache_t = getattr(idx_pf, "_compressed_key_cache", None)
+                    comp_summary_t = getattr(idx_pf, "_comp_summary_cache", None)
+                    comp_subs = int(getattr(idx_pf, "_comp_summary_subs", 0))
+                    can_build_summary = (
+                        comp_cache_t is not None
+                        and comp_summary_t is not None
+                        and comp_subs in (2, 4)
+                        and hasattr(adapter.qsa_prefill, "build_comp_summary_blocks")
+                    )
+                    comp_n_blks_p1 = int(comp_cache_t.shape[0]) if can_build_summary else 0
                     torch.hpu.synchronize()
+                    bt_cpu_rows = bt_i32.detach().cpu().tolist() if can_build_summary else None
+                    summary_phys_blks: list[int] = []
+                    summary_seen: set[int] = set()
                     for bi in range(min(int(bsz), len(ql_list), len(cl_list))):
                         ql_i = int(ql_list[bi])
                         if ql_i <= 0:
@@ -9219,6 +9266,28 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
                             tid_i,
                             n_tail,
                             224.0,
+                        )
+                        if can_build_summary and bt_cpu_rows is not None and bi < len(bt_cpu_rows):
+                            blk_lo = cl_i // int(block_size)
+                            blk_hi = min((cl_i + ql_i) // int(block_size), max_blks_bt)
+                            if blk_lo < blk_hi:
+                                row_bt = bt_cpu_rows[bi]
+                                for b_col in range(blk_lo, blk_hi):
+                                    pblk = int(row_bt[b_col])
+                                    if 0 < pblk < comp_n_blks_p1 - 1 and pblk not in summary_seen:
+                                        summary_seen.add(pblk)
+                                        summary_phys_blks.append(pblk)
+                    if can_build_summary and summary_phys_blks:
+                        adapter.qsa_prefill.build_comp_summary_blocks(
+                            [
+                                (
+                                    int(_hpu_ptr(comp_cache_t)),
+                                    int(_hpu_ptr(comp_summary_t)),
+                                    comp_n_blks_p1,
+                                )
+                            ],
+                            summary_phys_blks,
+                            comp_subs,
                         )
                 else:
                     dead_slot = self_attn_pf._key_cache.shape[0] - 1
@@ -9298,6 +9367,20 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
                 bsc_ptr = int(_hpu_ptr(self_attn_pf._kv_block_scales))
                 n_blks_p1 = int(self_attn_pf._kv_block_scales.shape[0])
                 n_kv_slots = int(self_attn_pf._key_cache.shape[0])
+                idx_pf = self_attn_pf.indexer
+                comp_cache_t = getattr(idx_pf, "_compressed_key_cache", None)
+                comp_summary_t = getattr(idx_pf, "_comp_summary_cache", None)
+                comp_subs = int(getattr(idx_pf, "_comp_summary_subs", 0))
+                can_build_summary = (
+                    comp_cache_t is not None
+                    and comp_summary_t is not None
+                    and comp_subs in (2, 4)
+                    and hasattr(adapter.qsa_prefill, "build_comp_summary_blocks")
+                )
+                comp_ptr = int(_hpu_ptr(comp_cache_t)) if can_build_summary else 0
+                sum_ptr = int(_hpu_ptr(comp_summary_t)) if can_build_summary else 0
+                comp_n_blks_p1 = int(comp_cache_t.shape[0]) if can_build_summary else 0
+                bt_cpu_rows: list[list[int]] | None = None
 
             hc_dim = int(mtp_model.hc_count) * int(mtp_model.hidden_size)
             ids_flat = input_ids.reshape(-1)
@@ -9462,6 +9545,27 @@ class HpuQwen4MoeMTP(nn.Module, SupportsPP, HpuQwen4MoeMixtureOfExperts):
                             n_tail,
                             224.0,
                         )
+                        if can_build_summary:
+                            if bt_cpu_rows is None:
+                                bt_cpu_rows = bt_i32.detach().cpu().tolist()
+                            lpos_c = cl_i + c_off
+                            blk_lo = lpos_c // int(block_size)
+                            blk_hi = min((lpos_c + c_len) // int(block_size), max_blks_bt)
+                            if blk_lo < blk_hi and bi < len(bt_cpu_rows):
+                                row_bt = bt_cpu_rows[bi]
+                                chunk_phys: list[int] = []
+                                chunk_seen: set[int] = set()
+                                for b_col in range(blk_lo, blk_hi):
+                                    pblk = int(row_bt[b_col])
+                                    if 0 < pblk < comp_n_blks_p1 - 1 and pblk not in chunk_seen:
+                                        chunk_seen.add(pblk)
+                                        chunk_phys.append(pblk)
+                                if chunk_phys:
+                                    adapter.qsa_prefill.build_comp_summary_blocks(
+                                        [(comp_ptr, sum_ptr, comp_n_blks_p1)],
+                                        chunk_phys,
+                                        comp_subs,
+                                    )
                         del k_c, v_c
                     elif use_unified_fp8_kv:
                         dead_slot = self_attn_pf._key_cache.shape[0] - 1

@@ -342,7 +342,9 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
            py::arg("num_kv_slots"), py::arg("req_tail_id"),
            py::arg("num_tail_slots"), py::arg("fp8_max") = 224.0f)
       .def("seal_open_tail_blocks", &DirectSramQsaPrefill::seal_open_tail_blocks,
-           py::arg("layer_specs"), py::arg("phys_blks"), py::arg("fp8_max") = 224.0f);
+           py::arg("layer_specs"), py::arg("phys_blks"), py::arg("fp8_max") = 224.0f)
+      .def("build_comp_summary_blocks", &DirectSramQsaPrefill::build_comp_summary_blocks,
+           py::arg("layer_specs"), py::arg("phys_blks"), py::arg("n_subs"));
 
   py::class_<DirectDenseRunStats>(m, "DirectDenseRunStats")
       .def_readonly("build_us", &DirectDenseRunStats::build_us)
@@ -440,6 +442,7 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
       .def_readwrite("qsa_key_cache", &DirectLayerWeights::qsa_key_cache)
       .def_readwrite("qsa_value_cache", &DirectLayerWeights::qsa_value_cache)
       .def_readwrite("qsa_comp_cache", &DirectLayerWeights::qsa_comp_cache)
+      .def_readwrite("qsa_comp_summary", &DirectLayerWeights::qsa_comp_summary)
       .def_readwrite("qsa_raw_ring", &DirectLayerWeights::qsa_raw_ring)
       .def_readwrite("qsa_pos_ring", &DirectLayerWeights::qsa_pos_ring)
       .def_readwrite("qsa_num_kv_slots", &DirectLayerWeights::qsa_num_kv_slots)
@@ -514,6 +517,10 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
       .def_readwrite("mrope_sec_w", &DirectQwen4ModelConfig::mrope_sec_w)
       .def_readwrite("rms_norm_eps", &DirectQwen4ModelConfig::rms_norm_eps)
       .def_readwrite("fp8_max", &DirectQwen4ModelConfig::fp8_max)
+      .def_readwrite("qsa_hier_index", &DirectQwen4ModelConfig::qsa_hier_index)
+      .def_readwrite("qsa_hier_subs", &DirectQwen4ModelConfig::qsa_hier_subs)
+      .def_readwrite("qsa_hier_cand_blks", &DirectQwen4ModelConfig::qsa_hier_cand_blks)
+      .def_readwrite("qsa_hier_min_blks", &DirectQwen4ModelConfig::qsa_hier_min_blks)
       .def_readwrite("embed_tokens", &DirectQwen4ModelConfig::embed_tokens)
       .def_readwrite("cos_sin_cache", &DirectQwen4ModelConfig::cos_sin_cache)
       .def_readwrite("final_hc", &DirectQwen4ModelConfig::final_hc)

@@ -2060,7 +2060,10 @@ def test_bug6_2_l2_only_mtp_ring_zeroing_address_substitution(monkeypatch):
     import vllm_gaudi.ops.hpu_direct as hpu_direct
 
     monkeypatch.setattr(hpu_direct, "tensor_device_ptr", lambda t: int(t.data_ptr()))
-    monkeypatch.setattr(torch, "hpu", SimpleNamespace(synchronize=lambda: None), raising=False)
+    if hasattr(torch, "hpu"):
+        monkeypatch.setattr(torch.hpu, "synchronize", lambda: None)
+    else:
+        monkeypatch.setattr(torch, "hpu", SimpleNamespace(synchronize=lambda: None, Stream=object), raising=False)
 
     vllm_cfg = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(kv_connector=QWEN4_SPARSE_PREFIX_CONNECTOR_NAME)
@@ -2759,7 +2762,10 @@ def test_p2_f2_mid_snap_stage_saturated_nonblocking_and_zero_l2_leak(monkeypatch
     monkeypatch.delenv("VLLM_QWEN4_PREFIX_L2_THP", raising=False)
 
     monkeypatch.setattr(hpu_direct, "tensor_device_ptr", lambda t: int(t.data_ptr()))
-    monkeypatch.setattr(torch, "hpu", SimpleNamespace(synchronize=lambda: None), raising=False)
+    if hasattr(torch, "hpu"):
+        monkeypatch.setattr(torch.hpu, "synchronize", lambda: None)
+    else:
+        monkeypatch.setattr(torch, "hpu", SimpleNamespace(synchronize=lambda: None, Stream=object), raising=False)
 
     # Scheduler side: exhaust all L1 ckpt slots so a mid-chunk save gets l1_ckpt_slot == -1
     kv_mgr = _FakeKVCacheManager(num_blocks=8, sched_block_size=512)
@@ -2871,7 +2877,10 @@ def test_p2_f2_mid_snap_stage_saturated_nonblocking_and_zero_l2_leak(monkeypatch
 
 def test_p2_f2_chunk_end_bg_inflight_skips_sync_l2_save_and_releases_slots(monkeypatch):
     """P2-F2: Chunk-end l1_ckpt_slot==-1 with bg_inflight>0 skips sync l2_save_recurrent without L2 leak."""
-    monkeypatch.setattr(torch, "hpu", SimpleNamespace(synchronize=lambda: None), raising=False)
+    if hasattr(torch, "hpu"):
+        monkeypatch.setattr(torch.hpu, "synchronize", lambda: None)
+    else:
+        monkeypatch.setattr(torch, "hpu", SimpleNamespace(synchronize=lambda: None, Stream=object), raising=False)
 
     kv_mgr = _FakeKVCacheManager(num_blocks=8, sched_block_size=512)
     sched = _make_sched_connector(
@@ -2969,4 +2978,202 @@ def test_p2_f2_chunk_end_bg_inflight_skips_sync_l2_save_and_releases_slots(monke
     assert xfer_idle.sync_rec_calls == 1
     assert xfer_idle.async_calls == 1
     assert wmeta_idle.failed_l2_entry_ids == []
+
+
+def test_p3a_option_b_prefix_restore_rebuilds_comp_summary_without_l2_bloat(monkeypatch):
+    """P3-A Option B: _comp_summary_cache adds 0 kv_descs/L2 bytes and rebuilds on-HPU after L1/L2 restore."""
+    import vllm_gaudi.ops.hpu_direct as hpu_direct
+    from vllm_gaudi.models.qwen4_moe import (
+        HpuQwen4MoeForCausalLM,
+        HpuQwen4MoeModel,
+        HpuQwen4MoeQSAAttention,
+    )
+    from vllm_gaudi.v1.kv_offload.qwen4_prefix_connector import PrefixLoadOp
+
+    monkeypatch.setattr(hpu_direct, "tensor_device_ptr", lambda t: int(t.data_ptr()))
+    if hasattr(torch, "hpu"):
+        monkeypatch.setattr(torch.hpu, "synchronize", lambda: None)
+    else:
+        monkeypatch.setattr(torch, "hpu", SimpleNamespace(synchronize=lambda: None, Stream=object), raising=False)
+
+    num_qsa_layers = 2
+    num_blks = 16
+    num_blks_p1 = num_blks + 1
+
+    def _run_case(n_subs: int) -> tuple[list[Any], list[tuple[list[tuple[int, int, int]], list[int], int]], list[str], Qwen4SparsePrefixConnector]:
+        event_log: list[str] = []
+        captured_kv_descs: list[Any] = []
+        summary_calls: list[tuple[list[tuple[int, int, int]], list[int], int]] = []
+
+        class _FakePrefixTensorDesc:
+            def __init__(self) -> None:
+                self.base_addr = 0
+                self.row_stride_bytes = 0
+                self.row_bytes = 0
+                self.num_rows = 0
+
+        class _FakeDirectPrefixTransfer:
+            def __init__(self, rt, stage_ptr, stage_bytes, kv_descs, l2_kv_slots, l2_ckpt_slots, ckpt_bytes) -> None:
+                captured_kv_descs.extend(kv_descs)
+                self._packed_bytes = sum(((d.row_bytes + 31) // 32) * 32 for d in kv_descs)
+
+            def packed_kv_block_bytes(self) -> int:
+                return self._packed_bytes
+
+            def blocks_per_wave(self) -> int:
+                return 8
+
+            def edma_copy_kv_blocks(self, src_kblks: list[int], dst_kblks: list[int]) -> None:
+                event_log.append(f"edma_copy_kv_blocks:{dst_kblks}")
+
+            def l2_load_kv_blocks(self, l2_slots: list[int], dst_kblks: list[int]) -> None:
+                event_log.append(f"l2_load_kv_blocks:{dst_kblks}")
+
+            def edma_copy_slices(self, src_addrs: list[int], dst_addrs: list[int], sizes: list[int]) -> None:
+                event_log.append("edma_copy_slices")
+
+            def l2_load_recurrent(self, ckpt_slot: int, dst_addrs: list[int], sizes: list[int]) -> None:
+                event_log.append("l2_load_recurrent")
+
+        class _FakeQsaPrefill:
+            def build_comp_summary_blocks(
+                self,
+                layer_specs: list[tuple[int, int, int]],
+                phys_blks: list[int],
+                subs: int,
+            ) -> None:
+                event_log.append(f"build_comp_summary_blocks:{phys_blks}:{subs}")
+                summary_calls.append((list(layer_specs), list(phys_blks), int(subs)))
+
+        layers = []
+        expected_specs: list[tuple[int, int, int]] = []
+        for _ in range(num_qsa_layers):
+            sa = object.__new__(HpuQwen4MoeQSAAttention)
+            torch.nn.Module.__init__(sa)
+            sa.gdn_cache_group_id_cpu = 0
+            sa._key_cache = torch.zeros((num_blks * KERNEL_BLOCK_SIZE, 2, 256), dtype=torch.float8_e4m3fn)
+            sa._value_cache = torch.zeros((num_blks * KERNEL_BLOCK_SIZE, 2, 256), dtype=torch.float8_e4m3fn)
+            sa._kv_block_scales = torch.zeros((num_blks_p1, 8), dtype=torch.float32)
+            comp_key = torch.zeros((num_blks_p1, 32, 128), dtype=torch.bfloat16)
+            comp_sum = (
+                torch.zeros((num_blks_p1, n_subs, 128), dtype=torch.bfloat16)
+                if n_subs in (2, 4)
+                else None
+            )
+            sa.indexer = SimpleNamespace(
+                _compressed_key_cache=comp_key,
+                _comp_summary_cache=comp_sum,
+                _comp_summary_subs=n_subs if comp_sum is not None else 0,
+                _raw_key_ring=torch.zeros((4, 4, 128), dtype=torch.bfloat16),
+                _rope_pos_ring=torch.zeros((4, 4, 3), dtype=torch.int32),
+            )
+            if comp_sum is not None:
+                expected_specs.append((int(comp_key.data_ptr()), int(comp_sum.data_ptr()), num_blks_p1))
+            layers.append(SimpleNamespace(self_attn=sa))
+
+        target_lm = object.__new__(HpuQwen4MoeModel)
+        torch.nn.Module.__init__(target_lm)
+        target_lm.layers = layers
+        causal_lm = object.__new__(HpuQwen4MoeForCausalLM)
+        torch.nn.Module.__init__(causal_lm)
+        causal_lm.model = target_lm
+
+        adapter = SimpleNamespace(
+            unified_fp8_kv=True,
+            ext=SimpleNamespace(
+                PrefixTensorDesc=_FakePrefixTensorDesc,
+                DirectPrefixTransfer=_FakeDirectPrefixTransfer,
+            ),
+            rt=object(),
+            prefill_engine=None,
+            decode_engine=SimpleNamespace(wait_all_async=lambda: None),
+            qsa_prefill=_FakeQsaPrefill(),
+        )
+        runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            model=causal_lm,
+            _qwen4_direct_adapter=adapter,
+            _qwen4_prefix_l1_ckpts_budget=2,
+            _gdn_req_to_base_slot={"r_l1": 0, "r_l2": 1},
+            _compact_gdn_spec_width=1,
+            _num_gdn_groups=1,
+            _compact_gdn_group_offset={0: 0},
+        )
+        vllm_cfg = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_connector=QWEN4_SPARSE_PREFIX_CONNECTOR_NAME),
+            model_config=SimpleNamespace(model="qwen4-p3a-test"),
+        )
+        worker = Qwen4SparsePrefixConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cache_config=None)  # type: ignore[arg-type]
+        from dataclasses import replace as _dc_replace
+        worker.cfg = _dc_replace(
+            worker.cfg,
+            hbm_stage_mb=1,
+            ram_limit_spec="50%",
+            ram_legacy_gb_spec="",
+        )
+        worker._worker_kblks_per_sblk = 2
+        assert worker.bind_hpu_model_runner(runner) is True
+        assert worker._comp_summary_layer_specs == expected_specs
+        assert worker._comp_summary_subs == (n_subs if n_subs in (2, 4) else 0)
+
+        # Two restore ops (L1 + L2) with overlapping dst_kblk=8 to verify exact deduplication & ordering
+        meta = Qwen4PrefixConnectorMetadata(
+            loads=[
+                PrefixLoadOp(
+                    req_id="r_l1",
+                    entry_id=1,
+                    num_kblks=3,  # sblks [2, 4] * 2 -> dst_kblks [4, 5, 8]
+                    kv_tier="L1",
+                    dst_sblk_ids=[2, 4],
+                    src_sblk_ids=[1, 3],
+                    ckpt_tier="L1",
+                    ckpt_slot=0,
+                ),
+                PrefixLoadOp(
+                    req_id="r_l2",
+                    entry_id=2,
+                    num_kblks=4,  # sblks [4, 5] * 2 -> dst_kblks [8, 9, 10, 11]
+                    kv_tier="L2",
+                    dst_sblk_ids=[4, 5],
+                    l2_kv_slots=[10, 11, 12, 13],
+                    ckpt_tier="L2",
+                    ckpt_slot=0,
+                ),
+            ]
+        )
+        worker.bind_connector_metadata(meta)
+        worker.start_load_kv(None)  # type: ignore[arg-type]
+        return captured_kv_descs, summary_calls, event_log, worker
+
+    descs_off, calls_off, _, _ = _run_case(n_subs=0)
+    descs_sub4, calls_sub4, log_sub4, worker_sub4 = _run_case(n_subs=4)
+    descs_sub2, calls_sub2, log_sub2, worker_sub2 = _run_case(n_subs=2)
+
+    # 1. Option B invariant: kv_descs count and total bytes are IDENTICAL (0 extra L2 RAM / PDMA bytes)
+    assert len(descs_off) == 4 * num_qsa_layers
+    assert len(descs_sub4) == len(descs_off)
+    assert len(descs_sub2) == len(descs_off)
+    off_bytes = sum(d.row_bytes for d in descs_off)
+    assert sum(d.row_bytes for d in descs_sub4) == off_bytes
+    assert sum(d.row_bytes for d in descs_sub2) == off_bytes
+
+    # 2. Disabled (_comp_summary_cache is None): build_comp_summary_blocks MUST NOT be called
+    assert calls_off == []
+
+    # 3. Enabled (sub4_mean & sub2_mean): invoked once after L1+L2 KV restores with exact dedup dst_kblks
+    expected_dedup = [4, 5, 8, 9, 10, 11]
+    for calls, log, worker, exp_subs in (
+        (calls_sub4, log_sub4, worker_sub4, 4),
+        (calls_sub2, log_sub2, worker_sub2, 2),
+    ):
+        assert len(calls) == 1
+        specs, phys_blks, subs = calls[0]
+        assert specs == worker._comp_summary_layer_specs
+        assert phys_blks == expected_dedup
+        assert subs == exp_subs
+        idx_l1 = next(i for i, ev in enumerate(log) if ev.startswith("edma_copy_kv_blocks:"))
+        idx_l2 = next(i for i, ev in enumerate(log) if ev.startswith("l2_load_kv_blocks:"))
+        idx_sum = next(i for i, ev in enumerate(log) if ev.startswith("build_comp_summary_blocks:"))
+        assert idx_l1 < idx_sum and idx_l2 < idx_sum
+
 

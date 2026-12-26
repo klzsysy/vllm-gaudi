@@ -83,6 +83,7 @@ DirectSramQsaPrefill::DirectSramQsaPrefill(DirectRuntime& rt,
   k_sdpa_online_acc_      = load("direct_qsa_online_acc.o");
   k_sdpa_online_acc_blk_  = load("direct_qsa_online_acc_blk.o");
   k_qsa_kv_fp8_blk_       = load("direct_qsa_prefill_kv_fp8_blk.o");
+  k_qsa_build_summary_    = load("direct_qsa_build_summary.o");
   cache_gen_ = rt_.hbm_cache_gen();
 }
 
@@ -798,6 +799,54 @@ void DirectSramQsaPrefill::seal_open_tail_blocks(
     std::vector<SyncToken> waits;
     if (tk_prev.valid()) waits.push_back(tk_prev);
     tk_prev = p.add_tpc_grid(lf8, waits);
+    any_launched = true;
+  }
+  if (!any_launched) return;
+  p.set_terminals({tk_prev});
+  p.finalize(/*transient=*/true);
+  p.run();
+}
+
+void DirectSramQsaPrefill::build_comp_summary_blocks(
+    const std::vector<std::array<uint64_t, 3>>& layer_specs,
+    const std::vector<int32_t>& phys_blks,
+    uint32_t n_subs) {
+  if (layer_specs.empty() || phys_blks.empty() ||
+      (n_subs != 2u && n_subs != 4u)) {
+    return;
+  }
+  const uint32_t n_blks = static_cast<uint32_t>(phys_blks.size());
+  rt_.reset_hbm_scratch();
+  const DirectHbmBlock bt_blk =
+      rt_.alloc_hbm_scratch(static_cast<uint64_t>(n_blks) * sizeof(int32_t), 256);
+  rt_.h2d_sync(bt_blk.dev_addr, phys_blks.data(),
+               static_cast<uint64_t>(n_blks) * sizeof(int32_t));
+
+  DirectPlan p(rt_, "qsa_build_comp_summary_blks");
+  SyncToken tk_prev{};
+  bool any_launched = false;
+  for (const auto& sp : layer_specs) {
+    const uint64_t comp_addr = sp[0];
+    const uint64_t sum_addr = sp[1];
+    const uint32_t n_blks_p1 = static_cast<uint32_t>(sp[2]);
+    if (!comp_addr || !sum_addr || n_blks_p1 == 0u) {
+      continue;
+    }
+    TpcKernelLaunch lb;
+    lb.kernel_addr = k_qsa_build_summary_;
+    lb.tensors = {
+        {comp_addr, TpcDtype::UINT32, {64, 32, n_blks_p1, 1, 1}, {}, 3, 0, true},
+        {bt_blk.dev_addr, TpcDtype::INT32, {n_blks, 1, 1, 1, 1}, {}, 1, 0, true},
+        {sum_addr, TpcDtype::BF16, {128, n_subs, n_blks_p1, 1, 1}, {}, 3, 0, true},
+    };
+    lb.srfs = {n_blks, n_blks_p1, n_subs};
+    lb.grid_size = {n_blks, 1, 1, 1, 1};
+    lb.num_cores = std::min(24u, n_blks);
+    lb.split_dim = 0;
+    lb.tpc_cmd_flags = any_launched ? 0x0Au : 0x0Bu;
+    std::vector<SyncToken> waits;
+    if (tk_prev.valid()) waits.push_back(tk_prev);
+    tk_prev = p.add_tpc_grid(lb, waits);
     any_launched = true;
   }
   if (!any_launched) return;
