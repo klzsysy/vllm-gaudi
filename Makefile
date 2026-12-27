@@ -113,7 +113,7 @@ bdir = pathlib.Path(\"/workspace/vllm-gaudi/build/hpu\"); \
 dk = sorted((bdir / \"direct_kernels\").glob(\"*.o\")); \
 assert (bdir / \"_vllm_qwen4_direct.so\").is_file(); \
 assert (bdir / \"vllm_mme_desc_gen\").is_file(); \
-assert len(dk) >= 60, f\"Expected >=60 direct kernels, got {len(dk)}\"; \
+assert len(dk) >= 80, f\"Expected >=80 direct kernels, got {len(dk)}\"; \
 sys.path.insert(0, str(bdir)); \
 import _vllm_qwen4_direct; \
 print(f\"[verify] OK: torch={torch.__version__} vllm={vllm.__version__} direct_kernels={len(dk)} direct_mod={_vllm_qwen4_direct.__file__}\"); \

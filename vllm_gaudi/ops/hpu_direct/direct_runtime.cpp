@@ -624,6 +624,53 @@ std::pair<DirectHostBlock, DirectHostBlock> DirectRuntime::acquire_prefix_plan_h
   return {prefix_plan_host_slots_[0], prefix_plan_host_slots_[1]};
 }
 
+DirectHbmBlock DirectRuntime::acquire_decode_io_block(uint64_t bytes) {
+  std::lock_guard<std::mutex> lk(mu_);
+  bytes = align_up(std::max<uint64_t>(bytes, 4096ull), 256ull);
+  if (decode_io_block_.dev_addr != 0 && decode_io_block_.size >= bytes) {
+    return decode_io_block_;
+  }
+  decode_io_block_ = alloc_hbm_unlocked(
+      static_cast<uint8_t>(DirectPlan::AllocMode::PERSISTENT), bytes, 256ull);
+  return decode_io_block_;
+}
+
+std::pair<DirectHbmBlock, DirectHbmBlock> DirectRuntime::acquire_decode_async_slots(
+    uint64_t slot_bytes) {
+  std::lock_guard<std::mutex> lk(mu_);
+  slot_bytes = align_up(std::max<uint64_t>(slot_bytes, 4096ull), 256ull);
+  if (decode_async_slots_[0].dev_addr != 0 && decode_async_slots_[0].size >= slot_bytes &&
+      decode_async_slots_[1].dev_addr != 0 && decode_async_slots_[1].size >= slot_bytes) {
+    return {decode_async_slots_[0], decode_async_slots_[1]};
+  }
+  decode_async_slots_[0] = alloc_hbm_unlocked(
+      static_cast<uint8_t>(DirectPlan::AllocMode::PERSISTENT), slot_bytes, 256ull);
+  decode_async_slots_[1] = alloc_hbm_unlocked(
+      static_cast<uint8_t>(DirectPlan::AllocMode::PERSISTENT), slot_bytes, 256ull);
+  return {decode_async_slots_[0], decode_async_slots_[1]};
+}
+
+DirectHostBlock DirectRuntime::acquire_decode_async_host_ring(uint64_t total_bytes) {
+  std::lock_guard<std::mutex> lk(mu_);
+  total_bytes = align_up(std::max<uint64_t>(total_bytes, 4096ull), 4096ull);
+  if (decode_async_host_ring_.host_ptr != nullptr &&
+      decode_async_host_ring_.size >= total_bytes) {
+    return decode_async_host_ring_;
+  }
+  scal_buffer_handle_t buf = nullptr;
+  int rc = scal_allocate_aligned_buffer(host_pool_, total_bytes, 4096u, &buf);
+  if (rc != SCAL_SUCCESS || buf == nullptr) {
+    throw std::runtime_error(
+        "DirectRuntime::acquire_decode_async_host_ring: host_shared alloc failed: " +
+        std::to_string(rc));
+  }
+  scal_buffer_info_t bi{};
+  scal_buffer_get_info(buf, &bi);
+  extra_host_bufs_.push_back(buf);
+  decode_async_host_ring_ = {bi.host_address, bi.device_address, total_bytes};
+  return decode_async_host_ring_;
+}
+
 DirectHostBlock DirectRuntime::acquire_moe_host_stage(uint64_t min_bytes) {
   std::lock_guard<std::mutex> lk(mu_);
   min_bytes = align_up(std::max<uint64_t>(min_bytes, 65536ull), 4096ull);

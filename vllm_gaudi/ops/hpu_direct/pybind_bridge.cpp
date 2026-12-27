@@ -521,6 +521,7 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
       .def_readwrite("qsa_hier_subs", &DirectQwen4ModelConfig::qsa_hier_subs)
       .def_readwrite("qsa_hier_cand_blks", &DirectQwen4ModelConfig::qsa_hier_cand_blks)
       .def_readwrite("qsa_hier_min_blks", &DirectQwen4ModelConfig::qsa_hier_min_blks)
+      .def_readwrite("qsa_shared_v_topk", &DirectQwen4ModelConfig::qsa_shared_v_topk)
       .def_readwrite("embed_tokens", &DirectQwen4ModelConfig::embed_tokens)
       .def_readwrite("cos_sin_cache", &DirectQwen4ModelConfig::cos_sin_cache)
       .def_readwrite("final_hc", &DirectQwen4ModelConfig::final_hc)
@@ -700,6 +701,8 @@ PYBIND11_MODULE(_vllm_qwen4_direct, m) {
       .def("profile_blocks", &DirectQwen4DecodeEngine::profile_blocks,
            py::arg("args"), py::arg("iters") = 10)
       .def("pinned_sram_bytes", &DirectQwen4DecodeEngine::pinned_sram_bytes)
+      .def("qsa_shared_v_topk", &DirectQwen4DecodeEngine::qsa_shared_v_topk)
+      .def("set_qsa_shared_v_topk", &DirectQwen4DecodeEngine::set_qsa_shared_v_topk)
       .def("clear_plan_cache", &DirectQwen4DecodeEngine::clear_plan_cache);
 
   py::class_<DirectPrefillSeq>(m, "DirectPrefillSeq")

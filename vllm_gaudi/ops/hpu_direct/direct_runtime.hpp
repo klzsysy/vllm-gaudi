@@ -268,6 +268,13 @@ class DirectRuntime {
   DirectHostBlock acquire_moe_host_stage(
       uint64_t min_bytes = 5ull * 1024ull * 1024ull + 262144ull + 4096ull);
 
+  // Acquire reusable persistent HBM I/O block & double-buffered async staging slots for
+  // DirectQwen4DecodeEngine so repeated instantiations never exhaust the 24 MiB persistent arena.
+  DirectHbmBlock acquire_decode_io_block(uint64_t bytes = 6ull * 1024ull * 1024ull);
+  std::pair<DirectHbmBlock, DirectHbmBlock> acquire_decode_async_slots(
+      uint64_t slot_bytes = 256ull * 1024ull);
+  DirectHostBlock acquire_decode_async_host_ring(uint64_t total_bytes);
+
   // Stage 3: 2 MiB THP Host RAM + Gaudi2 PMMU Zero-Copy Mapping (e.g., 19.07 GiB FP8 PLE -> 0 GiB HBM!).
   DirectHostBlock alloc_host_thp(uint64_t size);
   void free_host_thp(uint64_t dev_addr);
@@ -421,6 +428,9 @@ class DirectRuntime {
   DirectHbmBlock prefix_plan_slots_[2]{};
   DirectHostBlock prefix_plan_host_slots_[2]{};
   DirectHostBlock moe_host_stage_{};
+  DirectHbmBlock decode_io_block_{};
+  DirectHbmBlock decode_async_slots_[2]{};
+  DirectHostBlock decode_async_host_ring_{};
 
   // Optional independent background PDMA D2H stream (vllm_direct1 + vllm_direct_fence1).
   bool has_bg_pdma_stream_ = false;

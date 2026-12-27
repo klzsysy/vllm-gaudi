@@ -604,6 +604,7 @@ class Qwen4DirectAdapter:
         cfg.qsa_hier_subs = int(hier_subs)
         cfg.qsa_hier_cand_blks = int(hier_cand_blks)
         cfg.qsa_hier_min_blks = int(hier_min_blks)
+        cfg.qsa_shared_v_topk = bool(gaudi_envs.VLLM_QWEN4_QSA_SHARED_V_TOPK)
 
         embed_w = target_model.embed_tokens.weight.detach().contiguous()
         if embed_w is not target_model.embed_tokens.weight:

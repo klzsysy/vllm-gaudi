@@ -1,15 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 // 24-TPC Strictly 0-LUT 4-Token Interleaved Qwen4 QSA Q/Gate Split + Q/K GemmaRMSNorm + Partial-RoPE64!
 // Uses native v_bf16_mac_acc32_b + D_SUM64_X4 + D_RSQRT_FAST_X4 (eliminates 82.5M NOPs of reduce_nolut_add!).
+// Supports q_v_stride <= 1 (legacy q_out {256, 16, M}) AND q_v_stride = V > 1 (P4'-B1 Shared-V
+// q_out {256, 8*V, 2, B} directly matching batched MME [batch=2*B, 8*V, 256] with zero extra transpose!).
 #include "direct_common.h"
 
 static inline float64 qkn_swap64(float64 x) {
     return v_f32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 0, 1, D_W_ALL_DG, 0);
 }
 
+static inline void qkn_st_q(tensor q_out, int col, int h, int ri, int q_v_stride, bfloat128 val) {
+    if (q_v_stride > 1) {
+        int b, v;
+        if (q_v_stride == 2) {
+            b = ri >> 1;
+            v = ri & 1;
+        } else if (q_v_stride == 4) {
+            b = ri >> 2;
+            v = ri & 3;
+        } else if (q_v_stride == 3) {
+            b = (ri * 21846) >> 16;
+            v = ri - b * 3;
+        } else {
+            b = ri / q_v_stride;
+            v = ri - b * q_v_stride;
+        }
+        v_bf16_st_tnsr((int5){col, (v << 3) | (h & 7), h >> 3, b, 0}, q_out, val);
+    } else {
+        v_bf16_st_tnsr((int5){col, h, ri, 0, 0}, q_out, val);
+    }
+}
+
 void main(tensor qkv, tensor qn_w, tensor kn_w, tensor cs,
           tensor q_out, tensor k_out, tensor gate_out,
-          int num_heads, int num_kv_heads, int rows, int add_one, float eps) {
+          int num_heads, int num_kv_heads, int rows, int add_one, float eps, int q_v_stride) {
     const int5 begin = get_index_space_offset();
     const int5 end = begin + get_index_space_size();
     const int total_heads = num_heads + num_kv_heads;
@@ -80,16 +104,15 @@ void main(tensor qkv, tensor qn_w, tensor kn_w, tensor cs,
                 float64 rs0, rs1, rs2, rs3;
                 D_RSQRT_FAST_X4(ss0, ss1, ss2, ss3, rs0, rs1, rs2, rs3);
 
-                // Non-RoPE upper half [128..255]: pure 128-lane BF16 scale (0 extra loads/converts!)
                 bfloat128 out23_0 = v_bf16_mul_b(b01, v_bf16_mul_b(wb23, v_convert_f32_to_bf16_all_b((float128){rs0, rs0}, SW_RHNE, zbf, 1, 0), 0, zbf, 1, 0), 0, zbf, 1, 0);
                 bfloat128 out23_1 = v_bf16_mul_b(b11, v_bf16_mul_b(wb23, v_convert_f32_to_bf16_all_b((float128){rs1, rs1}, SW_RHNE, zbf, 1, 0), 0, zbf, 1, 0), 0, zbf, 1, 0);
                 bfloat128 out23_2 = v_bf16_mul_b(b21, v_bf16_mul_b(wb23, v_convert_f32_to_bf16_all_b((float128){rs2, rs2}, SW_RHNE, zbf, 1, 0), 0, zbf, 1, 0), 0, zbf, 1, 0);
                 bfloat128 out23_3 = v_bf16_mul_b(b31, v_bf16_mul_b(wb23, v_convert_f32_to_bf16_all_b((float128){rs3, rs3}, SW_RHNE, zbf, 1, 0), 0, zbf, 1, 0), 0, zbf, 1, 0);
                 if (is_q) {
-                    v_bf16_st_tnsr((int5){128, h, r + 0, 0, 0}, q_out, out23_0);
-                    v_bf16_st_tnsr((int5){128, h, r + 1, 0, 0}, q_out, out23_1);
-                    v_bf16_st_tnsr((int5){128, h, r + 2, 0, 0}, q_out, out23_2);
-                    v_bf16_st_tnsr((int5){128, h, r + 3, 0, 0}, q_out, out23_3);
+                    qkn_st_q(q_out, 128, h, r + 0, q_v_stride, out23_0);
+                    qkn_st_q(q_out, 128, h, r + 1, q_v_stride, out23_1);
+                    qkn_st_q(q_out, 128, h, r + 2, q_v_stride, out23_2);
+                    qkn_st_q(q_out, 128, h, r + 3, q_v_stride, out23_3);
                 } else {
                     v_bf16_st_tnsr((int5){128, h, r + 0, 0, 0}, k_out, out23_0);
                     v_bf16_st_tnsr((int5){128, h, r + 1, 0, 0}, k_out, out23_1);
@@ -97,7 +120,6 @@ void main(tensor qkv, tensor qn_w, tensor kn_w, tensor cs,
                     v_bf16_st_tnsr((int5){128, h, r + 3, 0, 0}, k_out, out23_3);
                 }
 
-                // Exact FP32 RoPE64 on [0..63] + norm on [64..127] for each of the 4 tokens
                 #define QKN_EMIT_LO(RI_, RS_) do { \
                     float64 x0 = d_ld_bf16_linear_f32((int5){src_col,      (RI_), 0, 0, 0}, qkv); \
                     float64 x1 = d_ld_bf16_linear_f32((int5){src_col + 64, (RI_), 0, 0, 0}, qkv); \
@@ -107,7 +129,7 @@ void main(tensor qkv, tensor qn_w, tensor kn_w, tensor cs,
                     float64 n1 = x1 * (RS_) * wf1; \
                     float64 n0_rot = v_f32_mac_b(qkn_swap64(n0), sin64, n0 * cos64, 0, 1, 0); \
                     bfloat128 out01 = v_convert_f32_to_bf16_all_b((float128){n0_rot, n1}, SW_RHNE | SW_LINEAR, zbf, 1, 0); \
-                    if (is_q) v_bf16_st_tnsr((int5){0, h, (RI_), 0, 0}, q_out, out01); \
+                    if (is_q) qkn_st_q(q_out, 0, h, (RI_), q_v_stride, out01); \
                     else      v_bf16_st_tnsr((int5){0, h, (RI_), 0, 0}, k_out, out01); \
                 } while (0)
                 QKN_EMIT_LO(r + 0, rs0);
@@ -150,8 +172,8 @@ void main(tensor qkv, tensor qn_w, tensor kn_w, tensor cs,
                 bfloat128 out23 = v_convert_f32_to_bf16_all_b((float128){n2, n3},     SW_RHNE | SW_LINEAR, zbf, 1, 0);
 
                 if (is_q) {
-                    v_bf16_st_tnsr((int5){0,   h, r, 0, 0}, q_out, out01);
-                    v_bf16_st_tnsr((int5){128, h, r, 0, 0}, q_out, out23);
+                    qkn_st_q(q_out, 0,   h, r, q_v_stride, out01);
+                    qkn_st_q(q_out, 128, h, r, q_v_stride, out23);
                 } else {
                     v_bf16_st_tnsr((int5){0,   h, r, 0, 0}, k_out, out01);
                     v_bf16_st_tnsr((int5){128, h, r, 0, 0}, k_out, out23);

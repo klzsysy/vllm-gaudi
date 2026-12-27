@@ -3,6 +3,9 @@
 //   - Scores ONLY the cand_k candidate logical KV blocks selected in cand_blks [cand_k, B]
 //     using the exact Layout-B BF16 MAC loop from vllm_qsa_idx_s1.c (fusing up to 3 active
 //     tokens per sweep of comp_packed).
+//   - Supports shared_v == 0 (per-token fine_scores [cand_k*32, V, B]) and shared_v == 1
+//     (P4'-B1 Request-Shared max over active v in [0..V-1] into fine_scores [cand_k*32, 1, B],
+//     preserving exact per-token causal masking before cross-v max reduction!).
 //   - Chunks are rounded to even block counts (bpc = (raw_bpc + 1) & ~1) so every chunk
 //     writes pairs (2j, 2j+1) = 64 FP32 = 256B-aligned v_f32_st_tnsr (zero partial stores,
 //     zero cross-core overlap).
@@ -18,7 +21,7 @@
 //   cand_blks:   [cand_k, B] INT32            (PyTorch [B, cand_k])
 //
 // Output:
-//   fine_scores: [cand_k * 32, V, B] FP32     (PyTorch [B, V, cand_k * 32])
+//   fine_scores: [cand_k * 32, shared_v ? 1 : V, B] FP32
 //
 // Grid: [num_chunks, B, 1, 1, 1]
 #include "direct_common.h"
@@ -89,6 +92,17 @@ static inline void hs2_emit_pair_score(
     bool64 hi_half, tensor fine_scores) {
     float64 pair64 = v_f32_mov_vb(hs2_swap_halves_64(tot_odd), 0, tot_even, hi_half, 0);
     v_f32_st_tnsr((int5){k_even * 32, l, b, 0, 0}, fine_scores, pair64);
+}
+
+static inline void hs2_emit_pair_score_merge(
+    float64 tot_even, float64 tot_odd, int k_even, int b,
+    int merge_prev, bool64 hi_half, tensor fine_scores) {
+    float64 pair64 = v_f32_mov_vb(hs2_swap_halves_64(tot_odd), 0, tot_even, hi_half, 0);
+    if (merge_prev) {
+        float64 prev = v_f32_ld_tnsr_b((int5){k_even * 32, 0, b, 0, 0}, fine_scores, SW_L0CS);
+        pair64 = v_f32_max_b(prev, pair64, 0, prev, 1, 0);
+    }
+    v_f32_st_tnsr((int5){k_even * 32, 0, b, 0, 0}, fine_scores, pair64);
 }
 
 static inline float64 hs2_score_single_blk(
@@ -207,7 +221,7 @@ static inline float64 hs2_score_single_blk(
 void main(tensor q_idx, tensor comp_packed, tensor bt, tensor vis_groups,
           tensor cand_blks, tensor fine_scores,
           int bsz, int seq_len, int max_blks, int num_blks_p1,
-          int cand_k, int num_chunks) {
+          int cand_k, int num_chunks, int shared_v) {
     const int5 begin = get_index_space_offset();
     const int5 end = begin + get_index_space_size();
     const uint64 lane_u = read_lane_id_4b_b();
@@ -222,6 +236,17 @@ void main(tensor q_idx, tensor comp_packed, tensor bt, tensor vis_groups,
     const int bpc = (raw_bpc + 1) & ~1;
 
     for (int b = begin[1]; b < end[1] && b < bsz; ++b) {
+        if (shared_v != 0) {
+            int vis_max = 0;
+            for (int l = 0; l < seq_len; ++l) {
+                int vl = s_i32_ld_g((__global__ int*)gen_addr((int5){l, b, 0, 0, 0}, vis_groups));
+                if (vl > max_grps) vl = max_grps;
+                if (vl > vis_max) vis_max = vl;
+            }
+            if (vis_max <= 512) continue;
+        }
+
+        int wrote_shared = 0;
         for (int l0 = 0; l0 < seq_len; l0 += 3) {
             const int lt = (seq_len - l0 < 3) ? (seq_len - l0) : 3;
 
@@ -231,13 +256,18 @@ void main(tensor q_idx, tensor comp_packed, tensor bt, tensor vis_groups,
             for (int li = 0; li < lt; ++li) {
                 int vl = s_i32_ld_g((__global__ int*)gen_addr((int5){l0 + li, b, 0, 0, 0}, vis_groups));
                 if (vl > max_grps) vl = max_grps;
-                if (vl > 512) {
+                if ((shared_v != 0 && vl > 0) || (shared_v == 0 && vl > 512)) {
                     act_ls[act_cnt] = l0 + li;
                     act_vis[act_cnt] = vl;
                     ++act_cnt;
                 }
             }
             if (act_cnt == 0) continue;
+
+            const int merge_prev = (shared_v != 0 && wrote_shared != 0);
+            if (merge_prev) {
+                cache_flush(0, 1, 0);
+            }
 
             int q_slm_loaded = 0;
             int q1_vlm_loaded = 0;
@@ -274,7 +304,11 @@ void main(tensor q_idx, tensor comp_packed, tensor bt, tensor vis_groups,
                             tot1 = hs2_score_single_blk(
                                 l_blk1, b, max_blks, num_blks_p1, vis_l, lane_i, hi_half, bt, comp_packed);
                         }
-                        hs2_emit_pair_score(tot0, tot1, k, l, b, hi_half, fine_scores);
+                        if (shared_v != 0) {
+                            hs2_emit_pair_score_merge(tot0, tot1, k, b, merge_prev, hi_half, fine_scores);
+                        } else {
+                            hs2_emit_pair_score(tot0, tot1, k, l, b, hi_half, fine_scores);
+                        }
                     }
                     continue;
                 }
@@ -369,9 +403,15 @@ void main(tensor q_idx, tensor comp_packed, tensor bt, tensor vis_groups,
                             if (j + 1 < n_tb) {
                                 HS2_PASS2_BLK_3TOK(j + 1, act_vis[0], act_vis[1], act_vis[2], lane_i, hi_half, comp_packed, od0, od1, od2);
                             }
-                            hs2_emit_pair_score(ev0, od0, tb0 + j, act_ls[0], b, hi_half, fine_scores);
-                            hs2_emit_pair_score(ev1, od1, tb0 + j, act_ls[1], b, hi_half, fine_scores);
-                            hs2_emit_pair_score(ev2, od2, tb0 + j, act_ls[2], b, hi_half, fine_scores);
+                            if (shared_v != 0) {
+                                float64 ev = v_f32_max_b(v_f32_max_b(ev0, ev1, 0, ev0, 1, 0), ev2, 0, ev2, 1, 0);
+                                float64 od = v_f32_max_b(v_f32_max_b(od0, od1, 0, od0, 1, 0), od2, 0, od2, 1, 0);
+                                hs2_emit_pair_score_merge(ev, od, tb0 + j, b, merge_prev, hi_half, fine_scores);
+                            } else {
+                                hs2_emit_pair_score(ev0, od0, tb0 + j, act_ls[0], b, hi_half, fine_scores);
+                                hs2_emit_pair_score(ev1, od1, tb0 + j, act_ls[1], b, hi_half, fine_scores);
+                                hs2_emit_pair_score(ev2, od2, tb0 + j, act_ls[2], b, hi_half, fine_scores);
+                            }
                         }
                     } else {
                         for (int j = 0; j < n_tb; j += 2) {
@@ -381,12 +421,19 @@ void main(tensor q_idx, tensor comp_packed, tensor bt, tensor vis_groups,
                             if (j + 1 < n_tb) {
                                 HS2_PASS2_BLK_2TOK(j + 1, act_vis[0], act_vis[1], lane_i, hi_half, comp_packed, od0, od1);
                             }
-                            hs2_emit_pair_score(ev0, od0, tb0 + j, act_ls[0], b, hi_half, fine_scores);
-                            hs2_emit_pair_score(ev1, od1, tb0 + j, act_ls[1], b, hi_half, fine_scores);
+                            if (shared_v != 0) {
+                                float64 ev = v_f32_max_b(ev0, ev1, 0, ev0, 1, 0);
+                                float64 od = v_f32_max_b(od0, od1, 0, od0, 1, 0);
+                                hs2_emit_pair_score_merge(ev, od, tb0 + j, b, merge_prev, hi_half, fine_scores);
+                            } else {
+                                hs2_emit_pair_score(ev0, od0, tb0 + j, act_ls[0], b, hi_half, fine_scores);
+                                hs2_emit_pair_score(ev1, od1, tb0 + j, act_ls[1], b, hi_half, fine_scores);
+                            }
                         }
                     }
                 }
             }
+            if (shared_v != 0) wrote_shared = 1;
         }
     }
 }

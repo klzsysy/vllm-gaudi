@@ -1082,7 +1082,7 @@ void DirectQwen4PrefillEngine::run_qsa_layer(
           {hm_.h_k_rope, TpcDtype::BF16, {256, 2, T, 1, 1}, {}, 3, 0, true},
           {hm_.h_gate, TpcDtype::BF16, {256, 16, T, 1, 1}, {}, 3, 0, true},
       };
-      lr.srfs = {16u, 2u, T, 1u, f2u(cfg_.rms_norm_eps)};
+      lr.srfs = {16u, 2u, T, 1u, f2u(cfg_.rms_norm_eps), 0u};
       lr.grid_size = {18u, n_rb, 1, 1, 1};
       if (n_rb >= 24u) {
         lr.num_cores = 24;

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     VLLM_QWEN4_QSA_HIER_MODE: str = "sub4_mean"
     VLLM_QWEN4_QSA_HIER_CAND_BLKS: int = 384
     VLLM_QWEN4_QSA_HIER_MIN_BLKS: int = 1024
+    VLLM_QWEN4_QSA_SHARED_V_TOPK: bool = False
     VLLM_QWEN4_MOE_TRANSPOSED: bool = True
     VLLM_QWEN4_MOE_SINGLE_STAGE: bool = False
     VLLM_QWEN4_PREFILL_CHAIN: bool = True
@@ -242,6 +243,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     lambda: int(os.environ.get("VLLM_QWEN4_QSA_HIER_CAND_BLKS", "256")),
     "VLLM_QWEN4_QSA_HIER_MIN_BLKS":
     lambda: int(os.environ.get("VLLM_QWEN4_QSA_HIER_MIN_BLKS", "1024")),
+    # Opt-in Phase 13 P4'-B1 Request-Shared Top-512 & Shared-V Nk=2048 MME SDPA
+    # for speculative decode (V=2..4) when 2-level hierarchical QSA (>64K) and
+    # Unified FP8 Main KV are active.
+    "VLLM_QWEN4_QSA_SHARED_V_TOPK":
+    lambda: os.environ.get("VLLM_QWEN4_QSA_SHARED_V_TOPK", "0").strip().lower() in ("1", "true"),
 
     # Transpose Qwen4 FP8 routed MoE weights in-place to [E, K, N] at load (0 extra HBM)
     # for 24-TPC outer-product SW_L0CS deduplicated decode kernels and trans_B=False prefill.

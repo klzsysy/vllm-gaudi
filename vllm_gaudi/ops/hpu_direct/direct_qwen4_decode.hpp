@@ -4,6 +4,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -141,6 +143,7 @@ struct DirectQwen4ModelConfig {
   uint32_t qsa_hier_subs = 2;
   uint32_t qsa_hier_cand_blks = 256;
   uint32_t qsa_hier_min_blks = 1024;
+  bool qsa_shared_v_topk = false;
 
   uint64_t embed_tokens = 0;       // [vocab_size, 2048] BF16
   uint64_t cos_sin_cache = 0;      // [max_pos, 64] FP32
@@ -362,13 +365,45 @@ class DirectQwen4DecodeEngine {
                                           uint32_t iters = 10);
 
   uint64_t pinned_sram_bytes() const { return pinned_bytes_; }
+  bool qsa_shared_v_topk() const { return cfg_.qsa_shared_v_topk; }
+  void set_qsa_shared_v_topk(bool enabled) {
+    if (cfg_.qsa_shared_v_topk != enabled) {
+      cfg_.qsa_shared_v_topk = enabled;
+      clear_plan_cache();
+    }
+  }
   void clear_plan_cache() {
     rt_.wait_all_async();
     target_cache_.clear();
     mtp_cache_.clear();
     lm_head_cache_.clear();
+    lm_head_argmax_cache_.clear();
     argmax_cache_.clear();
     fgd_mid_cache_.clear();
+    const char* fused_moe_env = std::getenv("VLLM_QWEN4_FUSED_MOE_W13_W2");
+    use_fused_moe_w13_w2_ = (fused_moe_env == nullptr || std::strcmp(fused_moe_env, "0") != 0);
+    fused_moe_min_m_ = 2u;
+    if (const char* fm_min_env = std::getenv("VLLM_QWEN4_FUSED_MOE_MIN_M")) {
+      int v = std::atoi(fm_min_env);
+      if (v >= 1 && v <= 64) fused_moe_min_m_ = static_cast<uint32_t>(v);
+    }
+    fused_moe_max_cnt_ = 3u;
+    if (const char* fm_mc_env = std::getenv("VLLM_QWEN4_FUSED_MOE_MAX_CNT")) {
+      int v = std::atoi(fm_mc_env);
+      if (v == 2 || v == 3) fused_moe_max_cnt_ = static_cast<uint32_t>(v);
+    }
+    moe_direct_tk_ = 24u;
+    if (const char* dt_env = std::getenv("VLLM_QWEN4_DIRECT_MOE_DIRECT_TK")) {
+      int v = std::atoi(dt_env);
+      if (v >= 0 && v <= 64) moe_direct_tk_ = static_cast<uint32_t>(v);
+    }
+    const char* fused_lm_am_env = std::getenv("VLLM_QWEN4_FUSED_LM_ARGMAX");
+    use_fused_lm_argmax_ = (fused_lm_am_env == nullptr || std::strcmp(fused_lm_am_env, "0") != 0);
+    shared_v_nk_ = 2048u;
+    if (const char* sv_nk_env = std::getenv("VLLM_QWEN4_QSA_SHARED_V_NK")) {
+      int v = std::atoi(sv_nk_env);
+      if (v == 1024 || v == 2048) shared_v_nk_ = static_cast<uint32_t>(v);
+    }
   }
 
  private:
@@ -457,8 +492,10 @@ class DirectQwen4DecodeEngine {
     uint64_t s_hier_cand_blks = 0;      // [12, 512] INT32 (24 KiB)
     uint64_t s_hier_fine_scores = 0;    // [12, 4, 16384] FP32 (3.0 MiB)
 
-    // Cached lm_head ping-pong scratch (2 x [64, 32768] BF16 = 8 MiB, aliased over blk_base)
+    // Cached lm_head ping-pong scratch (2 x [64, 32768] BF16 = 8 MiB + 32 KiB fused argmax partials, aliased over blk_base)
     uint64_t s_lm_y[2] = {0, 0};
+    uint64_t s_lm_part_v = 0;   // [64, 64] FP32 (16 KiB)
+    uint64_t s_lm_part_i = 0;   // [64, 64] INT32 (16 KiB)
 
     // PLE buffers (aliased safely over Attention scratch)
     uint64_t s_ple_emb = 0;     // [64, 1280] BF16
@@ -576,15 +613,26 @@ class DirectQwen4DecodeEngine {
   SyncToken emit_gdn_layer(DirectPlan& plan, const DirectLayerWeights& lw,
                            uint32_t B, uint32_t V, uint32_t M_mme,
                            const std::vector<SyncToken>& waits);
+  bool should_use_hier_qsa(const DirectLayerWeights& lw, uint32_t B, uint32_t V,
+                           uint32_t max_blks) const;
+  bool should_use_shared_v_qsa(const DirectLayerWeights& lw, uint32_t B, uint32_t V,
+                               uint32_t max_blks) const;
   SyncToken emit_qsa_sdpa_mme(DirectPlan& plan, const DirectLayerWeights& lw,
                               uint32_t B, uint32_t V, uint32_t max_blks,
                               bool is_dense,
                               const std::vector<SyncToken>& waits);
+  SyncToken emit_qsa_sdpa_mme_shared_v(DirectPlan& plan, const DirectLayerWeights& lw,
+                                       uint32_t B, uint32_t V, uint32_t max_blks,
+                                       const std::vector<SyncToken>& waits);
   SyncToken emit_qsa_layer(DirectPlan& plan, const DirectLayerWeights& lw,
                            uint32_t B, uint32_t V, uint32_t M_mme,
                            uint32_t max_blks,
                            const std::vector<SyncToken>& waits,
                            bool is_commit_step = true);
+  bool should_use_fused_moe(uint32_t M) const {
+    return use_fused_moe_w13_w2_ && use_fast_plan256_ &&
+           k_moe_w13_w2_fused_ != 0 && M >= fused_moe_min_m_;
+  }
   std::vector<SyncToken> emit_moe_layer(DirectPlan& plan,
                                         const DirectLayerWeights& lw,
                                         uint32_t M, uint32_t M_mme,
@@ -628,6 +676,7 @@ class DirectQwen4DecodeEngine {
   CachedChain& get_or_build_target_chain(const BucketKey& key);
   CachedChain& get_or_build_mtp_chain(const BucketKey& key);
   DirectPlan& get_or_build_lm_head_plan(uint32_t M);
+  DirectPlan& get_or_build_lm_head_argmax_plan(uint32_t M, bool is_target);
   DirectPlan& get_or_build_argmax_plan(uint32_t M, bool is_target);
 
   DirectRuntime& rt_;
@@ -661,8 +710,10 @@ class DirectQwen4DecodeEngine {
   uint64_t k_qsa_sdpa_v2_fp8_ = 0;
   uint64_t k_qsa_gather_kv_ = 0;
   uint64_t k_qsa_gather_kv_fp8_ = 0;
+  uint64_t k_qsa_gather_kv_fp8_sv_ = 0;
   uint64_t k_qsa_mme_sm_ = 0;
   uint64_t k_qsa_mme_sm_fp8_ = 0;
+  uint64_t k_qsa_mme_sm_sv_ = 0;
 
   // Direct in-place + Stage 0 reused 0-LUT TPC kernels
   uint64_t k_gdn_conv_ = 0;
@@ -681,20 +732,29 @@ class DirectQwen4DecodeEngine {
   uint64_t k_moe_plan256_ = 0;
   uint64_t k_moe_w13_t_ = 0;
   uint64_t k_moe_w2_t_ = 0;
+  uint64_t k_moe_w13_w2_fused_ = 0;
   uint64_t k_moe_sum_k_ = 0;
   uint64_t k_ple_lookup_ = 0;
   uint64_t k_ple_conv_ = 0;
   uint64_t k_vocab_argmax_ = 0;
+  uint64_t k_lm_epilogue_argmax_ = 0;
   uint64_t k_vocab_topk_ = 0;
   uint64_t k_mtp_advance_ = 0;
   uint64_t k_greedy_reject_ = 0;
   uint64_t k_topkp_reject_ = 0;
   uint64_t k_decode_prep_ = 0;
   uint32_t moe_direct_tk_ = 24u;
+  bool use_fused_lm_argmax_ = true;
+  uint32_t fused_moe_min_m_ = 2u;
+  uint32_t fused_moe_max_cnt_ = 3u;
+  bool use_fast_plan256_ = true;
+  bool use_fused_moe_w13_w2_ = true;
+  uint32_t shared_v_nk_ = 2048u;
 
   std::unordered_map<BucketKey, CachedChain, BucketHash> target_cache_;
   std::unordered_map<BucketKey, CachedChain, BucketHash> mtp_cache_;
   std::unordered_map<uint32_t, std::unique_ptr<DirectPlan>> lm_head_cache_;
+  std::unordered_map<uint32_t, std::unique_ptr<DirectPlan>> lm_head_argmax_cache_;
   std::unordered_map<uint32_t, std::unique_ptr<DirectPlan>> argmax_cache_;
   std::unordered_map<FgdMidKey, CachedFgdMid, FgdMidHash> fgd_mid_cache_;
 

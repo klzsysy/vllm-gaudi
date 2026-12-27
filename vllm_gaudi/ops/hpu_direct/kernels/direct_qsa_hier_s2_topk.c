@@ -1,29 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // 0-LUT Hierarchical QSA Decode Indexer Stage 2 Top-512 (Fine Group Selection):
-//   - Selects exact Top-512 logical group IDs sel_gids [512, V, B] INT32 from fine_scores
-//     [cand_k * 32, V, B] FP32 and cand_blks [cand_k, B] INT32 using 5-pass 128-lane
-//     VLM-resident BF16 3-bit radix + hardware ST_TNSR_SQZ stream compaction.
+//   - shared_v == 0: Selects exact Top-512 logical group IDs sel_gids [512, V, B] INT32 from
+//     fine_scores [cand_k * 32, V, B] FP32 and cand_blks [cand_k, B] INT32 (Grid: [V, B]).
+//   - shared_v == 1 (P4'-B1): Selects 1 request-shared Top-512 sel_gids [512, 1, B] INT32
+//     from fine_scores [cand_k * 32, 1, B] FP32 using vis_max = max_v vis_groups[v, b]
+//     (Grid: [1, B]).
 //   - Fast path: vis_l <= 512 emits [0, 1, ..., vis_l - 1, -1, ..., -1] via 8 aligned
 //     v_i32_st_tnsr vector stores.
 //   - Preserves valid 0.0f ReLU-summed scores (0x0000) strictly above invalid/pad -1e9f
 //     entries (mapped to -1.0f = 0xBF80 < 0).
 //   - VLM: hs2t_s_vlm[128] (32 KiB <= 80 KiB, covers cand_k <= 512 = 16,384 groups). Strictly 0 LUT.
-//
-// Inputs (TPC dim order = reversed PyTorch dim order):
-//   fine_scores: [cand_k * 32, V, B] FP32 (PyTorch [B, V, cand_k * 32])
-//   cand_blks:   [cand_k, B] INT32        (PyTorch [B, cand_k])
-//   vis_groups:  [V, B] INT32             (PyTorch [B, V])
-//
-// Output:
-//   sel_gids:    [512, V, B] INT32        (PyTorch [B, V, 512])
-//
-// Grid: [V, B, 1, 1, 1]
 #include "direct_common.h"
 
 __local__ short128 hs2t_s_vlm[128];  // 32 KiB VLM: up to 16,384 BF16 fine scores (cand_k <= 512)
 __local__ int hs2t_cand_slm[512];    //  2 KiB SLM: cached cand_blks[:, b]
 
-// Exact 64-lane inclusive prefix sum of int32 vector x in pure VPU registers (0-LUT).
 static inline int64 hs2t_prefix_sum_64(
     int64 x, uint64 lane_u, uint64 l8, uint64 l16,
     uchar256 m1, uchar256 m2, uchar256 m4, uchar256 m7) {
@@ -44,7 +35,7 @@ static inline int64 hs2t_prefix_sum_64(
 }
 
 void main(tensor fine_scores, tensor cand_blks, tensor vis_groups, tensor sel_gids,
-          int bsz, int seq_len, int cand_k) {
+          int bsz, int seq_len, int cand_k, int shared_v) {
     const int5 begin = get_index_space_offset();
     const int5 end = begin + get_index_space_size();
     const uint64 lane_u = read_lane_id_4b_b();
@@ -68,11 +59,20 @@ void main(tensor fine_scores, tensor cand_blks, tensor vis_groups, tensor sel_gi
     const int cand_k_eff = (cand_k > 512) ? 512 : cand_k;
     const int n_grps = cand_k_eff << 5;
     const int nvec128 = (n_grps + 127) >> 7;
+    const int l_lim = (shared_v != 0) ? 1 : seq_len;
 
     int cand_loaded_b = -1;
     for (int b = begin[1]; b < end[1] && b < bsz; ++b) {
-        for (int l = begin[0]; l < end[0] && l < seq_len; ++l) {
-            int vis_l = s_i32_ld_g((__global__ int*)gen_addr((int5){l, b, 0, 0, 0}, vis_groups));
+        for (int l = begin[0]; l < end[0] && l < l_lim; ++l) {
+            int vis_l = 0;
+            if (shared_v != 0) {
+                for (int vv = 0; vv < seq_len; ++vv) {
+                    int v_cur = s_i32_ld_g((__global__ int*)gen_addr((int5){vv, b, 0, 0, 0}, vis_groups));
+                    if (v_cur > vis_l) vis_l = v_cur;
+                }
+            } else {
+                vis_l = s_i32_ld_g((__global__ int*)gen_addr((int5){l, b, 0, 0, 0}, vis_groups));
+            }
             if (vis_l <= 512) {
                 for (int c = 0; c < 8; ++c) {
                     int64 gids = lane_i + c * 64;
@@ -94,8 +94,6 @@ void main(tensor fine_scores, tensor cand_blks, tensor vis_groups, tensor sel_gi
                 cand_loaded_b = b;
             }
 
-            // Load fine_scores [cand_k * 32, l, b] -> BF16 short128 in hs2t_s_vlm[0..nvec128-1].
-            // Valid scores (>= 0.0f) map to non-negative BF16 (0.0f -> 0x0000); invalid/OOB/NaN -> -1.0f (0xBF80).
             for (int v = 0; v < nvec128; ++v) {
                 const int off0 = v << 7;
                 const int off1 = off0 + 64;
@@ -117,7 +115,6 @@ void main(tensor fine_scores, tensor cand_blks, tensor vis_groups, tensor sel_gi
                 hs2t_s_vlm[v] = (short128)bf;
             }
 
-            // 5-pass 128-lane VLM BF16 3-bit radix for target K = 512
             int64 thresh_v = (int64)0;
             for (int shift = 12; shift >= 0; shift -= 3) {
                 const int64 c1_32 = thresh_v | (1 << shift);
@@ -170,8 +167,6 @@ void main(tensor fine_scores, tensor cand_blks, tensor vis_groups, tensor sel_gi
                 thresh_v = v_i32_mov_vb(c7_32, 0, thresh_v, v_i32_cmp_geq_b(r7, 512, 0, (bool64){0}, 1, 0), 0);
             }
 
-            // Exact-512 stream compaction via hardware ST_TNSR_SQZ: strict-gt then prefix-summed eq.
-            // Maps fine slot index -> logical group ID (cand_slm[k] << 5) | (lane_i & 31).
             const int64 v_thr = thresh_v;
             reset_sqz_cntr((char)0, 0);
             int64 gt_cnt = (int64)0;

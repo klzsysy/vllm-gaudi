@@ -3113,12 +3113,237 @@ def test_direct_qsa_hier_decode_e2e_hpu() -> None:
         assert cos > 0.99999, f"compress boundary n_subs={n_subs}: cos={cos}"
 
 
+def test_p4_prime_env_wiring_and_kernel_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CPU test: P4' kernel sources (0-LUT), envs.py default, launcher/compose defaults, and pybind field."""
+    import vllm_gaudi.envs as gaudi_envs
+    from vllm_gaudi.ops import hpu_direct
+
+    repo = Path(__file__).resolve().parents[2]
+    kdir = repo / "vllm_gaudi" / "ops" / "hpu_direct" / "kernels"
+    for kname in (
+        "direct_lm_epilogue_argmax.c",
+        "direct_moe_fp8_w13_w2_fused.c",
+        "direct_qsa_decode_gather_kv_fp8_shared_v.c",
+        "direct_qsa_decode_mme_softmax_shared_v.c",
+    ):
+        kpath = kdir / kname
+        assert kpath.is_file() and "lookup" not in kpath.read_text(encoding="utf-8"), kname
+
+    monkeypatch.delenv("VLLM_QWEN4_QSA_SHARED_V_TOPK", raising=False)
+    assert gaudi_envs.VLLM_QWEN4_QSA_SHARED_V_TOPK is False
+    for val, exp in (("1", True), ("true", True), ("0", False), ("false", False)):
+        monkeypatch.setenv("VLLM_QWEN4_QSA_SHARED_V_TOPK", val)
+        assert gaudi_envs.VLLM_QWEN4_QSA_SHARED_V_TOPK is exp
+
+    serve_sh = (repo / "examples" / "serve_qwen4_35b_a3b_gaudi2.sh").read_text(encoding="utf-8")
+    compose_yml = (repo / "docker-compose.yml").read_text(encoding="utf-8")
+    for name, val in (
+        ("VLLM_QWEN4_QSA_SHARED_V_TOPK", "1"), ("VLLM_QWEN4_FUSED_MOE_W13_W2", "1"),
+        ("VLLM_QWEN4_FUSED_MOE_MAX_CNT", "3"), ("VLLM_QWEN4_FUSED_LM_ARGMAX", "1"),
+    ):
+        assert f'export {name}="${{{name}:-{val}}}"' in serve_sh
+        assert f"- {name}=${{{name}:-{val}}}" in compose_yml
+
+    pyb_src = (repo / "vllm_gaudi" / "ops" / "hpu_direct" / "pybind_bridge.cpp").read_text(encoding="utf-8")
+    assert '"qsa_shared_v_topk"' in pyb_src and '"set_qsa_shared_v_topk"' in pyb_src
+    if hpu_direct.is_available():
+        ext = hpu_direct.load_direct_ext()
+        cfg = ext.DirectQwen4ModelConfig()
+        assert cfg.qsa_shared_v_topk is False
+        cfg.qsa_shared_v_topk = True
+        assert cfg.qsa_shared_v_topk is True and hasattr(ext.DirectQwen4DecodeEngine, "set_qsa_shared_v_topk")
 
 
+def test_silicon_p4_prime_fused_moe_cnt3_lm_argmax_and_shared_v_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HPU silicon E2E test for Phase 13 P4': fused MoE (cnt<=3), fused lm_head+argmax, and Shared-V QSA."""
+    if not _hpu_silicon_available():
+        pytest.skip("HPU silicon not available")
+    from vllm_gaudi.ops import hpu_direct, hpu_qwen4_tpc as qtpc
+    if not hpu_direct.is_available() or (ext := hpu_direct.load_direct_ext()) is None:
+        pytest.skip("_vllm_qwen4_direct extension not available")
+    import torch.nn.functional as F
 
+    dev = torch.device("hpu")
+    hpu_direct.configure_scal_env(force=False)
+    _ = torch.empty((1,), dtype=torch.uint8, device=dev)
+    torch.manual_seed(20261227)
+    ptr = lambda t: int(hpu_direct.tensor_device_ptr(t))
+    rt, kdir = hpu_direct.get_runtime(), str(hpu_direct.kernel_build_dir())
+    B, V, K, M, vocab, blks, max_pos = 4, 3, 2, 12, 1024, 2100, 270336
+    blks_p1, kv_slots, ring_n, tail_n, phys_n, b_n, t_base = blks + 1, blks * 128, 32, 65, 2049, 1337, 2050
+    keep: list[torch.Tensor] = []
 
+    def _keep(t: torch.Tensor) -> torch.Tensor:
+        keep.append(t)
+        return t
 
+    def _f8(shape: tuple[int, ...], sd: float = 0.03, sc: float = 1.0 / 64.0) -> tuple[torch.Tensor, torch.Tensor]:
+        w = _keep((torch.randn(shape) * sd).clamp(-1, 1).to(dev, torch.bfloat16).to(torch.float8_e4m3fn).contiguous())
+        return w, _keep(torch.full((shape[0],), sc, dtype=torch.float32, device=dev))
 
+    def _hc(inj: bool) -> object:
+        hc = ext.DirectHcWeights()
+        nw = _keep(torch.ones((8192,), dtype=torch.bfloat16, device=dev))
+        w_di, s_di = _f8((320, 8192), 0.02); s_di[260 if inj else 256 :].zero_()
+        w_up, s_up = _f8((8192, 256), 0.02)
+        nk = _keep((s_up * -184.6649652337873).to(torch.bfloat16).contiguous())
+        hc.norm_w_p1, hc.w_di_fp8, hc.w_di_sc, hc.w_up_fp8, hc.w_up_sc, hc.w_up_sc_negk_bf = (
+            ptr(nw), ptr(w_di), ptr(s_di), ptr(w_up), ptr(s_up), ptr(nk))
+        return hc
 
+    w_rs, s_rs = _f8((1408, 2048), 0.02); s_rs[:24].mul_(3.0); s_rs[1281:].zero_()
+    w_dn, s_dn = _f8((2048, 512), 0.02)
+    w13 = _keep((torch.randn((16, 2048, 1024), dtype=torch.bfloat16, device=dev) * 0.02).repeat(16, 1, 1).to(torch.float8_e4m3fn).contiguous())
+    s13 = _keep(torch.full((256, 1024), 1.0 / 64.0, dtype=torch.float32, device=dev)); s13_bf = _keep(s13.to(torch.bfloat16).contiguous())
+    w2 = _keep((torch.randn((16, 512, 2048), dtype=torch.bfloat16, device=dev) * 0.02).repeat(16, 1, 1).to(torch.float8_e4m3fn).contiguous())
+    s2 = _keep(torch.full((256, 2048), 1.0 / 64.0, dtype=torch.float32, device=dev)); s2_bf = _keep(s2.to(torch.bfloat16).contiguous())
+    embed_w = _keep((torch.randn((vocab, 2048), dtype=torch.bfloat16, device=dev) * 0.1).contiguous())
+    w_lm, s_lm = _f8((vocab, 2048), 0.04, 1.0 / 32.0)
+    freqs = torch.outer(torch.arange(max_pos, dtype=torch.float32), 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64.0)))
+    cos_sin = _keep(torch.cat([torch.cos(freqs), torch.sin(freqs)], dim=-1).to(dev).contiguous())
+    w_gq, s_gq = _f8((12416, 2048), 0.02); w_go, s_go = _f8((2048, 4096), 0.02)
+    gdn_cw = _keep((torch.randn((4, 8192), dtype=torch.float32, device=dev) * 0.05).contiguous())
+    gdn_cb, gdn_gd = _keep(torch.zeros((1,), dtype=torch.float32, device=dev)), _keep(torch.full((32,), -0.5, dtype=torch.float32, device=dev))
+    gdn_dt, gdn_nw = _keep(torch.zeros((32,), dtype=torch.float32, device=dev)), _keep(torch.ones((128,), dtype=torch.float32, device=dev))
+    gdn_cs = _keep((torch.randn((ring_n, 3, 8192), dtype=torch.bfloat16, device=dev) * 0.05).contiguous()); gdn_cs[4].copy_(gdn_cs[1])
+    gdn_ss = _keep((torch.randn((ring_n, 32, 128, 128), dtype=torch.bfloat16, device=dev) * 0.02).contiguous()); gdn_ss[4].copy_(gdn_ss[1])
+    w_qi, s_qi = _f8((9856, 2048), 0.03); w_qo, s_qo = _f8((2048, 4096), 0.08, 1.0 / 8.0)
+    qn, kn = _keep(torch.zeros((256,), dtype=torch.bfloat16, device=dev)), _keep(torch.zeros((256,), dtype=torch.bfloat16, device=dev))
+    iqn, ikn = _keep(torch.zeros((128,), dtype=torch.bfloat16, device=dev)), _keep(torch.zeros((128,), dtype=torch.bfloat16, device=dev))
+    qsa_kc = _keep((torch.randn((kv_slots, 2, 256), dtype=torch.bfloat16, device=dev) * 1.6).clamp(-224, 224).to(torch.float8_e4m3fn).contiguous())
+    qsa_vc = _keep((torch.randn((kv_slots, 2, 256), dtype=torch.bfloat16, device=dev) * 0.8).clamp(-224, 224).to(torch.float8_e4m3fn).contiguous())
+    qsa_bsc = _keep(torch.zeros((blks_p1, 8), dtype=torch.float32, device=dev)); qsa_bsc[:, :4] = 1.0 / 16.0; qsa_bsc[phys_n, :4] = 4.0 / 224.0
+    kn_b, vn_b = torch.zeros((128, 2, 256), dtype=torch.bfloat16), torch.zeros((128, 2, 256), dtype=torch.bfloat16)
+    kn_b[0::2, :, 64::2], kn_b[0::2, :, 65::2] = 224.0, -224.0; kn_b[1::2] = -kn_b[0::2]; vn_b[:, :, 0::2], vn_b[:, :, 1::2] = 224.0, -224.0
+    qsa_kc[phys_n * 128 : (phys_n + 1) * 128].copy_(kn_b.to(dev, torch.float8_e4m3fn))
+    qsa_vc[phys_n * 128 : (phys_n + 1) * 128].copy_(vn_b.to(dev, torch.float8_e4m3fn))
+    qsa_dsc, qsa_tail = _keep(torch.full((4,), 1.0 / 16.0, dtype=torch.float32, device=dev)), _keep(torch.zeros((tail_n, 128, 2, 512), dtype=torch.bfloat16, device=dev))
+    comp_raw = (torch.randn((blks_p1, 32, 128), dtype=torch.bfloat16) * 0.05).contiguous(); comp_raw[0].zero_(); comp_raw[blks].zero_()
+    nd = torch.zeros((128,), dtype=torch.bfloat16); nd[64:96], nd[96:128] = 6.0, -6.0
+    comp_raw[phys_n, :16], comp_raw[phys_n, 16:] = nd, -nd; comp_raw[t_base + 3].copy_(comp_raw[t_base])
+    qsa_comp = _keep(qtpc.pack_qsa_comp_cache(comp_raw).to(dev).contiguous())
+    qsa_sum2 = _keep(torch.zeros((blks_p1, 2, 128), dtype=torch.bfloat16, device=dev))
+    qsa_rk = _keep((torch.randn((ring_n, 4, 128), dtype=torch.bfloat16, device=dev) * 0.1).contiguous()); qsa_rk[4].copy_(qsa_rk[1])
+    qsa_rp = _keep(torch.full((ring_n, 4, 3), 511 * 128 + 8, dtype=torch.int32, device=dev)); qsa_rp[4].copy_(qsa_rp[1])
+    ext.DirectSramQsaPrefill(rt, kdir).build_comp_summary_blocks([(ptr(qsa_comp), ptr(qsa_sum2), blks_p1)], list(range(1, blks)), 2)
+    m_bsc, m_tail, m_comp, m_sum2, m_rk, m_rp = [_keep(t.clone()) for t in (qsa_bsc, qsa_tail, qsa_comp, qsa_sum2, qsa_rk, qsa_rp)]
+    en_w, hn_w = _keep(torch.ones((2048,), dtype=torch.bfloat16, device=dev)), _keep(torch.ones((8192,), dtype=torch.bfloat16, device=dev))
+    w_fe, s_fe = _f8((2048, 2048), 0.02); w_fh, s_fh = _f8((2048, 2048), 0.02)
 
+    def _qsa_lw(bsc, tail, comp, sum2, rk, rp):
+        lw = ext.DirectLayerWeights()
+        for k, v in dict(is_qsa=True, attn_hc=_hc(True), mlp_hc=_hc(True), qsa_w_qkv_idx_fp8=ptr(w_qi), qsa_w_qkv_idx_sc=ptr(s_qi),
+                         qsa_w_o_fp8=ptr(w_qo), qsa_w_o_sc=ptr(s_qo), qsa_q_norm_w=ptr(qn), qsa_k_norm_w=ptr(kn), qsa_idx_qn_w=ptr(iqn),
+                         qsa_idx_kn_w=ptr(ikn), qsa_key_cache=ptr(qsa_kc), qsa_value_cache=ptr(qsa_vc), qsa_comp_cache=ptr(comp),
+                         qsa_comp_summary=ptr(sum2), qsa_raw_ring=ptr(rk), qsa_pos_ring=ptr(rp), qsa_num_kv_slots=kv_slots,
+                         qsa_num_blks_p1=blks_p1, qsa_num_ring_slots=ring_n, qsa_kv_is_fp8=True, qsa_kv_blk_sc=ptr(bsc),
+                         qsa_kv_def_sc=ptr(qsa_dsc), qsa_kv_tail_bf16=ptr(tail), qsa_num_tail_slots=tail_n, moe_w_rt_se_fp8=ptr(w_rs),
+                         moe_w_rt_se_sc=ptr(s_rs), moe_w_se_dn_fp8=ptr(w_dn), moe_w_se_dn_sc=ptr(s_dn), moe_w13_fp8_t=ptr(w13),
+                         moe_w13_sc=ptr(s13), moe_w13_sc_bf=ptr(s13_bf), moe_w2_fp8_t=ptr(w2), moe_w2_sc=ptr(s2), moe_w2_sc_bf=ptr(s2_bf)).items():
+            setattr(lw, k, v)
+        return lw
+
+    lw0 = ext.DirectLayerWeights()
+    for k, v in dict(is_qsa=False, attn_hc=_hc(True), mlp_hc=_hc(True), gdn_w_qkvz_ba_fp8=ptr(w_gq), gdn_w_qkvz_ba_sc=ptr(s_gq),
+                     gdn_w_out_fp8=ptr(w_go), gdn_w_out_sc=ptr(s_go), gdn_conv_w_t=ptr(gdn_cw), gdn_conv_bias=ptr(gdn_cb),
+                     gdn_g_decay=ptr(gdn_gd), gdn_dt_bias=ptr(gdn_dt), gdn_norm_w=ptr(gdn_nw), gdn_conv_state=ptr(gdn_cs),
+                     gdn_ssm_state=ptr(gdn_ss), gdn_st_len=3, gdn_num_slots=ring_n, gdn_gid=0, gdn_has_bias=False,
+                     gdn_ssm_is_bf16=True, gdn_gate_is_sigmoid=True, moe_w_rt_se_fp8=ptr(w_rs), moe_w_rt_se_sc=ptr(s_rs),
+                     moe_w_se_dn_fp8=ptr(w_dn), moe_w_se_dn_sc=ptr(s_dn), moe_w13_fp8_t=ptr(w13), moe_w13_sc=ptr(s13),
+                     moe_w13_sc_bf=ptr(s13_bf), moe_w2_fp8_t=ptr(w2), moe_w2_sc=ptr(s2), moe_w2_sc_bf=ptr(s2_bf)).items():
+        setattr(lw0, k, v)
+
+    cfg = ext.DirectQwen4ModelConfig()
+    for k, v in dict(num_layers=2, vocab_size=vocab, max_pos=max_pos, mrope_sec_h=11, mrope_sec_w=10, rms_norm_eps=1e-6, fp8_max=224.0,
+                     qsa_hier_index=True, qsa_hier_subs=2, qsa_hier_cand_blks=256, qsa_hier_min_blks=1024, qsa_shared_v_topk=False,
+                     embed_tokens=ptr(embed_w), cos_sin_cache=ptr(cos_sin), final_hc=_hc(False), lm_head_fp8=ptr(w_lm), lm_head_sc=ptr(s_lm),
+                     layers=[lw0, _qsa_lw(qsa_bsc, qsa_tail, qsa_comp, qsa_sum2, qsa_rk, qsa_rp)]).items():
+        setattr(cfg, k, v)
+    cfg.mtp.enabled, cfg.mtp.enorm_w_p1, cfg.mtp.hnorm_w_p1 = True, ptr(en_w), ptr(hn_w)
+    cfg.mtp.fc_emb_fp8, cfg.mtp.fc_emb_sc, cfg.mtp.fc_hid_fp8, cfg.mtp.fc_hid_sc = ptr(w_fe), ptr(s_fe), ptr(w_fh), ptr(s_fh)
+    cfg.mtp.layer, cfg.mtp.final_hc = _qsa_lw(m_bsc, m_tail, m_comp, m_sum2, m_rk, m_rp), _hc(False)
+
+    monkeypatch.setenv("VLLM_QWEN4_FUSED_MOE_W13_W2", "0")
+    monkeypatch.setenv("VLLM_QWEN4_FUSED_MOE_MAX_CNT", "3")
+    monkeypatch.setenv("VLLM_QWEN4_FUSED_LM_ARGMAX", "0")
+    torch.hpu.synchronize()
+    eng = ext.DirectQwen4DecodeEngine(rt, kdir, cfg)
+    mut = (gdn_cs, gdn_ss, qsa_rk, qsa_rp, qsa_bsc[t_base : t_base + 4], qsa_comp[t_base : t_base + 4],
+           qsa_sum2[t_base : t_base + 4], m_rk, m_rp, m_bsc[t_base : t_base + 4], m_comp[t_base : t_base + 4])
+    snap = tuple(t.clone() for t in mut)
+
+    def _mk_io(mb: int, needle: bool):
+        for t, s in zip(mut, snap): t.copy_(s)
+        qsa_tail.zero_(); m_tail.zero_()
+        bt = torch.zeros((B, mb), dtype=torch.int32)
+        lp, sl, ids = torch.zeros((B, V), dtype=torch.int32), torch.zeros((B, V), dtype=torch.int32), torch.zeros((B, V), dtype=torch.int32)
+        for b in range(B):
+            bt[b, : mb - 1], bt[b, mb - 1] = torch.arange(1, mb, dtype=torch.int32), t_base + b
+            for v in range(V):
+                lp[b, v], sl[b, v], ids[b, v] = (mb - 1) * 128 + 10 + v, (t_base + b) * 128 + 10 + v, (17 * (0 if b == 3 else b) + 3 * v + 5) % vocab
+        if needle: bt[3, b_n] = phys_n
+        return (ids.reshape(-1).to(dev).contiguous(), lp.reshape(-1).to(dev).contiguous(), sl.reshape(-1).to(dev).contiguous(),
+                bt.to(dev).contiguous(), lp.to(dev).contiguous(), torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=dev),
+                torch.arange(5, 5 + M, dtype=torch.int32, device=dev))
+
+    def _run_tgt(mb: int, needle: bool = False):
+        ids_h, pos_h, slot_h, bt_h, lp_h, ld, st = _mk_io(mb, needle)
+        h_o, l_o = torch.empty((M, 2048), dtype=torch.bfloat16, device=dev), torch.empty((M, vocab), dtype=torch.bfloat16, device=dev)
+        a = ext.DirectDecodeStepArgs()
+        for k, v in dict(B=B, V=V, max_blks=mb, qsa_bt_stride=mb, num_gdn_groups=1, is_mrope3=False, use_inputs_embeds=False,
+                         return_multi_hidden=False, input_ids=ptr(ids_h), positions=ptr(pos_h), slot_mapping=ptr(slot_h),
+                         qsa_bt=ptr(bt_h), qsa_lpos=ptr(lp_h), gdn_load_slots=ptr(ld), gdn_store_slots=ptr(st),
+                         qsa_load_slots=ptr(ld), qsa_store_slots=ptr(st), req_tail_ids=[0, 1, 2, 3],
+                         sample_hidden_out=ptr(h_o), logits_out=ptr(l_o)).items():
+            setattr(a, k, v)
+        eng.mark_sram_weights_dirty(); torch.hpu.synchronize(); eng.run_target_step(a); torch.hpu.synchronize()
+        return h_o.cpu(), l_o.cpu()
+
+    def _run_fgd():
+        ids_h, pos_h, slot_h, bt_h, lp_h, ld, st = _mk_io(512, False)
+        samp, nv, dr = torch.empty((B, V), dtype=torch.int32, device=dev), torch.empty((B,), dtype=torch.int32, device=dev), torch.empty((B, K), dtype=torch.int32, device=dev)
+        a = ext.DirectFusedGreedyDecodeArgs()
+        for k, v in dict(B=B, V=V, K=K, G=1, max_blks=512, mtp_eff_blks=512, qsa_bt_stride=512, block_size=128, max_model_len=max_pos,
+                         pad_slot_id=kv_slots - 1, run_prep=False, run_mtp=True, skip_extra_drafts=False, is_mrope3=False, use_topkp=False,
+                         input_ids=ptr(ids_h), positions=ptr(pos_h), slot_mapping=ptr(slot_h), qsa_bt=ptr(bt_h), qsa_lpos=ptr(lp_h),
+                         gdn_load_slots=ptr(ld), gdn_store_slots=ptr(st), qsa_load_slots=ptr(ld), qsa_store_slots=ptr(st),
+                         mtp_qsa_load_slots=ptr(ld), mtp_qsa_store_slots=ptr(st), draft_scratch_base=24, num_draft_tokens=[K] * B,
+                         req_tail_ids=[0, 1, 2, 3], sampled_out=ptr(samp), num_valid_out=ptr(nv), draft_ids_out=ptr(dr)).items():
+            setattr(a, k, v)
+        eng.mark_sram_weights_dirty(); torch.hpu.synchronize(); eng.run_fused_greedy_decode(a); torch.hpu.synchronize()
+        return samp.cpu(), nv.cpu(), dr.cpu()
+
+    # (a) Fused FP8 MoE w13+w2 (MAX_CNT=3) vs unfused (W13_W2=0) at (B=4, V=3, max_blks=512): 0.0 bit-exact
+    h_ref, l_ref = _run_tgt(512)
+    monkeypatch.setenv("VLLM_QWEN4_FUSED_MOE_W13_W2", "1")
+    eng.clear_plan_cache()
+    h_fus, l_fus = _run_tgt(512)
+    assert torch.isfinite(h_fus).all() and torch.isfinite(l_fus).all()
+    assert float((h_fus.float() - h_ref.float()).abs().max().item()) == 0.0
+    assert float((l_fus.float() - l_ref.float()).abs().max().item()) == 0.0
+
+    # (b) Fused lm_head epilogue+argmax (1 vs 0) in run_fused_greedy_decode: exact 0-mismatch
+    s0, nv0, dr0 = _run_fgd()
+    monkeypatch.setenv("VLLM_QWEN4_FUSED_LM_ARGMAX", "1")
+    eng.clear_plan_cache()
+    s1, nv1, dr1 = _run_fgd()
+    assert torch.equal(s1, s0) and torch.equal(nv1, nv0) and torch.equal(dr1, dr0)
+    assert bool(((nv1 >= 1) & (nv1 <= V)).all()) and bool(((dr1 >= 0) & (dr1 < vocab)).all())
+
+    # (c) Shared-V QSA (True vs False): <=64K (512 blks) stays 0.0 bit-exact; >64K (2048 blks) preserves needle
+    eng.set_qsa_shared_v_topk(True)
+    h_sv512, l_sv512 = _run_tgt(512)
+    assert float((h_sv512.float() - h_fus.float()).abs().max().item()) == 0.0
+    assert float((l_sv512.float() - l_fus.float()).abs().max().item()) == 0.0
+    eng.set_qsa_shared_v_topk(False)
+    h_pt2k, l_pt2k = _run_tgt(2048, needle=True)
+    eng.set_qsa_shared_v_topk(True)
+    h_sv2k, l_sv2k = _run_tgt(2048, needle=True)
+    _cos = lambda a, b: float(F.cosine_similarity(a.float().reshape(-1), b.float().reshape(-1), dim=0).item())
+    assert torch.isfinite(h_sv2k).all() and torch.isfinite(l_sv2k).all()
+    assert _cos(h_sv2k, h_pt2k) > 0.99 and _cos(l_sv2k, l_pt2k) > 0.99
+    assert float((h_pt2k.view(B, V, 2048)[3].float() - h_pt2k.view(B, V, 2048)[0].float()).abs().max().item()) > 0.1
+    assert float((h_sv2k.view(B, V, 2048)[3].float() - h_sv2k.view(B, V, 2048)[0].float()).abs().max().item()) > 0.1
 

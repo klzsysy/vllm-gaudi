@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Intel Gaudi2 (Habana 1.24.2 + PyTorch 2.13.0) image for vllm-gaudi with
-# native Qwen4-35B-A3B VLM + MTP support, Direct 3-Engine runtime (64 Direct
+# native Qwen4-35B-A3B VLM + MTP support, Direct 3-Engine runtime (83 Direct
 # TPC-C kernels), and 27 precompiled Stage 0 Gaudi2 TPC-C kernels.
 #
 # Build example:
@@ -117,7 +117,7 @@ if os.environ.get("BUILD_QWEN4_TPC", "1") == "1":
         p = bdir / rel
         assert p.is_file() and p.stat().st_size > 0, f"Missing build artifact: {p}"
     dk = sorted((bdir / "direct_kernels").glob("*.o"))
-    assert len(dk) >= 60, f"Expected >=60 Direct TPC-C .o kernels, got {len(dk)}"
+    assert len(dk) >= 80, f"Expected >=80 Direct TPC-C .o kernels, got {len(dk)}"
     print(f"OK: Direct artifacts verified ({len(dk)} direct_kernels/*.o)")
 print(f"OK: torch={torch.__version__} vllm={vllm.__version__} vllm_gaudi={md.version('vllm_gaudi')}")
 print(f"OK: platform_plugins={pp}")
